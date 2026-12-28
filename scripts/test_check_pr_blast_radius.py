@@ -91,12 +91,14 @@ class SensitivePathMatchingTests(unittest.TestCase):
             "src/store.rs",
             "src/open_hub.rs",
             "scripts/check",
+            "scripts/check-arch",
             "scripts/check_no_network.sh",
             "scripts/check_pr_blast_radius.py",
             "scripts/no-network-clippy/clippy.toml",
             "scripts/no-network-clippy/nested/extra.toml",
             "packaging/install.sh",
             "packaging/install.ps1",
+            "packaging/homebrew/render-tap.py",
             ".github/workflows/release.yml",
             ".github/workflows/ci.yml",
             ".github/workflows/blast-radius.yml",
@@ -106,6 +108,7 @@ class SensitivePathMatchingTests(unittest.TestCase):
             "./src/hooks.rs",
             r"src\secrets.rs",
             r"scripts\no-network-clippy\clippy.toml",
+            r"packaging\homebrew\render-tap.py",
         ]
         for path in sensitive_paths:
             with self.subTest(path=path):
@@ -123,7 +126,10 @@ class SensitivePathMatchingTests(unittest.TestCase):
             "nested/my_deny.toml",
             "deny.toml.bak",
             "scripts/check_no_network.sh.bak",
+            "scripts/check-arch.bak",
+            "scripts/test-check-arch",
             "scripts/check.bak",
+            "packaging/homebrew/render-tap.py.bak",
             "packaging/PKGBUILD",
             ".github/workflows/cross-os.yml",
             "src/auth.rs",

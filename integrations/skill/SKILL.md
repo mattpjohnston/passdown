@@ -40,7 +40,7 @@ passdown init --repo /path/to/repo [--data-dir <dir>]
 | --- | --- | --- |
 | `passdown_show` | `passdown show <id>` | Verify and read one note by ID |
 | `passdown_search` | `passdown search <query>` | Search notes and return verified outcomes |
-| `passdown_status` | `passdown status --format json` | Return `initialized`, `project_id`, `branch`, `notes_dir`, `notes`, `corrupt_count`, `corrupt_files`, `events`, `hooks`, and `warnings` |
+| `passdown_status` | `passdown status --format json` | Return `initialized`, `project_id`, `branch`, `notes_dir`, `notes`, `corrupt_count`, `corrupt_files`, `events`, `guards_needing_review`, `hooks`, and `warnings` |
 | `passdown_keep` | `passdown keep ...` | Save a private note backed by quotes |
 | `passdown_wrong` | `passdown wrong <id>` | Mark a note wrong so its answer stays hidden |
 | `passdown_withdraw` | `passdown withdraw <id>` | Withdraw a note and clear its body and quotes |

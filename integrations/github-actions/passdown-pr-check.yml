@@ -111,6 +111,7 @@ jobs:
             echo "No .passdown/notes directory in base commit; skipping pr-check."
           fi
           if [ -d .passdown-base/.passdown/guards ]; then
+            # Fails closed (match_kind: "binary_diff") on binary diffs touching guarded paths.
             passdown guard check --repo . --guards-dir .passdown-base/.passdown/guards --diff "$DIFF_FILE" || status=$?
           else
             echo "No .passdown/guards directory in base commit; skipping guard check."

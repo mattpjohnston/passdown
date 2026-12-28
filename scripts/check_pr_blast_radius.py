@@ -14,9 +14,10 @@ from pathlib import Path
 
 SENSITIVE_PATH_PATTERN = (
     r"^src/(secrets|share|handover|hooks|hook_input|guards|mcp|sanitize|truth_check|store|open_hub)\.rs$|"
-    r"^scripts/(check|check_no_network\.sh|check_pr_blast_radius\.py)$|"
+    r"^scripts/(check|check-arch|check_no_network\.sh|check_pr_blast_radius\.py)$|"
     r"^scripts/no-network-clippy/|"
     r"^packaging/install\.(sh|ps1)$|"
+    r"^packaging/homebrew/render-tap\.py$|"
     r"^\.github/workflows/(release|ci|blast-radius)\.yml$|"
     r"(^|/)deny\.toml$"
 )
