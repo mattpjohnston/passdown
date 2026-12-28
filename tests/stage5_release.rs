@@ -321,6 +321,35 @@ fn assert_packaging_and_no_network_files(repo_root: &Path) -> Result<(), Box<dyn
     Ok(())
 }
 
+fn is_valid_numeric_ident(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && (part.len() == 1 || !part.starts_with('0'))
+}
+
+fn is_valid_semver(ver: &str) -> bool {
+    let (core, pre) = match ver.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (ver, None),
+    };
+    let mut core_parts = core.split('.');
+    let core_ok = core_parts.next().is_some_and(is_valid_numeric_ident)
+        && core_parts.next().is_some_and(is_valid_numeric_ident)
+        && core_parts.next().is_some_and(is_valid_numeric_ident)
+        && core_parts.next().is_none();
+    if !core_ok {
+        return false;
+    }
+    let Some(pre) = pre else {
+        return true;
+    };
+    pre.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && (!seg.bytes().all(|b| b.is_ascii_digit()) || is_valid_numeric_ident(seg))
+    })
+}
+
 fn assert_pkgbuild_and_homebrew_checksums(repo_root: &Path) -> Result<(), Box<dyn Error>> {
     let zero_hex = "0".repeat(64);
     let is_lower_hex_sha256 = |digest: &str| {
@@ -348,14 +377,34 @@ fn assert_pkgbuild_and_homebrew_checksums(repo_root: &Path) -> Result<(), Box<dy
         is_lower_hex_sha256(pkg_sha),
         "invalid PKGBUILD sha256sums digest: {pkg_sha}"
     );
+    let pkgbuild_ver = pkgbuild
+        .lines()
+        .find_map(|line| line.strip_prefix("pkgver="))
+        .ok_or("missing pkgver= line in packaging/PKGBUILD")?;
 
-    let pkg_ver = env!("CARGO_PKG_VERSION");
     let formula = fs::read_to_string(repo_root.join("packaging/homebrew/passdown.rb"))?;
     assert!(formula.contains("class Passdown < Formula"));
     assert!(!formula.contains("Placeholder"));
     assert!(!formula.contains(&zero_hex));
     assert!(formula.contains("homepage \"https://github.com/mattpjohnston/passdown\""));
     assert!(formula.contains("license \"Apache-2.0\""));
+    let formula_ver = formula
+        .lines()
+        .find_map(|line| {
+            let (_, after) = line.split_once("releases/download/v")?;
+            let (tag_ver, rest) = after.split_once('/')?;
+            let expected_prefix = format!("passdown-v{tag_ver}-");
+            rest.starts_with(&expected_prefix).then_some(tag_ver)
+        })
+        .ok_or("missing release download URL version in packaging/homebrew/passdown.rb")?;
+    assert!(
+        !formula_ver.is_empty() && is_valid_semver(formula_ver),
+        "invalid semver version in passdown.rb URL: {formula_ver}"
+    );
+    assert_eq!(
+        pkgbuild_ver, formula_ver,
+        "PKGBUILD pkgver ({pkgbuild_ver}) must match passdown.rb version ({formula_ver})"
+    );
     for block in ["on_macos do", "on_linux do", "on_arm do", "on_intel do"] {
         assert!(formula.contains(block), "missing {block} in passdown.rb");
     }
@@ -367,7 +416,7 @@ fn assert_pkgbuild_and_homebrew_checksums(repo_root: &Path) -> Result<(), Box<dy
     ] {
         assert!(
             formula.contains(&format!(
-                "https://github.com/mattpjohnston/passdown/releases/download/v{pkg_ver}/passdown-v{pkg_ver}-{target}.tar.gz"
+                "https://github.com/mattpjohnston/passdown/releases/download/v{formula_ver}/passdown-v{formula_ver}-{target}.tar.gz"
             )),
             "missing archive URL for {target} in passdown.rb"
         );
@@ -395,6 +444,7 @@ fn assert_pkgbuild_and_homebrew_checksums(repo_root: &Path) -> Result<(), Box<dy
     assert!(formula.contains("bin.install \"passdown\""));
     assert!(formula.contains("passdown --version"));
     assert!(formula.contains("passdown self-test --format plain"));
+    assert!(formula.contains(r"/\d+ passed/"));
     Ok(())
 }
 
