@@ -11,7 +11,10 @@ use std::process::Output;
 use common::{path_str as pstr, run_cli, snapshot_tree_ignoring, write_file, TreeEntry};
 use serde_json::Value;
 
-use passdown::handover::{INDEX_END_MARKER, INDEX_START_MARKER};
+use passdown::handover::{
+    run_agents_index_on, AgentsIndexMode, AgentsIndexOutcome, AgentsIndexRequest, INDEX_END_MARKER,
+    INDEX_START_MARKER,
+};
 use passdown::note::{
     load_note_from_path, serialize_note, CalendarDate, Evidence, Label, Note, NoteHeader, NoteId,
     PinKind, PinTarget, Sharing, Source, SourceKind, Status,
@@ -1406,5 +1409,205 @@ fn agents_index_eof_separator_stripping_covers_lf_crlf_and_mixed() -> Result<(),
             "case {idx} initial={initial:?}"
         );
     }
+    Ok(())
+}
+
+fn cmd_how_note(id: &str, exp: Option<&str>, body: &str) -> Result<Note, Box<dyn Error>> {
+    Ok(Note {
+        header: NoteHeader {
+            id: NoteId::parse(id)?,
+            label: Label::How,
+            evidence: Evidence::Measured,
+            owner: "alice".to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing: Sharing::Team,
+            created: today()?,
+            last_worked_on: Some(today()?),
+            expires: exp.map(str::parse).transpose()?,
+            links: Vec::new(),
+            trigger_phrases: vec![id.to_owned()],
+            not_read: Vec::new(),
+            pinned_to: vec![PinTarget {
+                kind: PinKind::Command,
+                value: "cargo test".to_owned(),
+            }],
+            sources: vec![Source {
+                kind: SourceKind::Command,
+                location: "cargo test".to_owned(),
+                version: None,
+                file_sha256: None,
+                quotes: Vec::new(),
+                section: None,
+            }],
+        },
+        body: body.to_owned(),
+    })
+}
+
+#[test]
+fn agents_index_on_drops_expired_and_stale_how_notes_to_pointers_only() -> Result<(), Box<dyn Error>>
+{
+    let ws = setup_workspace()?;
+    let repo_notes = ws.repo.join(".passdown/notes");
+    let doc_text = "# Guide\n\n## Setup\nRun setup once.\n\n## Notes\nInitial note.\n";
+    let doc_path = ws.repo.join("docs/guide.md");
+    write_file(&doc_path, doc_text)?;
+    let sections = passdown::section::split_sections("docs/guide.md", doc_text);
+    let setup_sec = sections
+        .iter()
+        .find(|s| s.heading.as_deref() == Some("Setup"))
+        .ok_or("missing Setup section")?;
+
+    let team_how = |id: &str, body: &str| {
+        code_note(id, Label::How, "alice", Sharing::Team, Status::Active, body)
+    };
+    put_note(&repo_notes, &team_how("how-valid", "VALID_BODY_MARKER")?)?;
+
+    let mut expired = team_how("how-expired", "EXPIRED_BODY_MARKER")?;
+    expired.header.expires = Some("2026-12-25".parse()?);
+    put_note(&repo_notes, &expired)?;
+
+    let mut stale = team_how("how-stale", "STALE_BODY_MARKER")?;
+    stale.header.sources[0].quotes = vec!["missing_quote_after_change".to_owned()];
+    put_note(&repo_notes, &stale)?;
+
+    let mut section_intact = team_how("how-changed", "CHANGED_FILE_BODY_MARKER")?;
+    section_intact.header.sources = vec![Source {
+        kind: SourceKind::Code,
+        location: "docs/guide.md".to_owned(),
+        version: None,
+        file_sha256: Some(sha256_normalized(doc_text)),
+        quotes: vec!["Run setup once.".to_owned()],
+        section: Some(passdown::note::SectionRef {
+            heading: Some("Setup".to_owned()),
+            sha256: setup_sec.sha256.clone(),
+        }),
+    }];
+    put_note(&repo_notes, &section_intact)?;
+    write_file(
+        &doc_path,
+        "# Guide\n\n## Setup\nRun setup once.\n\n## Notes\nEdited later.\n",
+    )?;
+    put_note(
+        &repo_notes,
+        &cmd_how_note("how-cmd-ok", Some("2027-01-15"), "CMD_OK_BODY")?,
+    )?;
+    put_note(
+        &repo_notes,
+        &cmd_how_note("how-cmd-exp", Some("2026-12-25"), "CMD_EXP_BODY")?,
+    )?;
+
+    let outcome = run_agents_index_on(
+        &AgentsIndexRequest {
+            repo_root: &ws.repo,
+            configured_external_dir: None,
+            external_repo_arg: None,
+            mode: AgentsIndexMode::Preview,
+        },
+        today()?,
+    )?;
+    let AgentsIndexOutcome::Ok(report) = outcome else {
+        return Err(format!("unexpected outcome: {outcome:?}").into());
+    };
+    let block = report.block.ok_or("missing block")?;
+
+    assert!(block.contains("VALID_BODY_MARKER"), "{block}");
+    assert!(block.contains("CMD_OK_BODY"), "{block}");
+    for (id, forbidden) in [
+        ("how-expired", "EXPIRED_BODY_MARKER"),
+        ("how-stale", "STALE_BODY_MARKER"),
+        ("how-changed", "CHANGED_FILE_BODY_MARKER"),
+        ("how-cmd-exp", "CMD_EXP_BODY"),
+    ] {
+        assert!(
+            block.contains(&format!("run `passdown show {id}`")),
+            "missing pointer for {id}: {block}"
+        );
+        assert!(!block.contains(forbidden), "leaked {forbidden}: {block}");
+    }
+    Ok(())
+}
+
+#[test]
+fn handover_corrupt_file_error_omits_absolute_path() -> Result<(), Box<dyn Error>> {
+    let ws = setup_workspace()?;
+    let huge = ws.repo.join(".passdown/notes/huge-note.md");
+    write_file(&huge, &"x".repeat(passdown::note::MAX_NOTE_BYTES + 1))?;
+
+    let out = run_ws(
+        &ws,
+        "handover",
+        &["--from", "alice", "--to", "bob", "--format", "json"],
+    )?;
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    let corrupt = report["corrupt_files"]
+        .as_array()
+        .ok_or("missing corrupt_files")?;
+    assert_eq!(corrupt.len(), 1);
+    let err = corrupt[0]["error"].as_str().ok_or("missing error string")?;
+    assert!(err.contains("huge-note.md"), "missing filename: {err}");
+    assert!(
+        !err.contains(pstr(ws.tmp.path())?),
+        "leaked absolute path: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn agents_index_write_then_check_converges_for_note_citing_agents_md() -> Result<(), Box<dyn Error>>
+{
+    let ws = setup_workspace()?;
+    let agents_md = ws.repo.join("AGENTS.md");
+    let agents_text = "# Repo Agents\n\nRun checks before pushing.\n";
+    write_file(&agents_md, agents_text)?;
+
+    let mut self_citing = code_note(
+        "how-agents",
+        Label::How,
+        "alice",
+        Sharing::Team,
+        Status::Active,
+        "SELF_AGENTS_BODY",
+    )?;
+    self_citing.header.sources = vec![Source {
+        kind: SourceKind::Code,
+        location: "AGENTS.md".to_owned(),
+        version: None,
+        file_sha256: Some(sha256_normalized(agents_text)),
+        quotes: vec!["Run checks before pushing.".to_owned()],
+        section: None,
+    }];
+    put_note(&ws.repo.join(".passdown/notes"), &self_citing)?;
+
+    let write_res = run_agents_index_on(
+        &AgentsIndexRequest {
+            repo_root: &ws.repo,
+            configured_external_dir: None,
+            external_repo_arg: None,
+            mode: AgentsIndexMode::Write,
+        },
+        today()?,
+    )?;
+    assert!(matches!(write_res, AgentsIndexOutcome::Ok(_)));
+    let written = fs::read_to_string(&agents_md)?;
+    assert!(
+        written.contains("run `passdown show how-agents`"),
+        "{written}"
+    );
+    assert!(!written.contains("SELF_AGENTS_BODY"), "{written}");
+
+    let check_res = run_agents_index_on(
+        &AgentsIndexRequest {
+            repo_root: &ws.repo,
+            configured_external_dir: None,
+            external_repo_arg: None,
+            mode: AgentsIndexMode::Check,
+        },
+        today()?,
+    )?;
+    assert!(matches!(check_res, AgentsIndexOutcome::Ok(_)));
     Ok(())
 }
