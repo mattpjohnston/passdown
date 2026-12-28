@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::note::{
     CalendarDate, Evidence, Label, Note, NoteId, Sharing, Source, SourceKind, Status,
 };
+use crate::sanitize::push_unique;
 use crate::section::{find_section, normalize_line_endings, sha256_normalized, split_sections};
 
 /// Maximum local source file size read during truth checks (16 MiB).
@@ -271,12 +272,6 @@ fn collect_pointers(note: &Note) -> Vec<String> {
         push_unique(&mut pointers, entry);
     }
     pointers
-}
-
-fn push_unique(list: &mut Vec<String>, value: String) {
-    if !list.iter().any(|existing| existing == &value) {
-        list.push(value);
-    }
 }
 
 fn first_failure_reason(checks: &[SourceCheck]) -> Option<String> {

@@ -22,8 +22,10 @@ use crate::project::{
     discover_repo, load_project, resolve_data_dir, ProjectConfig, ProjectPaths, RepoInfo,
 };
 use crate::render::{render_outcome, OutputFormat};
-use crate::sanitize::{sanitize_single_line_capped, sanitize_text};
-use crate::secrets::{sanitize_or_redact_secret, scan_note, scan_text, Finding, Severity};
+use crate::sanitize::{sanitize_single_line_capped, sanitize_text, starts_with_ascii_ci};
+use crate::secrets::{
+    format_findings_summary, sanitize_or_redact_secret, scan_note, scan_text, Finding, Severity,
+};
 use crate::section::{normalize_line_endings, sha256_hex};
 use crate::store::{
     extra_notes_dirs, search_notes, EventEntry, EventKind, EventLog, EventSummary, NoteStore,
@@ -221,12 +223,6 @@ fn has_unclosed_wrapper_tag(text: &str) -> bool {
         }
     }
     depth > 0
-}
-
-fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
-    text.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2090,14 +2086,6 @@ fn refusal_prefix(event_name: &str) -> &'static str {
         "mcp:wrong" | "mcp:withdraw" => "refused to record reason",
         _ => "refused to save",
     }
-}
-
-fn format_findings_summary(findings: &[&Finding]) -> String {
-    findings
-        .iter()
-        .map(|f| format!("{} ({}): {}", f.field, f.rule, f.preview))
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 fn build_mcp_sources(

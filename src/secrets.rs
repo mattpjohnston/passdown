@@ -134,6 +134,16 @@ pub fn redact_if_secret(field: &str, text: &str) -> String {
     }
 }
 
+/// Format redacted findings into a single semicolon-delimited summary line.
+#[must_use]
+pub fn format_findings_summary(findings: &[&Finding]) -> String {
+    findings
+        .iter()
+        .map(|f| format!("{} ({}): {}", f.field, f.rule, f.preview))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Scan full `text` (without any pre-truncation) for secrets and personal details.
 ///
 /// Every returned [`Finding`] carries a strictly redacted `preview`.
