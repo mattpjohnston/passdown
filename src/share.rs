@@ -14,10 +14,14 @@ use crate::note::{
     MAX_NOTE_BYTES,
 };
 use crate::project::{
-    discover_repo, load_project_config, save_project_config, ProjectPaths, RepoInfo,
+    discover_repo, load_project_config, normalize_lexically, save_project_config, ProjectPaths,
+    RepoInfo,
 };
 use crate::sanitize::sanitize_single_line_capped;
-use crate::secrets::{redact_if_secret, sanitize_or_redact_secret, scan_note, Finding, Severity};
+use crate::secrets::{
+    format_findings_summary, redact_if_secret, sanitize_or_redact_secret, scan_note, Finding,
+    Severity,
+};
 use crate::section::sha256_hex;
 use crate::store::{write_atomic, CorruptNote, ProjectLock};
 use crate::truth_check::{check_note, is_only_offline_external, Audience, CheckOptions, Verdict};
@@ -448,7 +452,7 @@ fn enforce_share_scan(
     if !secret_findings.is_empty() {
         return Err(ShareError::SecretBlocked {
             id: redact_if_secret("id", id_str),
-            summary: format_findings(&secret_findings),
+            summary: format_findings_summary(&secret_findings),
         });
     }
     let personal_findings: Vec<&Finding> = scan_report
@@ -610,14 +614,6 @@ fn attention_reasons(verdict: &Verdict) -> Vec<String> {
         }
         Verdict::Valid | Verdict::Withdrawn => Vec::new(),
     }
-}
-
-fn format_findings(findings: &[&Finding]) -> String {
-    findings
-        .iter()
-        .map(|f| format!("{} ({}): {}", f.field, f.rule, f.preview))
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 fn resolve_share_destination(
@@ -975,30 +971,6 @@ fn resolve_path_preserving_missing_suffix(path: &Path) -> Result<PathBuf, ShareE
         "cannot resolve path {}",
         path.display()
     )))
-}
-
-fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut comps: Vec<Component<'_>> = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => match comps.last() {
-                Some(Component::Normal(_)) => {
-                    comps.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_) | Component::CurDir) => {}
-                Some(Component::ParentDir) | None => {
-                    comps.push(Component::ParentDir);
-                }
-            },
-            other => comps.push(other),
-        }
-    }
-    let mut out = PathBuf::new();
-    for comp in comps {
-        out.push(comp.as_os_str());
-    }
-    out
 }
 
 fn check_destination_existing_status(destination: &Path) -> Result<Option<String>, ShareError> {

@@ -55,7 +55,8 @@ use passdown::receipts::{
 use passdown::render::{render_outcome, OutputFormat};
 use passdown::sanitize::{sanitize_single_line_capped, sanitize_text};
 use passdown::secrets::{
-    redact_if_secret, sanitize_or_redact_secret, scan_note, scan_text, Finding, Severity,
+    format_findings_summary, redact_if_secret, sanitize_or_redact_secret, scan_note, scan_text,
+    Finding, Severity,
 };
 use passdown::section::{normalize_line_endings, sha256_hex};
 use passdown::self_test::{
@@ -1175,14 +1176,6 @@ fn enforce_findings_policy(
         }
     }
     Ok(())
-}
-
-fn format_findings_summary(findings: &[&Finding]) -> String {
-    findings
-        .iter()
-        .map(|f| format!("{} ({}): {}", f.field, f.rule, f.preview))
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 fn parse_keep_args(args: &[String]) -> CliResult<Parsed<KeepArgs>> {

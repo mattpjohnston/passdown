@@ -13,7 +13,9 @@ use serde_json::{json, Map, Value};
 
 use crate::hook_input::{parse_hook_json, read_bounded, HookInputError};
 use crate::note::{is_safe_repo_relative_path, NoteId};
-use crate::sanitize::{sanitize_single_line_capped, sanitize_text};
+use crate::sanitize::{
+    push_unique, sanitize_single_line_capped, sanitize_text, starts_with_ascii_ci,
+};
 
 /// Maximum size of a tool result text loaded from a hook payload or step output file (16 MiB).
 pub const MAX_HOOK_RESULT_BYTES: usize = 16 * 1024 * 1024;
@@ -1502,9 +1504,9 @@ fn extract_tool_error(obj: &Map<String, Value>) -> Option<String> {
 
 fn extract_validated_http_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let scheme_len = if starts_with_ignore_ascii_case(trimmed, "https://") {
+    let scheme_len = if starts_with_ascii_ci(trimmed, "https://") {
         8
-    } else if starts_with_ignore_ascii_case(trimmed, "http://") {
+    } else if starts_with_ascii_ci(trimmed, "http://") {
         7
     } else {
         return None;
@@ -3384,9 +3386,9 @@ fn extract_urls_from_text(text: &str, out: &mut Vec<String>) {
         };
         let prev_is_boundary =
             i == 0 || bytes.get(i - 1).is_none_or(|b| !b.is_ascii_alphanumeric());
-        let scheme_len = if prev_is_boundary && starts_with_ignore_ascii_case(rest, "https://") {
+        let scheme_len = if prev_is_boundary && starts_with_ascii_ci(rest, "https://") {
             8
-        } else if prev_is_boundary && starts_with_ignore_ascii_case(rest, "http://") {
+        } else if prev_is_boundary && starts_with_ascii_ci(rest, "http://") {
             7
         } else {
             i += rest.chars().next().map_or(1, char::len_utf8);
@@ -3414,13 +3416,6 @@ fn extract_urls_from_text(text: &str, out: &mut Vec<String>) {
         }
         i += end;
     }
-}
-
-fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
-    haystack
-        .as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn trim_url_trailing_punctuation(url: &str) -> &str {
@@ -3501,12 +3496,6 @@ fn looks_like_failed_command_output(output: &str) -> bool {
         }
     }
     false
-}
-
-fn push_unique(list: &mut Vec<String>, value: String) {
-    if !list.iter().any(|existing| existing == &value) {
-        list.push(value);
-    }
 }
 
 /// Read-only diagnostic summary for a repository agent hook configuration file.

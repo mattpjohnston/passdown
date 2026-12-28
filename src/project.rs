@@ -1469,7 +1469,9 @@ fn parse_mounts_network_fs(mounts_content: &str, target: &Path) -> Option<String
     }
 }
 
-fn normalize_lexically(path: &Path) -> PathBuf {
+/// Collapse `.` and `..` components without touching the filesystem.
+#[must_use]
+pub fn normalize_lexically(path: &Path) -> PathBuf {
     let mut comps: Vec<Component<'_>> = Vec::new();
     for comp in path.components() {
         match comp {

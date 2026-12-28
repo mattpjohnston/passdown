@@ -85,6 +85,21 @@ pub fn escape_wrapper_tags(input: &str) -> String {
     out
 }
 
+/// Return `true` if `text` starts with `prefix`, comparing ASCII bytes case-insensitively.
+#[must_use]
+pub(crate) fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Append `value` to `list` only when an equal entry is not already present.
+pub(crate) fn push_unique(list: &mut Vec<String>, value: String) {
+    if !list.iter().any(|existing| existing == &value) {
+        list.push(value);
+    }
+}
+
 fn matches_wrapper_tag_prefix(rest: &str, target: &[u8]) -> bool {
     let after_ws = rest.trim_start_matches(char::is_whitespace);
     let after_slash = after_ws
