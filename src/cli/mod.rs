@@ -1,0 +1,419 @@
+use passdown::hooks::AgentKind;
+use passdown::note::{is_safe_repo_relative_path, CalendarDate, NoteError, SourceKind};
+use passdown::project::{
+    discover_repo, load_project, resolve_data_dir, ProjectConfig, ProjectError, ProjectPaths,
+    RepoInfo,
+};
+use passdown::render::OutputFormat;
+use passdown::sanitize::sanitize_single_line_capped;
+use passdown::store::{write_atomic, EventEntry, EventLog, StoreError};
+use passdown::truth_check::Audience;
+use passdown::{read_bounded, HookInputError};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+pub(crate) mod guard;
+pub(crate) mod hooks_cmd;
+pub(crate) mod init_keep;
+pub(crate) mod query;
+pub(crate) mod status_open;
+pub(crate) mod team;
+
+pub(crate) type CliError = (ExitCode, String);
+pub(crate) type CliResult<T> = Result<T, CliError>;
+
+pub(crate) enum Parsed<T> {
+    Value(T),
+    Help,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StatusFormat {
+    Plain,
+    Json,
+}
+
+pub(crate) fn collect_args(raw_args: Vec<OsString>) -> CliResult<Vec<String>> {
+    let mut args = Vec::with_capacity(raw_args.len());
+    for raw in raw_args {
+        let arg = raw
+            .into_string()
+            .map_err(|_| (ExitCode::from(2), "argument is not valid UTF-8".to_owned()))?;
+        args.push(arg);
+    }
+    Ok(args)
+}
+
+pub(crate) fn write_stdout(text: &str) -> CliResult<()> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err((ExitCode::from(1), format!("failed to write stdout: {err}"))),
+    }
+}
+
+pub(crate) fn write_stderr_warning(message: &str) {
+    let safe_msg = sanitize_single_line_capped(message, 400);
+    let _ = writeln!(io::stderr().lock(), "warning: {safe_msg}");
+}
+
+// ---------------------------------------------------------------------------
+// Shared CLI utilities
+// ---------------------------------------------------------------------------
+
+pub(crate) fn usage_err(msg: impl Into<String>) -> CliError {
+    (ExitCode::from(2), msg.into())
+}
+
+pub(crate) fn io_err(msg: impl Into<String>) -> CliError {
+    (ExitCode::from(1), msg.into())
+}
+
+pub(crate) fn project_err(err: &ProjectError) -> CliError {
+    match err {
+        ProjectError::Io(_) => io_err(err.to_string()),
+        _ => usage_err(err.to_string()),
+    }
+}
+
+pub(crate) fn store_err(err: &StoreError) -> CliError {
+    match err {
+        StoreError::Io(_) | StoreError::LockTimeout { .. } => io_err(err.to_string()),
+        _ => usage_err(err.to_string()),
+    }
+}
+
+pub(crate) fn note_err(err: &NoteError) -> CliError {
+    match err {
+        NoteError::Io(_) => io_err(err.to_string()),
+        _ => usage_err(err.to_string()),
+    }
+}
+
+pub(crate) fn split_flag_inline(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--") {
+        if let Some((flag, val)) = arg.split_once('=') {
+            return (flag, Some(val));
+        }
+    }
+    (arg, None)
+}
+
+pub(crate) fn reject_inline_value(flag: &str, inline: Option<&str>) -> CliResult<()> {
+    if inline.is_some() {
+        return Err(usage_err(format!("{flag} does not accept a value")));
+    }
+    Ok(())
+}
+
+pub(crate) fn next_arg_inline<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+) -> CliResult<&'a str> {
+    if let Some(val) = inline {
+        return Ok(val);
+    }
+    next_arg(args, index, flag)
+}
+
+pub(crate) fn next_checked_arg_inline<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+    allow_single_dash: bool,
+) -> CliResult<&'a str> {
+    if let Some(val) = inline {
+        return Ok(val);
+    }
+    next_checked_arg(args, index, flag, allow_single_dash)
+}
+
+pub(crate) fn resolve_repo_dir(repo_arg: Option<&Path>) -> CliResult<PathBuf> {
+    match repo_arg {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => std::env::current_dir()
+            .map_err(|err| (ExitCode::from(1), format!("cannot determine cwd: {err}"))),
+    }
+}
+
+pub(crate) fn resolve_data_root(data_dir_arg: Option<&Path>) -> CliResult<PathBuf> {
+    resolve_data_dir(data_dir_arg).map_err(|err| usage_err(err.to_string()))
+}
+
+pub(crate) fn require_project(
+    repo_dir: &Path,
+    data_dir: &Path,
+) -> CliResult<(RepoInfo, ProjectConfig, ProjectPaths)> {
+    match load_project(repo_dir, data_dir).map_err(|err| usage_err(err.to_string()))? {
+        Some(found) => Ok(found),
+        None => {
+            if discover_repo(repo_dir)
+                .map_err(|err| usage_err(err.to_string()))?
+                .is_none()
+            {
+                Err(usage_err(
+                    "not inside a git repository; run `passdown init` inside a git repository",
+                ))
+            } else {
+                Err(usage_err(
+                    "Passdown is not turned on for this repository. Run `passdown init` first.",
+                ))
+            }
+        }
+    }
+}
+
+pub(crate) fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub(crate) fn current_utc_date() -> CliResult<CalendarDate> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| (ExitCode::from(1), format!("system clock error: {err}")))?
+        .as_secs();
+    let days = i64::try_from(secs / 86_400)
+        .map_err(|_| (ExitCode::from(1), "system clock out of range".to_owned()))?;
+    CalendarDate::from_unix_days(days)
+        .ok_or_else(|| (ExitCode::from(1), "system date out of range".to_owned()))
+}
+
+pub(crate) fn next_arg<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    flag: &str,
+) -> CliResult<&'a str> {
+    *index += 1;
+    args.get(*index)
+        .map(String::as_str)
+        .ok_or_else(|| usage_err(format!("missing value for {flag}")))
+}
+
+pub(crate) fn next_checked_arg<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    flag: &str,
+    allow_single_dash: bool,
+) -> CliResult<&'a str> {
+    let val = next_arg(args, index, flag)?;
+    if val.starts_with('-') && !(allow_single_dash && val == "-") {
+        return Err(usage_err(format!(
+            "missing value for {flag} (got flag-like value {val:?}; use `{flag}={val}` if intentional)"
+        )));
+    }
+    Ok(val)
+}
+
+pub(crate) fn parse_date_arg(raw: &str) -> CliResult<CalendarDate> {
+    raw.parse()
+        .map_err(|err: NoteError| usage_err(err.to_string()))
+}
+
+pub(crate) fn parse_format(raw: &str) -> CliResult<OutputFormat> {
+    match raw {
+        "framed" => Ok(OutputFormat::Framed),
+        "plain" => Ok(OutputFormat::Plain),
+        "json" => Ok(OutputFormat::Json),
+        other => Err(usage_err(format!(
+            "invalid --format {other:?}; expected framed, plain, or json"
+        ))),
+    }
+}
+
+pub(crate) fn parse_audience(raw: &str) -> CliResult<Audience> {
+    match raw {
+        "self" => Ok(Audience::SelfAuthor),
+        "team" => Ok(Audience::Team),
+        other => Err(usage_err(format!(
+            "invalid --audience {other:?}; expected self or team"
+        ))),
+    }
+}
+
+pub(crate) fn split_eq_pair<'a>(raw: &'a str, flag: &str) -> CliResult<(&'a str, &'a str)> {
+    raw.rsplit_once('=')
+        .ok_or_else(|| usage_err(format!("invalid {flag} value; expected <location>=<value>")))
+}
+
+pub(crate) fn log_event_best_effort(log: &EventLog, entry: EventEntry) {
+    let _ = log.append(entry);
+}
+
+pub(crate) fn resolve_repo_file_checked(repo_root: &Path, rel_path: &str) -> CliResult<PathBuf> {
+    if !is_safe_repo_relative_path(rel_path) {
+        return Err(usage_err(
+            NoteError::UnsafePath(rel_path.to_owned()).to_string(),
+        ));
+    }
+    let canon_root = fs::canonicalize(repo_root)
+        .map_err(|err| usage_err(format!("cannot resolve repository root: {err}")))?;
+    let candidate = canon_root.join(rel_path);
+    let meta = fs::symlink_metadata(&candidate).map_err(|err| {
+        let display = sanitize_single_line_capped(rel_path, 160);
+        usage_err(format!("cannot inspect source {display}: {err}"))
+    })?;
+    let canon_target = fs::canonicalize(&candidate).map_err(|err| {
+        let display = sanitize_single_line_capped(rel_path, 160);
+        if err.kind() == io::ErrorKind::NotFound && meta.file_type().is_symlink() {
+            usage_err(format!("source {display} is a dangling symlink"))
+        } else {
+            usage_err(format!("cannot resolve source {display}: {err}"))
+        }
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        let display = sanitize_single_line_capped(rel_path, 160);
+        return Err(usage_err(format!(
+            "source {display} escapes repository root"
+        )));
+    }
+    if !canon_target.is_file() {
+        let display = sanitize_single_line_capped(rel_path, 160);
+        return Err(usage_err(format!("source {display} is not a regular file")));
+    }
+    Ok(canon_target)
+}
+
+pub(crate) fn read_text_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> CliResult<String> {
+    let display = sanitize_single_line_capped(&path.display().to_string(), 160);
+    let file = fs::File::open(path)
+        .map_err(|err| io_err(format!("failed to read {label} {display}: {err}")))?;
+    let bytes = read_bounded(file, max_bytes).map_err(|err| match err {
+        HookInputError::PayloadTooLarge { max_bytes: limit } => usage_err(format!(
+            "{label} {display} exceeds maximum size of {limit} bytes"
+        )),
+        HookInputError::Io(io_e) => io_err(format!("failed to read {label} {display}: {io_e}")),
+        other => io_err(format!("failed to read {label} {display}: {other}")),
+    })?;
+    String::from_utf8(bytes).map_err(|_| usage_err(format!("{label} {display} is not valid UTF-8")))
+}
+
+pub(crate) fn parse_plain_json_format(raw: &str, cmd_name: &str) -> CliResult<StatusFormat> {
+    match raw {
+        "plain" => Ok(StatusFormat::Plain),
+        "json" => Ok(StatusFormat::Json),
+        other => Err(usage_err(format!(
+            "invalid --format {other:?} for `passdown {cmd_name}`; expected plain or json"
+        ))),
+    }
+}
+
+pub(crate) fn resolve_version_assignments(
+    sources: &[(SourceKind, String)],
+    raw_versions: &[String],
+    flag: &str,
+    target_desc: &str,
+) -> CliResult<Vec<Option<String>>> {
+    let mut resolved = vec![None; sources.len()];
+    for raw in raw_versions {
+        let Some((indices, ver_raw)) = match_raw_source_version_prefix(sources, raw) else {
+            let Some((loc, _)) = raw.split_once('=') else {
+                return Err(usage_err(format!(
+                    "invalid {flag} value; expected <location>=<value>"
+                )));
+            };
+            return Err(usage_err(format!(
+                "{flag} location {:?} does not match any {target_desc}",
+                sanitize_single_line_capped(loc, 160)
+            )));
+        };
+        let ver = ver_raw.trim();
+        if ver.is_empty() {
+            return Err(usage_err(format!(
+                "invalid {flag} value; expected non-empty <location>=<version>"
+            )));
+        }
+        for idx in indices {
+            if let Some(slot) = resolved.get_mut(idx) {
+                *slot = Some(ver.to_owned());
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn match_raw_source_version_prefix<'a>(
+    sources: &[(SourceKind, String)],
+    raw: &'a str,
+) -> Option<(Vec<usize>, &'a str)> {
+    let mut best: Option<(Vec<usize>, usize, &'a str)> = None;
+    for (idx, (kind, loc)) in sources.iter().enumerate() {
+        if *kind == SourceKind::Command {
+            continue;
+        }
+        let matched = if *kind == SourceKind::External {
+            let norm = loc.trim().trim_end_matches('/');
+            raw.strip_prefix(norm).and_then(|rest| {
+                rest.strip_prefix("/=")
+                    .or_else(|| rest.strip_prefix('='))
+                    .map(|ver| (norm.len(), ver))
+            })
+        } else {
+            raw.strip_prefix(loc.as_str())
+                .and_then(|rest| rest.strip_prefix('=').map(|ver| (loc.len(), ver)))
+        };
+        if let Some((prefix_len, ver)) = matched {
+            match &mut best {
+                None => best = Some((vec![idx], prefix_len, ver)),
+                Some((indices, best_len, best_ver)) if prefix_len > *best_len => {
+                    *indices = vec![idx];
+                    *best_len = prefix_len;
+                    *best_ver = ver;
+                }
+                Some((indices, best_len, _)) if prefix_len == *best_len => {
+                    indices.push(idx);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    best.map(|(indices, _, ver)| (indices, ver))
+}
+
+const HOOKS_SEEN_FILE: &str = "hooks_seen.json";
+const MAX_HOOKS_SEEN_BYTES: usize = 16 * 1024;
+
+pub(crate) fn load_hooks_seen_markers(state_dir: &Path) -> BTreeMap<String, u64> {
+    let path = state_dir.join(HOOKS_SEEN_FILE);
+    let Ok(file) = fs::File::open(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(bytes) = read_bounded(file, MAX_HOOKS_SEEN_BYTES) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice::<BTreeMap<String, u64>>(&bytes).unwrap_or_default()
+}
+
+pub(crate) fn record_hook_seen_marker_unlocked(
+    state_dir: &Path,
+    agent: AgentKind,
+    timestamp_unix: u64,
+) {
+    let mut markers = load_hooks_seen_markers(state_dir);
+    let key = agent.as_str();
+    let should_update = markers.get(key).is_none_or(|&prev| timestamp_unix > prev);
+    if !should_update {
+        return;
+    }
+    markers.insert(key.to_owned(), timestamp_unix);
+    let Ok(mut bytes) = serde_json::to_vec(&markers) else {
+        return;
+    };
+    bytes.push(b'\n');
+    if let Err(err) = write_atomic(&state_dir.join(HOOKS_SEEN_FILE), &bytes) {
+        write_stderr_warning(&format!("failed to update {HOOKS_SEEN_FILE}: {err}"));
+    }
+}
