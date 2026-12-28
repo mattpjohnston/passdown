@@ -93,7 +93,7 @@ Passdown separates private state from repository checkouts.
 - Accidental leaks of secrets or personal details into notes, reasons, logs, or shared Git directories.
 - Malformed, oversized, duplicate-key, or non-UTF-8 hook inputs trying to hang or break agent sessions.
 - Path traversal, symlinks escaping repository roots, and corrupted state/tombstone files (fail-closed in guards and layered merge).
-- Binary diffs touching guarded paths in `passdown guard check`, which fail closed with `match_kind: "binary_diff"` because binary content cannot be inspected offline.
+- Binary diffs touching guarded paths in `passdown guard check`, which report `match_kind: "binary_diff"` in the guard's own mode (`block` guards fail closed with exit `1`; `warn` guards emit a warning and exit `0`) because binary content cannot be inspected offline.
 
 ### Out of scope
 

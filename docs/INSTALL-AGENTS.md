@@ -97,7 +97,7 @@ Pass `--data-dir <dir>` when using a custom data directory. See `integrations/sk
 | `passdown handover --from <owner>` | Preview SHA-256 digest to transfer (`--to <new-owner>`) or `--archive` notes across private, repo-shared, and optional external layers; apply only with `--confirm <digest>` |
 | `passdown agents-index` | Preview, `--check`, or `--write` the bounded team-shared `how`-note index in `AGENTS.md` (team layers only; private notes excluded) |
 | `passdown pr-check` | Offline unified-diff check against affected notes |
-| `passdown guard <subcmd>` | Add, test, check (fails closed with `match_kind: "binary_diff"` on binary diffs touching guarded paths), promote (`promote <id> --guards-dir <dir>`), record (`--outcome <accepted\|overridden>` or `--reset`), or list syntax-aware guards |
+| `passdown guard <subcmd>` | Add, test, check (reports `match_kind: "binary_diff"` in the guard's mode on binary diffs touching guarded paths: `block` fails, `warn` warns), promote (`promote <id> --guards-dir <dir>`), record (`--outcome <accepted\|overridden>` or `--reset`), or list syntax-aware guards |
 | `passdown setup-hooks` | Install or `--uninstall` hooks for `claude`, `agy`, or `codex` (supports `--data-dir <dir>` and `--timeout <1..600>`) |
 | `passdown status` | Inspect initialization, counts, corrupt files, events, and hook diagnostics |
 | `passdown open` | Write self-contained static HTML hub (`0600` on Unix; never launches a browser) |
@@ -136,6 +136,6 @@ The workflow loads `.passdown/guards` and `.passdown/notes` from `github.event.p
 
 Because `pr-check` evaluates notes from the base commit, any edit to a cited file fails the check even when the quote or section stays intact (`pointers_only` or `file_changed_since`), and updating or withdrawing that note in the same PR will not clear the check. Update or withdraw the note in a prior PR, or pass `--warn-only` to `passdown pr-check` if you want advisory note checks while keeping `guard check` blocking.
 
-`passdown guard check` also fails closed on binary diffs touching guarded paths (emitting `match_kind: "binary_diff"` with `"binary diff cannot be inspected offline: ..."`) because binary content cannot be inspected offline.
+`passdown guard check` reports `match_kind: "binary_diff"` (with `"binary diff cannot be inspected offline: ..."`) on binary diffs touching guarded paths because binary content cannot be inspected offline; it uses the guard's own mode (`block` guards fail the check with exit `1`, while `warn` guards emit a warning and exit `0`).
 
 Protect `.github/workflows/passdown-pr-check.yml` with branch rulesets or CODEOWNERS review so a PR cannot weaken the check definition itself.
