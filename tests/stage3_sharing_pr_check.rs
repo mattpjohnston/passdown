@@ -2460,8 +2460,52 @@ diff --cc merged.rs
         vec!["left.rs", "merged.rs", "right.rs"]
     );
 
-    // Real git -c diff.mnemonicPrefix=true diff piped to pr-check CLI matches pinned note.
+    // Round-2 regressions + real git mnemonicPrefix CLI check.
+    check_round2_diff_regressions()?;
     check_real_git_mnemonic_pr_check()
+}
+
+fn check_round2_diff_regressions() -> Result<(), Box<dyn Error>> {
+    let noprefix_real_a_rename = "\
+diff --git a/lib.rs docs w/lib.rs
+similarity index 100%
+rename from a/lib.rs
+rename to docs w/lib.rs
+";
+    assert_eq!(
+        parse_unified_diff(noprefix_real_a_rename)?,
+        vec!["a/lib.rs", "docs w/lib.rs"]
+    );
+    let prefixed_copy_with_w = "\
+diff --git a/src/old.rs b/src/docs w/new.rs
+copy from src/old.rs
+copy to src/docs w/new.rs
+--- a/src/old.rs
++++ b/src/docs w/new.rs
+@@ -1,1 +1,1 @@
+-old
++new
+";
+    assert_eq!(
+        parse_unified_diff(prefixed_copy_with_w)?,
+        vec!["src/docs w/new.rs", "src/old.rs"]
+    );
+    for malformed in [
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n",
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n+extra\n",
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n@@ -5,1 +5,1 @@\n-x\n+y\n",
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n@@ -5,1 +5,1 @@\n-x\n",
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n stray\n",
+    ] {
+        let err = parse_unified_diff(malformed)
+            .err()
+            .ok_or("expected malformed diff error")?;
+        assert!(
+            matches!(err, passdown::pr_check::PrCheckError::MalformedDiff(_)),
+            "expected MalformedDiff for {malformed:?}, got {err:?}"
+        );
+    }
+    Ok(())
 }
 
 fn check_real_git_mnemonic_pr_check() -> Result<(), Box<dyn Error>> {

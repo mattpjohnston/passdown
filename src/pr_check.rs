@@ -234,6 +234,17 @@ struct RawDiffPairRef<'a> {
     prefix_pair: Option<PrefixPair>,
 }
 
+struct PendingGitHeader {
+    raw: Option<RawDiffPair>,
+    line: String,
+    quoted: bool,
+}
+
+enum ExplicitPrefixMatch {
+    NoPrefix,
+    Pair(PrefixPair),
+}
+
 #[derive(Default)]
 struct DiffSectionState {
     kind: SectionKind,
@@ -241,7 +252,7 @@ struct DiffSectionState {
     cur_path: Option<String>,
     combined_path: Option<String>,
     git_dest: GitDest,
-    pending_git_raw: Option<RawDiffPair>,
+    pending_git: Option<PendingGitHeader>,
     pending_ambiguous: Option<(String, bool, bool)>,
     pending_minus_raw: Option<String>,
     prefix_pair: Option<PrefixPair>,
@@ -265,7 +276,7 @@ impl DiffSectionState {
     fn clear_after_first_hunk(&mut self) {
         self.kind = SectionKind::Plain;
         self.git_dest = GitDest::None;
-        self.pending_git_raw = None;
+        self.pending_git = None;
         self.pending_ambiguous = None;
         self.pending_minus_raw = None;
         self.prefix_pair = None;
@@ -344,11 +355,51 @@ impl DiffParserCtx {
     }
 
     fn resolve_pending_git_header(&mut self) -> Result<(), PrCheckError> {
+        let Some(pending) = self.state.pending_git.take() else {
+            return Ok(());
+        };
+        let PendingGitHeader {
+            raw: maybe_raw,
+            line: raw_line,
+            quoted: was_quoted,
+        } = pending;
+
+        if let (Some(pf), Some(pt)) = (
+            self.state.pair_from.as_deref(),
+            self.state.pair_to.as_deref(),
+        ) {
+            if let Some(explicit_match) = match_prefix_pair_against_explicit(&raw_line, pf, pt) {
+                self.state.prefix_pair = match explicit_match {
+                    ExplicitPrefixMatch::NoPrefix => None,
+                    ExplicitPrefixMatch::Pair(pair) => Some(pair),
+                };
+                return Ok(());
+            }
+            if !was_quoted {
+                if let Some(RawDiffPair {
+                    old_raw,
+                    new_raw,
+                    prefix_pair: candidate_pair,
+                }) = maybe_raw
+                {
+                    if old_raw == pf && new_raw == pt {
+                        self.state.prefix_pair = None;
+                    } else if candidate_pair.is_some_and(|(p1, p2)| {
+                        strip_expected_prefix(&old_raw, p1) == pf
+                            && strip_expected_prefix(&new_raw, p2) == pt
+                    }) {
+                        self.state.prefix_pair = candidate_pair;
+                    }
+                }
+                return Ok(());
+            }
+        }
+
         let Some(RawDiffPair {
             old_raw: raw_old,
             new_raw: raw_new,
             prefix_pair: candidate_pair,
-        }) = self.state.pending_git_raw.take()
+        }) = maybe_raw
         else {
             return Ok(());
         };
@@ -448,8 +499,7 @@ impl DiffParserCtx {
             ));
         }
         if self.in_combined_hunk() {
-            self.consume_combined_hunk_line(line);
-            return Ok(());
+            return self.consume_combined_hunk_line(line);
         }
         if let Some(content) = line.strip_prefix('+') {
             if self.new_rem == 0 {
@@ -487,6 +537,10 @@ impl DiffParserCtx {
             }
             self.old_rem = self.old_rem.saturating_sub(1);
             self.new_rem = self.new_rem.saturating_sub(1);
+        } else if !line.starts_with('\\') {
+            return Err(PrCheckError::MalformedDiff(
+                "truncated diff hunk: malformed line inside hunk".to_owned(),
+            ));
         }
         // `\ No newline at end of file` leaves both counters unchanged.
         if self.old_rem == 0 && self.new_rem == 0 {
@@ -497,27 +551,49 @@ impl DiffParserCtx {
         Ok(())
     }
 
-    fn consume_combined_hunk_line(&mut self, line: &str) {
+    fn consume_combined_hunk_line(&mut self, line: &str) -> Result<(), PrCheckError> {
         if line.starts_with('\\') {
-            return;
+            return Ok(());
         }
         let num_parents = self.combined_old_rem.len();
         if line.is_empty() {
+            if self.new_rem == 0 || self.combined_old_rem.contains(&0) {
+                return Err(PrCheckError::MalformedDiff(
+                    "truncated combined hunk: unexpected context line".to_owned(),
+                ));
+            }
             for rem in &mut self.combined_old_rem {
                 *rem = rem.saturating_sub(1);
             }
             self.new_rem = self.new_rem.saturating_sub(1);
         } else {
-            let prefix = line.as_bytes().get(..num_parents).unwrap_or(&[]);
-            if !prefix.is_empty() && prefix.iter().all(|b| matches!(*b, b'+' | b'-' | b' ')) {
-                let has_minus = prefix.contains(&b'-');
-                if !has_minus {
-                    self.new_rem = self.new_rem.saturating_sub(1);
+            let Some(prefix) = line.as_bytes().get(..num_parents) else {
+                return Err(PrCheckError::MalformedDiff(
+                    "truncated combined hunk: malformed line inside hunk".to_owned(),
+                ));
+            };
+            if !prefix.iter().all(|b| matches!(*b, b'+' | b'-' | b' ')) {
+                return Err(PrCheckError::MalformedDiff(
+                    "truncated combined hunk: malformed line inside hunk".to_owned(),
+                ));
+            }
+            let has_minus = prefix.contains(&b'-');
+            if !has_minus {
+                if self.new_rem == 0 {
+                    return Err(PrCheckError::MalformedDiff(
+                        "truncated combined hunk: unexpected added line".to_owned(),
+                    ));
                 }
-                for (rem, &col) in self.combined_old_rem.iter_mut().zip(prefix.iter()) {
-                    if (has_minus && col == b'-') || (!has_minus && col == b' ') {
-                        *rem = rem.saturating_sub(1);
+                self.new_rem = self.new_rem.saturating_sub(1);
+            }
+            for (rem, &col) in self.combined_old_rem.iter_mut().zip(prefix.iter()) {
+                if (has_minus && col == b'-') || (!has_minus && col == b' ') {
+                    if *rem == 0 {
+                        return Err(PrCheckError::MalformedDiff(
+                            "truncated combined hunk: unexpected parent line".to_owned(),
+                        ));
                     }
+                    *rem = rem.saturating_sub(1);
                 }
             }
         }
@@ -525,23 +601,29 @@ impl DiffParserCtx {
             self.combined_old_rem.clear();
             self.state.clear_after_first_hunk();
         }
+        Ok(())
     }
 
     fn handle_diff_git(&mut self, rest: &str) -> Result<(), PrCheckError> {
         self.finalize_section()?;
         self.state.reset(SectionKind::DiffGit);
-        match parse_diff_git_paths(rest)? {
-            DiffGitHeader::Paths(pair) => {
-                self.state.pending_git_raw = Some(pair);
-            }
+        let trimmed = rest.trim_start();
+        let raw = match parse_diff_git_paths(rest)? {
+            DiffGitHeader::Paths(pair) => Some(pair),
             DiffGitHeader::Ambiguous => {
                 self.state.pending_ambiguous = Some((
                     sanitize_or_redact_secret("diff_header", rest, 160, "[redacted]"),
                     false,
                     false,
                 ));
+                None
             }
-        }
+        };
+        self.state.pending_git = Some(PendingGitHeader {
+            raw,
+            line: trimmed.to_owned(),
+            quoted: trimmed.starts_with('"') || trimmed.contains(" \""),
+        });
         Ok(())
     }
 
@@ -570,7 +652,12 @@ impl DiffParserCtx {
         if self.state.phase == SectionPhase::AfterPlus || self.state.saw_any_hunk {
             self.finalize_section()?;
             self.state.reset(SectionKind::Plain);
-        } else if self.state.pending_git_raw.is_some() {
+        } else if self
+            .state
+            .pending_git
+            .as_ref()
+            .is_some_and(|p| p.raw.is_some())
+        {
             self.resolve_pending_git_header()?;
             if self.state.rename_from.is_some() && !self.matches_rename_from(&decoded) {
                 self.finalize_section()?;
@@ -710,17 +797,7 @@ impl DiffParserCtx {
         Ok(())
     }
 
-    fn handle_line(&mut self, line: &str) -> Result<(), PrCheckError> {
-        if self.in_hunk() {
-            return self.consume_hunk_line(line);
-        }
-        if self.state.phase == SectionPhase::InBinaryPatch {
-            if !starts_next_diff_section(line) {
-                return Ok(());
-            }
-            self.finalize_section()?;
-            self.state.reset(SectionKind::Plain);
-        }
+    fn handle_hunk_header_line(&mut self, line: &str) -> Result<bool, PrCheckError> {
         if let Some((parent_counts, new_count)) = parse_combined_hunk_header(line) {
             self.resolve_pending_git_header()?;
             self.flush_pending_minus()?;
@@ -736,7 +813,7 @@ impl DiffParserCtx {
                 self.combined_old_rem.clear();
                 self.state.clear_after_first_hunk();
             }
-            return Ok(());
+            return Ok(true);
         }
         if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header(line) {
             self.resolve_pending_git_header()?;
@@ -759,6 +836,23 @@ impl DiffParserCtx {
                 self.flush_hunk();
                 self.state.clear_after_first_hunk();
             }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn handle_line(&mut self, line: &str) -> Result<(), PrCheckError> {
+        if self.in_hunk() {
+            return self.consume_hunk_line(line);
+        }
+        if self.state.phase == SectionPhase::InBinaryPatch {
+            if !starts_next_diff_section(line) {
+                return Ok(());
+            }
+            self.finalize_section()?;
+            self.state.reset(SectionKind::Plain);
+        }
+        if self.handle_hunk_header_line(line)? {
             return Ok(());
         }
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -804,8 +898,36 @@ impl DiffParserCtx {
         if line == "GIT binary patch" {
             return self.handle_git_binary_patch();
         }
+        if self.state.saw_any_hunk
+            && (line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with(' ')
+                || line.starts_with("@@"))
+        {
+            return Err(PrCheckError::MalformedDiff(
+                "unexpected hunk line outside declared hunk count".to_owned(),
+            ));
+        }
         Ok(())
     }
+}
+
+fn match_prefix_pair_against_explicit(
+    raw_line: &str,
+    pf: &str,
+    pt: &str,
+) -> Option<ExplicitPrefixMatch> {
+    if raw_line == format!("{pf} {pt}") {
+        return Some(ExplicitPrefixMatch::NoPrefix);
+    }
+    for &p1 in MNEMONIC_PREFIXES {
+        for &p2 in MNEMONIC_PREFIXES {
+            if p1 != p2 && raw_line == format!("{}/{pf} {}/{pt}", char::from(p1), char::from(p2)) {
+                return Some(ExplicitPrefixMatch::Pair((p1, p2)));
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_diff_sections(
@@ -813,10 +935,13 @@ pub(crate) fn parse_diff_sections(
     mode: DiffParseMode,
 ) -> Result<ParsedDiff, PrCheckError> {
     let without_bom = diff_text.strip_prefix('\u{FEFF}').unwrap_or(diff_text);
+    let body = without_bom.strip_suffix('\n').unwrap_or(without_bom);
     let mut ctx = DiffParserCtx::new(mode);
-    for raw_line in without_bom.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        ctx.handle_line(line)?;
+    if !body.is_empty() {
+        for raw_line in body.split('\n') {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            ctx.handle_line(line)?;
+        }
     }
     ctx.finalize_section()?;
     Ok(ParsedDiff {

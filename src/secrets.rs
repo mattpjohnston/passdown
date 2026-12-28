@@ -970,9 +970,7 @@ struct KvScanMemo {
     unquoted_trimmed_end: usize,
     unquoted_last_digit: Option<usize>,
     unquoted_last_dcolon: Option<usize>,
-    unquoted_last_close_paren: Option<usize>,
-    unquoted_last_close_brace: Option<usize>,
-    unquoted_brace_mode: u8,
+    unquoted_last_delim: Option<usize>,
     unquoted_last_placeholder_start: Option<usize>,
     unquoted_mask_tail_start: usize,
     unquoted_same_tail_start: usize,
@@ -980,6 +978,14 @@ struct KvScanMemo {
 
 fn in_span(span: (usize, usize), pos: usize) -> bool {
     pos >= span.0 && pos < span.1
+}
+
+fn is_unquoted_reuse_breaker(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b',' | b';' | b')' | b']' | b'}' | b'(' | b'"' | b'\'' | b'#'
+        )
 }
 
 fn brace_mode_at(bytes: &[u8], start: usize) -> u8 {
@@ -991,22 +997,19 @@ fn brace_mode_at(bytes: &[u8], start: usize) -> u8 {
 }
 
 impl KvScanMemo {
-    fn can_reuse_unquoted(&self, start: usize, bytes: &[u8]) -> bool {
+    fn can_reuse_unquoted(&self, start: usize) -> bool {
         if start < self.unquoted_span_start || start >= self.unquoted_span_end {
             return false;
         }
-        if self.unquoted_last_close_paren.is_some_and(|p| p >= start) {
-            return false;
-        }
-        let mode = brace_mode_at(bytes, start);
-        mode == self.unquoted_brace_mode || self.unquoted_last_close_brace.is_none_or(|p| p < start)
+        // Any delimiter, quote, paren, brace closer, or `#` at or after `start`
+        // can terminate or reshape the rescan from `start` differently from the outer span.
+        self.unquoted_last_delim.is_none_or(|p| p < start)
     }
 
     fn record_unquoted(&mut self, start: usize, end: usize, text: &str) {
         let bytes = text.as_bytes();
         self.unquoted_span_start = start;
         self.unquoted_span_end = end;
-        self.unquoted_brace_mode = brace_mode_at(bytes, start);
         let mut trimmed_end = end;
         while trimmed_end > start
             && bytes
@@ -1019,8 +1022,10 @@ impl KvScanMemo {
         let span = bytes.get(start..end).unwrap_or(&[]);
         self.unquoted_last_digit = span.iter().rposition(u8::is_ascii_digit).map(|p| start + p);
         self.unquoted_last_dcolon = span.windows(2).rposition(|w| w == b"::").map(|p| start + p);
-        self.unquoted_last_close_paren = span.iter().rposition(|&b| b == b')').map(|p| start + p);
-        self.unquoted_last_close_brace = span.iter().rposition(|&b| b == b'}').map(|p| start + p);
+        self.unquoted_last_delim = span
+            .iter()
+            .rposition(|&b| is_unquoted_reuse_breaker(b))
+            .map(|p| start + p);
 
         let trimmed_slice = text.get(start..trimmed_end).unwrap_or("");
         self.unquoted_last_placeholder_start =
@@ -2502,7 +2507,7 @@ fn extract_assignment_value<'a>(
         return None;
     }
 
-    if memo.can_reuse_unquoted(start, bytes) {
+    if memo.can_reuse_unquoted(start) {
         let end = memo.unquoted_span_end;
         if end == start {
             return None;
@@ -2540,28 +2545,29 @@ fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> usize {
             end += 1;
             continue;
         }
-        if paren_depth > 0
-            && matches!(b, b'"' | b'\'')
-            && end.saturating_sub(start) <= CALL_SCAN_MAX_BYTES
-        {
+        let within_call_budget = end.saturating_sub(start) <= CALL_SCAN_MAX_BYTES;
+        if paren_depth > 0 && matches!(b, b'"' | b'\'') && within_call_budget {
             in_inner_quote = Some(b);
             end += 1;
             continue;
         }
-        if b == b'(' {
+        if !within_call_budget && matches!(b, b'(' | b')') {
+            break;
+        }
+        if within_call_budget && b == b'(' {
             paren_depth += 1;
             end += 1;
             continue;
         }
-        if b == b')' && paren_depth > 0 {
+        if within_call_budget && b == b')' && paren_depth > 0 {
             paren_depth -= 1;
             end += 1;
+            if paren_depth == 0 {
+                end = consume_call_subscripts(bytes, start, end);
+            }
             continue;
         }
-        if paren_depth > 0
-            && end.saturating_sub(start) <= CALL_SCAN_MAX_BYTES
-            && !matches!(b, b'\n' | b'\r')
-        {
+        if paren_depth > 0 && within_call_budget && !matches!(b, b'\n' | b'\r') {
             end += 1;
             continue;
         }
@@ -2582,6 +2588,49 @@ fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> usize {
         end += 1;
     }
     end
+}
+
+fn consume_call_subscripts(bytes: &[u8], start: usize, mut pos: usize) -> usize {
+    while bytes.get(pos) == Some(&b'[') && pos.saturating_sub(start) <= CALL_SCAN_MAX_BYTES {
+        let mut depth = 1usize;
+        let mut quote: Option<u8> = None;
+        let mut cur = pos + 1;
+        let mut closed = None;
+        while let Some(&b) = bytes.get(cur) {
+            if b == b'\n' || b == b'\r' || cur.saturating_sub(start) > CALL_SCAN_MAX_BYTES {
+                break;
+            }
+            if let Some(q) = quote {
+                if b == b'\\' {
+                    cur = (cur + 2).min(bytes.len());
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                cur += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed = Some(cur + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            cur += 1;
+        }
+        let Some(next) = closed else {
+            break;
+        };
+        pos = next;
+    }
+    pos
 }
 
 fn extract_triple_quoted_value<'a>(
@@ -2768,7 +2817,28 @@ fn is_call_like_expression(value: &str) -> bool {
         };
         for arg in args {
             let trimmed = arg.trim();
-            if trimmed.is_empty() || is_quoted_arg(trimmed) || is_ident_or_path_arg(trimmed) {
+            if trimmed.is_empty()
+                || is_quoted_arg(trimmed)
+                || is_ident_or_path_arg(trimmed)
+                || is_object_literal_arg(trimmed)
+            {
+                continue;
+            }
+            if let Some(rhs) = keyword_arg_value(trimmed) {
+                if is_quoted_arg(rhs)
+                    || is_ident_or_path_arg(rhs)
+                    || is_ascii_digits_arg(rhs)
+                    || is_object_literal_arg(rhs)
+                {
+                    continue;
+                }
+                if rhs.contains('(') {
+                    stack.push(rhs);
+                    continue;
+                }
+                return false;
+            }
+            if is_simple_expr_arg(trimmed) {
                 continue;
             }
             if trimmed.contains('(') {
@@ -2814,13 +2884,27 @@ fn split_call_args_if_valid(expr: &str) -> Option<Vec<&str>> {
     }
     let (close_rel, args) = parse_balanced_call_args(after_open)?;
     let tail = after_open.get(close_rel + 1..)?;
-    let tail_ok = tail.is_empty() || tail.starts_with('.') || tail == "?" || tail == "!";
-    tail_ok.then_some(args)
+    is_valid_call_tail(tail).then_some(args)
+}
+
+fn is_valid_call_tail(mut tail: &str) -> bool {
+    while let Some(after_open) = tail.strip_prefix('[') {
+        let Some((inner, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        let key = inner.trim();
+        if !(is_quoted_arg(key) || is_ident_or_path_arg(key) || is_ascii_digits_arg(key)) {
+            return false;
+        }
+        tail = rest;
+    }
+    tail.is_empty() || tail.starts_with('.') || tail == "?" || tail == "!"
 }
 
 fn parse_balanced_call_args(after_open: &str) -> Option<(usize, Vec<&str>)> {
     let bytes = after_open.as_bytes();
-    let (mut depth, mut arg_start) = (1usize, 0usize);
+    let (mut depth, mut brace_depth, mut bracket_depth, mut arg_start) =
+        (1usize, 0usize, 0usize, 0usize);
     let mut quote: Option<u8> = None;
     let mut args = Vec::new();
     let mut idx = 0usize;
@@ -2838,15 +2922,22 @@ fn parse_balanced_call_args(after_open: &str) -> Option<(usize, Vec<&str>)> {
         }
         match b {
             b'"' | b'\'' => quote = Some(b),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.checked_sub(1)?,
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.checked_sub(1)?,
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
                 if depth == 0 {
+                    if brace_depth != 0 || bracket_depth != 0 {
+                        return None;
+                    }
                     args.push(after_open.get(arg_start..idx)?);
                     return Some((idx, args));
                 }
             }
-            b',' if depth == 1 => {
+            b',' if depth == 1 && brace_depth == 0 && bracket_depth == 0 => {
                 args.push(after_open.get(arg_start..idx)?);
                 arg_start = idx + 1;
             }
@@ -2855,6 +2946,164 @@ fn parse_balanced_call_args(after_open: &str) -> Option<(usize, Vec<&str>)> {
         idx += 1;
     }
     None
+}
+
+fn is_ascii_digits_arg(arg: &str) -> bool {
+    !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn keyword_arg_value(arg: &str) -> Option<&str> {
+    let (key, rest) = arg.split_once('=')?;
+    if rest.starts_with(['=', '>']) {
+        return None;
+    }
+    let key = key.trim();
+    let bytes = key.as_bytes();
+    let valid_key = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    valid_key.then(|| rest.trim())
+}
+
+fn is_object_literal_arg(arg: &str) -> bool {
+    let Some(inner) = arg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some(entries) = split_top_level_commas(trimmed) else {
+        return false;
+    };
+    entries.into_iter().all(|entry| {
+        let e = entry.trim();
+        if e.is_empty() || is_ident_or_path_arg(e) {
+            return true;
+        }
+        let Some((k, v)) = split_first_top_level_colon(e) else {
+            return false;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        (is_quoted_arg(k) || is_ident_or_path_arg(k))
+            && (is_quoted_arg(v) || is_ident_or_path_arg(v) || is_ascii_digits_arg(v))
+    })
+}
+
+fn split_top_level_commas(text: &str) -> Option<Vec<&str>> {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut parts = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&b) = bytes.get(idx) {
+        if let Some(q) = quote {
+            if b == b'\\' {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'{' | b'}' | b'[' | b']' | b'(' | b')' => return None,
+            b',' => {
+                parts.push(text.get(start..idx)?);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    parts.push(text.get(start..)?);
+    Some(parts)
+}
+
+fn split_first_top_level_colon(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut idx = 0usize;
+    while let Some(&b) = bytes.get(idx) {
+        if let Some(q) = quote {
+            if b == b'\\' {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b':' => return Some((text.get(..idx)?, text.get(idx + 1..)?)),
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn is_simple_expr_arg(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut op_count = 0usize;
+    let mut idx = 0usize;
+    while let Some(&b) = bytes.get(idx) {
+        if let Some(q) = quote {
+            if b == b'\\' {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+            idx += 1;
+            continue;
+        }
+        let is_spaced_op = matches!(b, b'+' | b'-' | b'*' | b'/')
+            && idx > 0
+            && bytes.get(idx - 1).is_some_and(u8::is_ascii_whitespace)
+            && bytes.get(idx + 1).is_some_and(u8::is_ascii_whitespace);
+        if is_spaced_op {
+            let Some(operand) = arg.get(start..idx).map(str::trim) else {
+                return false;
+            };
+            if !(is_quoted_arg(operand)
+                || is_ident_or_path_arg(operand)
+                || is_ascii_digits_arg(operand))
+            {
+                return false;
+            }
+            op_count += 1;
+            start = idx + 1;
+        }
+        idx += 1;
+    }
+    if op_count == 0 || quote.is_some() {
+        return false;
+    }
+    let Some(last) = arg.get(start..).map(str::trim) else {
+        return false;
+    };
+    is_quoted_arg(last) || is_ident_or_path_arg(last) || is_ascii_digits_arg(last)
 }
 
 fn is_quoted_arg(arg: &str) -> bool {
@@ -3020,10 +3269,9 @@ fn is_env_var_ref(trimmed: &str) -> bool {
             && rest
                 .iter()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
-        let is_lower_snake = rest.contains(&b'_')
-            && rest.first().is_some_and(u8::is_ascii_lowercase)
+        let is_lower = rest.first().is_some_and(u8::is_ascii_lowercase)
             && rest.iter().all(|b| b.is_ascii_lowercase() || *b == b'_');
-        return is_upper || is_lower_snake;
+        return is_upper || is_lower;
     }
     false
 }

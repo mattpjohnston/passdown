@@ -1163,6 +1163,24 @@ fn prev_token_allows_jsx(prev: Option<&Token>) -> bool {
     }
 }
 
+fn skip_generic_string_literal(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            i = i.checked_add(2)?;
+            continue;
+        }
+        if b == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
     let Some(&first) = bytes.get(lt_pos + 1) else {
         return false;
@@ -1170,27 +1188,102 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
     if !first.is_ascii_uppercase() {
         return false;
     }
-    let mut depth = 1usize;
+    let (mut angle_depth, mut brace_depth) = (1usize, 0usize);
     let mut i = lt_pos + 1;
     while let Some(&b) = bytes.get(i) {
-        if matches!(b, b'\n' | b'\r' | b'"' | b'\'' | b'`' | b'{' | b';') {
+        if matches!(b, b'\n' | b'\r' | b'`' | b';') {
             return false;
         }
-        if b == b'<' {
-            depth += 1;
-        } else if b == b'>' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                let mut after = i + 1;
-                while matches!(bytes.get(after), Some(b' ' | b'\t')) {
-                    after += 1;
+        if matches!(b, b'"' | b'\'') {
+            let Some(next) = skip_generic_string_literal(bytes, i, b) else {
+                return false;
+            };
+            i = next;
+            continue;
+        }
+        match b {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'<' if brace_depth == 0 => angle_depth += 1,
+            b'>' if brace_depth == 0 => {
+                angle_depth = angle_depth.saturating_sub(1);
+                if angle_depth == 0 {
+                    let mut after = i + 1;
+                    while matches!(bytes.get(after), Some(b' ' | b'\t')) {
+                        after += 1;
+                    }
+                    if bytes.get(after) != Some(&b'(') {
+                        return false;
+                    }
+                    let slice = bytes.get(lt_pos + 1..i).unwrap_or(&[]);
+                    let has_ts_syntax =
+                        slice.windows(7).any(|w| w == b"extends") || slice.contains(&b',');
+                    if has_ts_syntax {
+                        return true;
+                    }
+                    let mut p_depth = 0usize;
+                    let mut j = after;
+                    while let Some(&pb) = bytes.get(j) {
+                        if matches!(pb, b'\n' | b'\r') {
+                            break;
+                        }
+                        if pb == b'(' {
+                            p_depth += 1;
+                        } else if pb == b')' {
+                            p_depth = p_depth.saturating_sub(1);
+                            if p_depth == 0 {
+                                let mut tail = j + 1;
+                                while matches!(bytes.get(tail), Some(b' ' | b'\t')) {
+                                    tail += 1;
+                                }
+                                return bytes.get(tail..tail + 2) == Some(b"=>")
+                                    || bytes.get(tail) == Some(&b':');
+                            }
+                        }
+                        j += 1;
+                    }
+                    return true;
                 }
-                return bytes.get(after) == Some(&b'(');
             }
+            _ => {}
         }
         i += 1;
     }
     false
+}
+
+fn is_inline_jsx_apostrophe(bytes: &[u8], i: usize) -> bool {
+    if i == 0
+        || !bytes.get(i - 1).is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
+    {
+        return false;
+    }
+    let mut start = i;
+    while start > 0 && bytes.get(start - 1).is_some_and(u8::is_ascii_alphanumeric) {
+        start -= 1;
+    }
+    let word = bytes.get(start..i).unwrap_or(&[]);
+    !matches!(
+        word,
+        b"return"
+            | b"throw"
+            | b"case"
+            | b"else"
+            | b"typeof"
+            | b"void"
+            | b"delete"
+            | b"in"
+            | b"of"
+            | b"new"
+            | b"await"
+            | b"yield"
+            | b"export"
+            | b"default"
+            | b"from"
+            | b"as"
+            | b"import"
+    )
 }
 
 fn is_url_scheme_before_slash_slash(bytes: &[u8], slash_pos: usize) -> bool {
@@ -1469,9 +1562,8 @@ fn lex_code_step(
         return next_i;
     }
     // Prose apostrophes in mid-JSX hunks without repo context (e.g. `Don't {eval(x)} can't`)
-    // never open JS string literals because a single-quoted string cannot follow an identifier.
-    if ctx.is_jsx && b == b'\'' && i > 0 && bytes.get(i - 1).is_some_and(u8::is_ascii_alphanumeric)
-    {
+    // never open JS string literals, while JS keywords like `return'eval(x)'` still do.
+    if ctx.is_jsx && b == b'\'' && is_inline_jsx_apostrophe(bytes, i) {
         ctx.unmatched_block_close = true;
         if keep_source {
             buf.out.push('\'');
@@ -2558,7 +2650,36 @@ fn evaluate_guard(
                 .as_deref()
                 .is_some_and(|src| guard.paths.iter().any(|g| glob_matches(g, src)));
             if !src_matched {
-                findings.extend(evaluate_moved_into_guarded_path(ctx, cache));
+                let moved = evaluate_moved_into_guarded_path(ctx, cache);
+                if file.hunks.is_empty() {
+                    findings.extend(moved);
+                    continue;
+                }
+                let hunk_states_opt = cache.hunk_states_for(file, lang, is_jsx, opts.repo_root);
+                let has_context = hunk_states_opt.is_some();
+                let mut hunk_findings = Vec::new();
+                for (idx, hunk) in file.hunks.iter().enumerate() {
+                    let states = hunk_states_opt
+                        .and_then(|slice| slice.get(idx))
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(finding) = evaluate_hunk(ctx, hunk, states, has_context) {
+                        hunk_findings.push(finding);
+                    }
+                }
+                for finding in hunk_findings {
+                    findings.push(finding);
+                }
+                for finding in moved {
+                    let dup = findings.iter().any(|existing| {
+                        existing.path == finding.path
+                            && existing.line == finding.line
+                            && existing.match_kind == finding.match_kind
+                    });
+                    if !dup {
+                        findings.push(finding);
+                    }
+                }
                 continue;
             }
         }

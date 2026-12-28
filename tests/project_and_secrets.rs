@@ -18,7 +18,7 @@ use passdown::project::{
     load_project, normalize_remote_url, normalize_remote_url_with_base, parse_mounts_is_network,
     project_paths, resolve_data_dir_with_env, ProjectError,
 };
-use passdown::secrets::{scan_note, scan_text, Severity};
+use passdown::secrets::{sanitize_or_redact_secret, scan_note, scan_text, Severity};
 use passdown::section::sha256_normalized;
 
 fn collect_tree(root: &Path) -> Result<BTreeSet<PathBuf>, Box<dyn Error>> {
@@ -1934,6 +1934,13 @@ fn check_new_scanner_benign_controls() {
         "password=${DB_PASSWORD}",
         "password=load_key()",
         "password=os.getenv(\"DB_PASSWORD\", None)",
+        "password=os.getenv(\"DB_PASSWORD\", default=None)",
+        "password = get_secret(\"db/password\", timeout=30)",
+        "password = get_secret(name=\"db/password\")",
+        "password = get_secret(\"db\")[\"password\"]",
+        "password = getpass.getpass(prompt=\"Password: \")",
+        "const password = getSecret({ name: \"db\" });",
+        "password = hash(password + salt)",
         "password = input(\"Enter password: \")",
         "api_key = os.getenv(\"API_KEY\", \"\")",
         "password = get_secret(\"db\", \"prod\")",
@@ -1941,6 +1948,7 @@ fn check_new_scanner_benign_controls() {
         "cli --password \"$(pass show database)\"",
         "cli --password=\"$(pass show database)\"",
         "password=$db_password",
+        "password=$dbpassword",
         "Authorization: Bearer $access_token",
         "Authorization: Basic authentication is disabled.",
         "Authorization: token expiration is handled elsewhere.",
@@ -1963,4 +1971,25 @@ fn check_new_scanner_benign_controls() {
     assert!(scan_text("body", &nested_secret)
         .iter()
         .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret));
+
+    // Nested unclosed/closed calls with trailing placeholder must not suppress inner secret.
+    let inner = ["MockValue", "9876"].concat();
+    for sample in [
+        format!("password=load(password={inner}, other=xxx,\n)"),
+        format!("password=load(password={inner}, other=xxx)"),
+        format!("password=load(password={inner} other=xxx"),
+    ] {
+        let findings = scan_text("body", &sample);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret),
+            "missed nested secret in {sample:?}: {findings:?}"
+        );
+        assert_no_raw_secret_leaked(&findings, &[&inner]);
+        assert_eq!(
+            sanitize_or_redact_secret("body", &sample, 200, "[redacted]"),
+            "[redacted]"
+        );
+    }
 }

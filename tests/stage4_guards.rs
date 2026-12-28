@@ -1720,10 +1720,10 @@ fn condition_regression_catches_removed_safety_check_and_added_risk() -> Result<
         pattern: "allow_cleanup".to_owned(),
     }];
     unless_rust.bad_example =
-        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +10,2 @@\n fs::remove_dir_all(tmp);\n-allow_cleanup();\n}\n"
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +10,2 @@\n fs::remove_dir_all(tmp);\n-allow_cleanup();\n }\n"
             .to_owned();
     unless_rust.bad_variant =
-        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,2 +2,2 @@\n-fs::remove_dir_all(tmp); allow_cleanup();\n+fs::remove_dir_all(tmp);\n"
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,1 +2,1 @@\n-fs::remove_dir_all(tmp); allow_cleanup();\n+fs::remove_dir_all(tmp);\n"
             .to_owned();
     let unless_gate = run_admission_gate(&unless_rust, &[]);
     assert!(unless_gate.passed, "{:?}", unless_gate.checks);
@@ -3461,5 +3461,90 @@ fn guards_loader_errors_omit_absolute_parent_paths() -> Result<(), Box<dyn Error
         .to_string();
     assert!(missing_err.contains("missing-guards"), "{missing_err}");
     assert!(!missing_err.contains(parent_str.as_ref()), "{missing_err}");
+    Ok(())
+}
+
+#[test]
+fn partial_rename_still_checks_staged_hunks_when_dest_is_clean() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    fs::create_dir_all(tmp.path().join("src/auth"))?;
+    fs::write(
+        tmp.path().join("src/auth/moved.rs"),
+        "pub fn clean() -> u32 { 1 }\n",
+    )?;
+    let guard = Guard {
+        id: NoteId::parse("no-eval-auth")?,
+        note_id: NoteId::parse("dont-eval")?,
+        mode: GuardMode::Block,
+        paths: vec!["src/auth/**".to_owned()],
+        language: GuardLanguage::Rust,
+        pattern: "eval(".to_owned(),
+        bad_example: "eval(1);".to_owned(),
+        bad_variant: "eval(2);".to_owned(),
+        safe_examples: vec!["safe(1);".to_owned()],
+        ..sample_rust_guard("no-eval-auth", "dont-eval")?
+    };
+    let diff = "\
+diff --git a/src/misc/old.rs b/src/auth/moved.rs
+similarity index 80%
+rename from src/misc/old.rs
+rename to src/auth/moved.rs
+--- a/src/misc/old.rs
++++ b/src/auth/moved.rs
+@@ -1,1 +1,1 @@
+-pub fn clean() -> u32 { 1 }
++pub fn bad() { eval(1); }
+";
+    let rep = check_diff_with_guards_in_repo(&[guard], vec![], diff, Some(tmp.path()))?;
+    assert_eq!(rep.findings.len(), 1, "{:?}", rep.findings);
+    assert_eq!(rep.findings[0].path, "src/auth/moved.rs");
+    assert_eq!(rep.findings[0].line, 1);
+    assert_eq!(rep.findings[0].mode, GuardMode::Block);
+    Ok(())
+}
+
+#[test]
+fn tsx_generic_arrows_and_js_keyword_quotes_stay_accurate() -> Result<(), Box<dyn Error>> {
+    let guard = Guard {
+        id: NoteId::parse("no-eval-tsx")?,
+        note_id: NoteId::parse("dont-eval")?,
+        mode: GuardMode::Block,
+        paths: vec!["**/*.tsx".to_owned()],
+        language: GuardLanguage::Auto,
+        pattern: "eval(".to_owned(),
+        bad_example: "const out = eval(input);".to_owned(),
+        bad_variant: "eval(x)".to_owned(),
+        safe_examples: vec!["const out = safe(input);".to_owned()],
+        ..sample_rust_guard("no-eval-tsx", "dont-eval")?
+    };
+    for (path, added, should_flag) in [
+        (
+            "src/a.tsx",
+            "const f = <T extends { id: string }>(x: T) => eval(x);",
+            true,
+        ),
+        (
+            "src/b.tsx",
+            "const f = <T extends {}>(x: T) => eval(x);",
+            true,
+        ),
+        (
+            "src/c.tsx",
+            "const f = <T = \"a\">(x: T) => x;\neval(z);",
+            true,
+        ),
+        ("src/d.tsx", "const g = () => { return'eval(x)'; };", false),
+        ("src/e.tsx", "<p>Don't {eval(x)} can't</p>", true),
+    ] {
+        let lines: Vec<&str> = added.lines().collect();
+        let diff = single_file_diff(path, &[], &lines);
+        let rep = check_diff_with_guards(std::slice::from_ref(&guard), vec![], &diff)?;
+        assert_eq!(
+            !rep.findings.is_empty(),
+            should_flag,
+            "path={path} added={added:?} findings={:?}",
+            rep.findings
+        );
+    }
     Ok(())
 }

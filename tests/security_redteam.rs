@@ -222,6 +222,22 @@ fn secrets_scan_is_linear_on_repeated_token_and_raw_strings() {
             "quadratic blowup on {unit:?} + {suffix:?}: {dt:?}"
         );
     }
+
+    // Balanced nested `a(` + placeholder + `)` must also stay linear (no O(n^2) close-paren rescan).
+    let balanced_single = format!("password={}xxx{}", "a(".repeat(4_000), ")".repeat(4_000));
+    let balanced_repeated = format!("{}xxx{}", "password=a(".repeat(4_000), ")".repeat(4_000));
+    for (label, sample) in [
+        ("balanced_single", &balanced_single),
+        ("balanced_repeated", &balanced_repeated),
+    ] {
+        let t0 = Instant::now();
+        let _ = scan_text("body", sample);
+        let dt = t0.elapsed();
+        assert!(
+            dt <= std::time::Duration::from_secs(2),
+            "quadratic blowup on {label}: {dt:?}"
+        );
+    }
 }
 
 #[test]
