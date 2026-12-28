@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
+use common::{path_str as pstr, run_cli, snapshot_tree_ignoring, write_file};
 use serde_json::Value;
 
 use passdown::handover::{INDEX_END_MARKER, INDEX_START_MARKER};
@@ -27,35 +30,12 @@ struct Workspace {
     paths: ProjectPaths,
 }
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_passdown")
-}
-
 fn today() -> Result<CalendarDate, Box<dyn Error>> {
     Ok(TODAY.parse()?)
 }
 
-fn pstr(path: &Path) -> Result<&str, Box<dyn Error>> {
-    path.to_str()
-        .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()).into())
-}
-
-fn write_file(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(())
-}
-
 fn make_git_repo(root: &Path, remote: &str) -> Result<(), Box<dyn Error>> {
-    let git_dir = root.join(".git");
-    fs::create_dir_all(&git_dir)?;
-    write_file(&git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
-    write_file(
-        &git_dir.join("config"),
-        &format!("[remote \"origin\"]\n\turl = {remote}\n"),
-    )
+    common::make_git_repo(root, "main", Some(remote))
 }
 
 fn setup_workspace() -> Result<Workspace, Box<dyn Error>> {
@@ -187,10 +167,6 @@ fn put_note(dir: &Path, note: &Note) -> Result<PathBuf, Box<dyn Error>> {
     Ok(path)
 }
 
-fn run_cli(args: &[&str]) -> Result<Output, Box<dyn Error>> {
-    Ok(Command::new(bin()).args(args).output()?)
-}
-
 fn run_ws(ws: &Workspace, sub: &str, extra: &[&str]) -> Result<Output, Box<dyn Error>> {
     let mut args = vec![
         sub,
@@ -289,33 +265,7 @@ fn seed_three_layers(ws: &Workspace) -> Result<Vec<PathBuf>, Box<dyn Error>> {
 }
 
 fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, Box<dyn Error>> {
-    let mut out = BTreeMap::new();
-    walk_tree(root, root, &mut out)?;
-    Ok(out)
-}
-
-fn walk_tree(
-    base: &Path,
-    dir: &Path,
-    out: &mut BTreeMap<PathBuf, Vec<u8>>,
-) -> Result<(), Box<dyn Error>> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry_res in fs::read_dir(dir)? {
-        let path = entry_res?.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_dir() {
-            walk_tree(base, &path, out)?;
-        } else if meta.file_type().is_file() {
-            let rel = path.strip_prefix(base)?.to_path_buf();
-            if rel.file_name().and_then(|n| n.to_str()) == Some(".passdown.lock") {
-                continue;
-            }
-            out.insert(rel, fs::read(&path)?);
-        }
-    }
-    Ok(())
+    snapshot_tree_ignoring(root, &[".passdown.lock"])
 }
 
 fn synthetic_secret() -> String {

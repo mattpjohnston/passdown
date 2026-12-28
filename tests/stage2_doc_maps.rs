@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::error::Error;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+
+use common::{path_str, run_cli_with_stdin as run_cli};
 
 use passdown::hooks::{extract_targets, parse_hook_event, AgentKind};
 use passdown::note::{
@@ -20,25 +22,6 @@ use passdown::store::NoteStore;
 use passdown::truth_check::Verdict;
 use passdown::DEFAULT_MAX_HOOK_BYTES;
 use serde_json::{json, Value};
-
-const BIN: &str = env!("CARGO_BIN_EXE_passdown");
-
-fn run_cli(args: &[&str], stdin_bytes: &[u8]) -> Result<Output, Box<dyn Error>> {
-    let mut child = Command::new(BIN)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_bytes)?;
-    }
-    Ok(child.wait_with_output()?)
-}
-
-fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
-    Ok(path.to_str().ok_or("non-utf8 path")?)
-}
 
 fn init_fake_repo(root: &Path) -> Result<(), Box<dyn Error>> {
     let git_dir = root.join(".git");

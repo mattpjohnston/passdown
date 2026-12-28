@@ -1,26 +1,13 @@
-use std::error::Error;
-use std::io::Write;
-use std::process::{Command, Stdio};
+mod common;
 
+use std::error::Error;
+
+use common::run_cli_with_stdin as run_cli;
 use passdown::{parse_hook_payload, read_bounded, HookEnvelope, HookInputError};
 
 const VALID_HOOK: &[u8] = include_bytes!("fixtures/valid-hook.json");
 const VALID_BOM_HOOK: &[u8] = include_bytes!("fixtures/valid-bom-hook.json");
 const FAILING_DUP_CWD: &[u8] = include_bytes!("fixtures/failing-duplicate-cwd.json");
-
-fn run_cli(args: &[&str], stdin_bytes: &[u8]) -> Result<std::process::Output, Box<dyn Error>> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_passdown"))
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_bytes)?;
-    }
-    Ok(child.wait_with_output()?)
-}
 
 #[test]
 fn accepts_valid_hook_payload() -> Result<(), Box<dyn Error>> {

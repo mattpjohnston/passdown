@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
+
+use common::{path_str, run_cli, run_cli_in, synthetic_gh_token, write_file};
 
 use passdown::hooks::{
     extract_targets, format_codex_pointer_with_bin, format_codex_pointer_with_bin_and_data_dir,
@@ -24,59 +28,13 @@ use serde_json::{json, Value};
 
 const TODAY: &str = "2026-12-26";
 
-fn write_file(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(())
-}
-
-fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
-    path.to_str()
-        .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()).into())
-}
-
 fn make_git_repo(root: &Path, branch: &str) -> Result<(), Box<dyn Error>> {
-    let git_dir = root.join(".git");
-    fs::create_dir_all(&git_dir)?;
-    write_file(
-        &git_dir.join("HEAD"),
-        &format!("ref: refs/heads/{branch}\n"),
-    )?;
     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
-    write_file(
-        &git_dir.join("config"),
-        &format!("[remote \"origin\"]\n\turl = https://example.test/org/{name}.git\n"),
-    )?;
-    Ok(())
-}
-
-fn run_cli(args: &[&str]) -> Result<Output, Box<dyn Error>> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_passdown"))
-        .args(args)
-        .env_remove("PASSDOWN_DATA_DIR")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?)
-}
-
-fn run_cli_in(cwd: &Path, args: &[&str]) -> Result<Output, Box<dyn Error>> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_passdown"))
-        .current_dir(cwd)
-        .args(args)
-        .env_remove("PASSDOWN_DATA_DIR")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?)
-}
-
-fn synthetic_gh_token() -> String {
-    let prefix = ["gh", "p", "_"].concat();
-    let tail = ["a1b2c3", "d4e5f6", "g7h8i9", "j0k1l2"].concat();
-    format!("{prefix}{tail}")
+    common::make_git_repo(
+        root,
+        branch,
+        Some(&format!("https://example.test/org/{name}.git")),
+    )
 }
 
 fn make_command_note(id: &str, token: &str, body: &str) -> Result<Note, Box<dyn Error>> {

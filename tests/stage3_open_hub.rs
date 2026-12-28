@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
+use common::{path_str, run_cli, setup_project, synthetic_gh_token, write_file};
 use passdown::guards::{GuardCounters, GuardStats};
 use passdown::mcp::MAX_MCP_REPLY_BYTES;
 use passdown::note::{
@@ -19,64 +22,6 @@ use passdown::store::{CorruptNote, EventEntry, EventKind, EventLog, EventSummary
 use serde_json::{json, Value};
 
 const TODAY: &str = "2026-12-26";
-
-fn write_file(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(())
-}
-
-fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
-    path.to_str()
-        .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()).into())
-}
-
-fn make_fake_git_repo(root: &Path, branch: &str) -> Result<(), Box<dyn Error>> {
-    let git_dir = root.join(".git");
-    fs::create_dir_all(&git_dir)?;
-    write_file(
-        &git_dir.join("HEAD"),
-        &format!("ref: refs/heads/{branch}\n"),
-    )?;
-    write_file(
-        &git_dir.join("config"),
-        "[remote \"origin\"]\n\turl = ssh://git@example.test/org/demo.git\n",
-    )?;
-    Ok(())
-}
-
-fn run_cli(args: &[&str]) -> Result<Output, Box<dyn Error>> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_passdown"));
-    cmd.args(args)
-        .env_remove("PASSDOWN_DATA_DIR")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    Ok(cmd.output()?)
-}
-
-fn setup_project(tmp: &Path, branch: &str) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let repo = tmp.join("repo");
-    let data = tmp.join("data");
-    make_fake_git_repo(&repo, branch)?;
-    let init = run_cli(&[
-        "init",
-        "--repo",
-        path_str(&repo)?,
-        "--data-dir",
-        path_str(&data)?,
-    ])?;
-    assert!(init.status.success());
-    Ok((repo, data))
-}
-
-fn synthetic_gh_token() -> String {
-    let prefix = ["gh", "p", "_"].concat();
-    let tail = ["a1b2c3", "d4e5f6", "g7h8i9", "j0k1l2"].concat();
-    format!("{prefix}{tail}")
-}
 
 struct HubFixture<'a> {
     id: &'a str,

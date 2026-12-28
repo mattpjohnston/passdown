@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::Write as _;
@@ -8,6 +10,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use common::{make_git_repo as make_fake_git_repo, path_str, run_cli_full as run_cli, write_file};
 use serde_json::{json, Value};
 
 const TODAY: &str = "2026-12-25";
@@ -19,39 +22,6 @@ struct KeepSpec<'a> {
     src: &'a str,
     quote: &'a str,
     body: &'a str,
-}
-
-fn write_file(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(())
-}
-
-fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
-    path.to_str()
-        .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()).into())
-}
-
-fn make_fake_git_repo(
-    root: &Path,
-    branch: &str,
-    remote_url: Option<&str>,
-) -> Result<(), Box<dyn Error>> {
-    let git_dir = root.join(".git");
-    fs::create_dir_all(&git_dir)?;
-    write_file(
-        &git_dir.join("HEAD"),
-        &format!("ref: refs/heads/{branch}\n"),
-    )?;
-    if let Some(url) = remote_url {
-        write_file(
-            &git_dir.join("config"),
-            &format!("[remote \"origin\"]\n\turl = {url}\n"),
-        )?;
-    }
-    Ok(())
 }
 
 fn make_fake_linked_worktree(
@@ -74,38 +44,6 @@ fn make_fake_linked_worktree(
         &format!("gitdir: {}\n", canon_wt_git.display()),
     )?;
     Ok(())
-}
-
-fn run_cli(
-    args: &[&str],
-    stdin_bytes: &[u8],
-    cwd: Option<&Path>,
-    extra_env: &[(&str, &str)],
-) -> Result<Output, Box<dyn Error>> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_passdown"));
-    cmd.args(args)
-        .env_remove("CURSOR_VERSION")
-        .env_remove("CURSOR_TRACE_ID")
-        .env_remove("CURSOR_AGENT")
-        .env_remove("PASSDOWN_DATA_DIR")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    for &(k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(err) = stdin.write_all(stdin_bytes) {
-            if err.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(err.into());
-            }
-        }
-    }
-    Ok(child.wait_with_output()?)
 }
 
 fn init_repo(repo: &Path, data: &Path) -> Result<String, Box<dyn Error>> {

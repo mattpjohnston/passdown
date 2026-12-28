@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::io::Write as _;
@@ -59,14 +61,7 @@ fn run_cli_in(
 }
 
 fn make_git_repo(root: &Path) -> Result<(), Box<dyn Error>> {
-    let git_dir = root.join(".git");
-    fs::create_dir_all(&git_dir)?;
-    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
-    fs::write(
-        git_dir.join("config"),
-        "[remote \"origin\"]\n\turl = https://github.com/example/stage4.git\n",
-    )?;
-    Ok(())
+    common::make_git_repo(root, "main", Some("https://github.com/example/stage4.git"))
 }
 
 fn save_note_fixture(

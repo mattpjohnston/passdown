@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
+use common::{path_str, run_cli_with_stdin as run_cli, snapshot_tree, write_file};
 use serde_json::{json, Value};
 
 use passdown::note::{
@@ -31,80 +33,12 @@ fn today_date() -> Result<CalendarDate, Box<dyn Error>> {
     Ok(TODAY.parse()?)
 }
 
-fn path_str(path: &Path) -> Result<&str, Box<dyn Error>> {
-    path.to_str()
-        .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()).into())
-}
-
-fn write_file(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(())
-}
-
 fn make_git_repo(root: &Path, branch: &str) -> Result<(), Box<dyn Error>> {
-    let git_dir = root.join(".git");
-    fs::create_dir_all(&git_dir)?;
-    write_file(
-        &git_dir.join("HEAD"),
-        &format!("ref: refs/heads/{branch}\n"),
-    )?;
-    write_file(
-        &git_dir.join("config"),
-        "[remote \"origin\"]\n\turl = https://github.com/example/stage3-repo.git\n",
-    )?;
-    Ok(())
-}
-
-fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, Box<dyn Error>> {
-    let mut out = BTreeMap::new();
-    walk_tree(root, root, &mut out)?;
-    Ok(out)
-}
-
-fn walk_tree(
-    base: &Path,
-    dir: &Path,
-    out: &mut BTreeMap<PathBuf, Vec<u8>>,
-) -> Result<(), Box<dyn Error>> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry_res in fs::read_dir(dir)? {
-        let entry = entry_res?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_dir() {
-            walk_tree(base, &path, out)?;
-        } else if meta.file_type().is_file() {
-            let rel = path.strip_prefix(base)?.to_path_buf();
-            out.insert(rel, fs::read(&path)?);
-        }
-    }
-    Ok(())
-}
-
-fn run_cli(args: &[&str], stdin_bytes: &[u8]) -> Result<Output, Box<dyn Error>> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_passdown"));
-    cmd.args(args)
-        .env_remove("CURSOR_VERSION")
-        .env_remove("CURSOR_TRACE_ID")
-        .env_remove("CURSOR_AGENT")
-        .env_remove("PASSDOWN_DATA_DIR")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(err) = stdin.write_all(stdin_bytes) {
-            if err.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(err.into());
-            }
-        }
-    }
-    Ok(child.wait_with_output()?)
+    common::make_git_repo(
+        root,
+        branch,
+        Some("https://github.com/example/stage3-repo.git"),
+    )
 }
 
 fn build_code_note(

@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::write_file;
 use passdown::note::{
     CalendarDate, Evidence, Label, Note, NoteHeader, NoteId, PinKind, PinTarget, SectionRef,
     Sharing, Source, SourceKind, Status,
@@ -17,14 +20,6 @@ use passdown::project::{
 };
 use passdown::secrets::{scan_note, scan_text, Severity};
 use passdown::section::sha256_normalized;
-
-fn write_file(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(())
-}
 
 fn collect_tree(root: &Path) -> Result<BTreeSet<PathBuf>, Box<dyn Error>> {
     let mut entries = BTreeSet::new();
