@@ -2422,6 +2422,7 @@ Binary files a/deleted.bin and /dev/null differ
         "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,5 @@\n-a\n+b\n",
         "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,5 @@\n-a\ndiff --git a/src/b.rs b/src/b.rs\n",
         "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,5 @@\n-a\ndiff --cc src/b.rs\n",
+        "--- a/docs/x.md\n+++ b/docs/x.md\n@@ -1,1 +1,3 @@\n-a\n+b\n--- a/src/lib.rs\n+++ b/src/lib.rs\n",
         "diff --cc src/lib.rs\n@@@ -1,2 -1,1 +1,2 @@@\n ok\n",
     ] {
         let err = parse_unified_diff(truncated)
@@ -2432,6 +2433,32 @@ Binary files a/deleted.bin and /dev/null differ
             "expected MalformedDiff for {truncated:?}, got {err:?}"
         );
     }
+
+    // No-prefix rename containing ` w/` and combined multi-parent `--- a/` headers.
+    let noprefix_w = "\
+diff --git src/lib.rs docs w/lib.rs
+similarity index 100%
+rename from src/lib.rs
+rename to docs w/lib.rs
+";
+    assert_eq!(
+        parse_unified_diff(noprefix_w)?,
+        vec!["docs w/lib.rs", "src/lib.rs"]
+    );
+    let combined_parents = "\
+diff --cc merged.rs
+--- a/left.rs
+--- a/right.rs
++++ b/merged.rs
+@@@ -1 -1 +1 @@@
+- old1
+ -old2
+++new
+";
+    assert_eq!(
+        parse_unified_diff(combined_parents)?,
+        vec!["left.rs", "merged.rs", "right.rs"]
+    );
 
     // Real git -c diff.mnemonicPrefix=true diff piped to pr-check CLI matches pinned note.
     check_real_git_mnemonic_pr_check()

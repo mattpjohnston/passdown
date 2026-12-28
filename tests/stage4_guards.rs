@@ -3207,9 +3207,49 @@ similarity index 100%
 rename from src/a.rs
 rename to src/b.rs
 ";
-    let intra =
-        check_diff_with_guards_in_repo(&[block_guard], vec![], intra_rename, Some(tmp.path()))?;
+    let intra = check_diff_with_guards_in_repo(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        intra_rename,
+        Some(tmp.path()),
+    )?;
     assert_eq!(intra.findings, []);
+
+    // Partial rename with hunk and pure copy into guarded path both inspect destination file.
+    fs::write(
+        tmp.path().join("src/bad.rs"),
+        "pub fn head() {}\npub fn body(p: &str) {\n    fs::remove_dir_all(p);\n}\n",
+    )?;
+    let partial_rename = "\
+diff --git a/scratch/bad.rs b/src/bad.rs
+similarity index 90%
+rename from scratch/bad.rs
+rename to src/bad.rs
+--- a/scratch/bad.rs
++++ b/src/bad.rs
+@@ -1,1 +1,1 @@
+-pub fn old_head() {}
++pub fn head() {}
+";
+    let partial = check_diff_with_guards_in_repo(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        partial_rename,
+        Some(tmp.path()),
+    )?;
+    assert_eq!(partial.block_count, 1);
+    assert_eq!(partial.findings[0].line, 3);
+
+    let pure_copy = "\
+diff --git a/scratch/bad.rs b/src/bad.rs
+similarity index 100%
+copy from scratch/bad.rs
+copy to src/bad.rs
+";
+    let copied =
+        check_diff_with_guards_in_repo(&[block_guard], vec![], pure_copy, Some(tmp.path()))?;
+    assert_eq!(copied.block_count, 1);
+    assert_eq!(copied.findings[0].line, 3);
     Ok(())
 }
 
@@ -3249,20 +3289,63 @@ fn jsx_text_apostrophes_and_urls_do_not_hide_code_expressions() -> Result<(), Bo
             assert_eq!(rep.block_count, 1, "{path}: {expr}: {:?}", rep.findings);
             assert_eq!(rep.findings[0].match_kind, "pattern", "{path}: {expr}");
         }
-        // Mid-JSX hunk without repo context falls back to ambiguous warning.
-        for mid_jsx in ["Don't {eval(x)}", "https://x.test {eval(x)}"] {
-            let rep = check_diff_with_guards(
-                std::slice::from_ref(&guard),
-                vec![],
-                &single_file_diff(path, &[], &[mid_jsx]),
-            )?;
-            assert_eq!(rep.findings.len(), 1, "{path}: {mid_jsx}");
-            assert_eq!(
-                rep.findings[0].match_kind, "ambiguous_lex_state",
-                "{path}: {mid_jsx}"
-            );
-        }
+        // Mid-JSX hunk without repo context handles apostrophes and URLs.
+        let paired_rep = check_diff_with_guards(
+            std::slice::from_ref(&guard),
+            vec![],
+            &single_file_diff(path, &[], &["Don't {eval(x)} can't"]),
+        )?;
+        assert_eq!(paired_rep.block_count, 1, "{path}: paired apostrophes");
+        assert_eq!(paired_rep.findings[0].match_kind, "pattern");
+
+        let url_rep = check_diff_with_guards(
+            std::slice::from_ref(&guard),
+            vec![],
+            &single_file_diff(path, &[], &["https://x.test {eval(x)}"]),
+        )?;
+        assert_eq!(url_rep.findings.len(), 1, "{path}: mid-jsx url");
+        assert_eq!(url_rep.findings[0].match_kind, "ambiguous_lex_state");
     }
+
+    // JSX tag and attribute guards continue to fire on tag names and `{{`.
+    let tag_guard = Guard {
+        id: NoteId::parse("no-old-btn")?,
+        pattern: "<OldButton".to_owned(),
+        bad_example: "<OldButton />".to_owned(),
+        bad_variant: "<OldButton id=\"x\" />".to_owned(),
+        safe_examples: vec!["<NewButton />".to_owned()],
+        ..guard.clone()
+    };
+    assert_eq!(
+        check_diff_with_guards(
+            &[tag_guard],
+            vec![],
+            &single_file_diff("web/view.tsx", &[], &["<OldButton />"]),
+        )?
+        .block_count,
+        1
+    );
+    let inner_html_guard = Guard {
+        id: NoteId::parse("no-danger")?,
+        pattern: "dangerouslySetInnerHTML={{".to_owned(),
+        bad_example: "<div dangerouslySetInnerHTML={{__html: x}} />".to_owned(),
+        bad_variant: "<span dangerouslySetInnerHTML={{ __html: y }} />".to_owned(),
+        safe_examples: vec!["<div>{x}</div>".to_owned()],
+        ..guard.clone()
+    };
+    assert_eq!(
+        check_diff_with_guards(
+            &[inner_html_guard],
+            vec![],
+            &single_file_diff(
+                "web/view.tsx",
+                &[],
+                &["<div dangerouslySetInnerHTML={{__html: x}} />"],
+            ),
+        )?
+        .block_count,
+        1
+    );
 
     // Preserve JSX string, comment, generic arrow, and literal-text negative controls.
     for safe_line in [

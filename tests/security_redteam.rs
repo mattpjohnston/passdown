@@ -206,6 +206,22 @@ fn secrets_scan_is_linear_on_repeated_token_and_raw_strings() {
         elapsed <= std::time::Duration::from_secs(2),
         "quadratic placeholder chain blowup: 1 MiB took {elapsed:?}"
     );
+
+    // Nested parens must not stack-overflow; repeated `a(` and `${` must stay linear.
+    let nested = format!("password={}{}", "a(".repeat(16_000), ")".repeat(16_000));
+    let _ = scan_text("body", &nested);
+
+    for (unit, suffix) in [("password=a(", "xxx"), ("password=${", "}")] {
+        let mut s = unit.repeat(16_000);
+        s.push_str(suffix);
+        let t0 = Instant::now();
+        let _ = scan_text("body", &s);
+        let dt = t0.elapsed();
+        assert!(
+            dt <= std::time::Duration::from_secs(2),
+            "quadratic blowup on {unit:?} + {suffix:?}: {dt:?}"
+        );
+    }
 }
 
 #[test]

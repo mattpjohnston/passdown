@@ -1933,6 +1933,22 @@ fn check_new_scanner_benign_controls() {
         "password=$API_TOKEN",
         "password=${DB_PASSWORD}",
         "password=load_key()",
+        "password=os.getenv(\"DB_PASSWORD\", None)",
+        "password = input(\"Enter password: \")",
+        "api_key = os.getenv(\"API_KEY\", \"\")",
+        "password = get_secret(\"db\", \"prod\")",
+        "ACCESS_TOKEN=$(gcloud auth print-access-token)",
+        "cli --password \"$(pass show database)\"",
+        "cli --password=\"$(pass show database)\"",
+        "password=$db_password",
+        "Authorization: Bearer $access_token",
+        "Authorization: Basic authentication is disabled.",
+        "Authorization: token expiration is handled elsewhere.",
+        "Authorization: token required for every call",
+        "Use --password interactively.",
+        "Never pass --password directly; use the keychain",
+        "Install xapp-status-applet.",
+        "apt install xapp-symbolic-icons",
     ] {
         let findings = scan_text("body", benign);
         assert!(
@@ -1940,4 +1956,11 @@ fn check_new_scanner_benign_controls() {
             "unexpected false positive on {benign:?}: {findings:?}"
         );
     }
+    let nested_secret = format!(
+        "secret=Foo::bar(password={})::baz",
+        ["hunter2", "Real99"].concat()
+    );
+    assert!(scan_text("body", &nested_secret)
+        .iter()
+        .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret));
 }

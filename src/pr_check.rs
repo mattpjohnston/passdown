@@ -411,6 +411,22 @@ impl DiffParserCtx {
         Ok(())
     }
 
+    fn record_moved_file(&mut self) {
+        if self.mode == DiffParseMode::GuardInspection
+            && !self.state.is_binary_section
+            && !self.state.is_deleted
+        {
+            if let Some(dst) = self.state.pair_to.clone() {
+                let src = self.state.pair_from.clone();
+                let entry = self.file_entry(&dst);
+                entry.is_rename = true;
+                if entry.renamed_from.is_none() {
+                    entry.renamed_from = src;
+                }
+            }
+        }
+    }
+
     fn finalize_section(&mut self) -> Result<(), PrCheckError> {
         if self.in_hunk() {
             return Err(PrCheckError::MalformedDiff(
@@ -421,20 +437,7 @@ impl DiffParserCtx {
         self.flush_hunk();
         self.resolve_pending_git_header()?;
         self.flush_pending_minus()?;
-        if self.mode == DiffParseMode::GuardInspection
-            && !self.state.saw_any_hunk
-            && !self.state.is_binary_section
-            && !self.state.is_deleted
-        {
-            if let Some(dst) = self.state.rename_to.take() {
-                let src = self.state.rename_from.take();
-                let entry = self.file_entry(&dst);
-                entry.is_rename = true;
-                if entry.renamed_from.is_none() {
-                    entry.renamed_from = src;
-                }
-            }
-        }
+        self.record_moved_file();
         Ok(())
     }
 
@@ -449,6 +452,11 @@ impl DiffParserCtx {
             return Ok(());
         }
         if let Some(content) = line.strip_prefix('+') {
+            if self.new_rem == 0 {
+                return Err(PrCheckError::MalformedDiff(
+                    "truncated diff hunk: unexpected added line past hunk count".to_owned(),
+                ));
+            }
             if let Some(h) = self.cur_hunk.as_mut() {
                 h.new_lines.push(content.to_owned());
                 h.new_is_added.push(true);
@@ -456,11 +464,21 @@ impl DiffParserCtx {
             }
             self.new_rem = self.new_rem.saturating_sub(1);
         } else if let Some(content) = line.strip_prefix('-') {
+            if self.old_rem == 0 {
+                return Err(PrCheckError::MalformedDiff(
+                    "truncated diff hunk: unexpected removed line past hunk count".to_owned(),
+                ));
+            }
             if let Some(h) = self.cur_hunk.as_mut() {
                 h.old_lines.push(content.to_owned());
             }
             self.old_rem = self.old_rem.saturating_sub(1);
         } else if line.starts_with(' ') || line.is_empty() {
+            if self.old_rem == 0 || self.new_rem == 0 {
+                return Err(PrCheckError::MalformedDiff(
+                    "truncated diff hunk: unexpected context line past hunk count".to_owned(),
+                ));
+            }
             if let Some(h) = self.cur_hunk.as_mut() {
                 let content = line.strip_prefix(' ').unwrap_or("");
                 h.old_lines.push(content.to_owned());
@@ -473,6 +491,7 @@ impl DiffParserCtx {
         // `\ No newline at end of file` leaves both counters unchanged.
         if self.old_rem == 0 && self.new_rem == 0 {
             self.flush_hunk();
+            self.record_moved_file();
             self.state.clear_after_first_hunk();
         }
         Ok(())
@@ -1190,10 +1209,11 @@ fn split_unquoted_pair_mnemonic<'a>(text: &'a str, sep: &str) -> Option<RawDiffP
         let idx = candidates[0];
         let old_raw = text.get(..idx)?;
         let new_raw = text.get(idx + sep.len()..)?;
+        let prefix_pair = detect_prefix_pair(old_raw, new_raw)?;
         return Some(RawDiffPairRef {
             old_raw,
             new_raw,
-            prefix_pair: detect_prefix_pair(old_raw, new_raw),
+            prefix_pair: Some(prefix_pair),
         });
     }
     for idx in candidates {
@@ -1239,11 +1259,12 @@ fn split_unquoted_diff_git_pair(trimmed: &str) -> Result<Option<RawDiffPair>, Pr
 }
 
 fn strip_for_combined<'a>(raw: &'a str, combined_path: Option<&str>) -> &'a str {
-    if let Some(cp) = combined_path {
-        if let Some((_, rest)) = has_mnemonic_prefix(raw) {
-            if rest == cp {
-                return rest;
-            }
+    if combined_path == Some(raw) {
+        return raw;
+    }
+    if let Some((prefix, rest)) = has_mnemonic_prefix(raw) {
+        if matches!(prefix, b'a' | b'b') || combined_path == Some(rest) {
+            return rest;
         }
     }
     raw

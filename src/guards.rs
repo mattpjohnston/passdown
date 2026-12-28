@@ -974,32 +974,56 @@ fn lex_text_mode(input: &str, keep_source: bool) -> (Vec<Token>, Vec<usize>, Str
     (tokens, token_lines, String::new())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct LexStateBuf {
+    tokens: Vec<Token>,
+    token_lines: Vec<usize>,
+    out: String,
+    line_no: usize,
+}
+
+impl LexStateBuf {
+    fn push_text(&mut self, tok: &str) {
+        self.tokens.push(Token::Text(tok.to_owned()));
+        self.token_lines.push(self.line_no);
+    }
+
+    fn push_slice_tokens(&mut self, input: &str, start: usize, end: usize) {
+        let slice = input.get(..end).unwrap_or(input);
+        let mut cur = start;
+        while cur < end {
+            let before = self.tokens.len();
+            cur = push_word_or_punct(slice, cur, &mut self.tokens);
+            if self.tokens.len() > before {
+                self.token_lines.push(self.line_no);
+            }
+        }
+    }
+}
+
 fn resume_lex_state_step(
     input: &str,
     i: usize,
     lang: GuardLanguage,
     keep_source: bool,
-    line_no: &mut usize,
     state: &mut LexState,
-    out: &mut String,
+    buf: &mut LexStateBuf,
     ctx: &mut LexCtx,
 ) -> usize {
     let (next_i, next_mode) =
         resume_lex_mode(input.as_bytes(), i, lang, state.mode, &mut state.frames);
     let seg = input.get(i..next_i).unwrap_or("");
     if keep_source && !matches!(state.mode, LexMode::BlockComment(_)) {
-        out.push_str(seg);
+        buf.out.push_str(seg);
     } else if keep_source {
         for &cb in seg.as_bytes() {
             if cb == b'\n' {
-                out.push('\n');
+                buf.out.push('\n');
             }
         }
     }
     let newlines = seg.bytes().filter(|&cb| cb == b'\n').count();
     if newlines > 0 {
-        *line_no += newlines;
+        buf.line_no += newlines;
         ctx.jsx_start = if seg.ends_with('\n') {
             JsxStartPos::LineStart
         } else {
@@ -1032,39 +1056,32 @@ fn lex_code_from_state_opts(
         };
     }
     let bytes = input.as_bytes();
-    let mut tokens = Vec::new();
-    let mut token_lines = Vec::new();
-    let mut out = if keep_source {
-        String::with_capacity(input.len())
-    } else {
-        String::new()
+    let mut buf = LexStateBuf {
+        tokens: Vec::new(),
+        token_lines: Vec::new(),
+        out: if keep_source {
+            String::with_capacity(input.len())
+        } else {
+            String::new()
+        },
+        line_no: 0,
     };
     let mut ctx = LexCtx {
         is_jsx: is_jsx && lang == GuardLanguage::Typescript,
         jsx_start: JsxStartPos::LineStart,
         unmatched_block_close: false,
     };
-    let mut line_no = 0usize;
     let mut i = 0usize;
 
     while i < bytes.len() {
         if state.mode != LexMode::Normal {
-            i = resume_lex_state_step(
-                input,
-                i,
-                lang,
-                keep_source,
-                &mut line_no,
-                &mut state,
-                &mut out,
-                &mut ctx,
-            );
+            i = resume_lex_state_step(input, i, lang, keep_source, &mut state, &mut buf, &mut ctx);
             continue;
         }
         if matches!(state.frames.last(), Some(InterpFrame::JsxText { .. })) {
-            let next_i = lex_jsx_text_step(bytes, i, &mut line_no, &mut state.frames, &mut ctx);
+            let next_i = lex_jsx_text_step(input, i, &mut state.frames, &mut buf, &mut ctx);
             if keep_source {
-                out.push_str(input.get(i..next_i).unwrap_or(""));
+                buf.out.push_str(input.get(i..next_i).unwrap_or(""));
             }
             i = next_i;
             continue;
@@ -1072,16 +1089,16 @@ fn lex_code_from_state_opts(
         let b = bytes[i];
         if b == b'\n' {
             if keep_source {
-                out.push('\n');
+                buf.out.push('\n');
             }
-            line_no += 1;
+            buf.line_no += 1;
             ctx.jsx_start = JsxStartPos::LineStart;
             i += 1;
             continue;
         }
         if b.is_ascii_whitespace() {
             if keep_source {
-                out.push(char::from(b));
+                buf.out.push(char::from(b));
             }
             i += 1;
             continue;
@@ -1090,23 +1107,12 @@ fn lex_code_from_state_opts(
             i = skip_to_newline(bytes, i + 1);
             continue;
         }
-        i = lex_code_step(
-            input,
-            lang,
-            keep_source,
-            i,
-            &mut line_no,
-            &mut state,
-            &mut tokens,
-            &mut token_lines,
-            &mut out,
-            &mut ctx,
-        );
+        i = lex_code_step(input, lang, keep_source, i, &mut state, &mut buf, &mut ctx);
     }
     LexOutput {
-        tokens,
-        token_lines,
-        source: out,
+        tokens: buf.tokens,
+        token_lines: buf.token_lines,
+        source: buf.out,
         end_state: state,
         unmatched_block_close: ctx.unmatched_block_close,
     }
@@ -1207,19 +1213,21 @@ fn is_url_scheme_before_slash_slash(bytes: &[u8], slash_pos: usize) -> bool {
 }
 
 fn lex_jsx_text_step(
-    bytes: &[u8],
+    input: &str,
     i: usize,
-    line_no: &mut usize,
     frames: &mut Vec<InterpFrame>,
+    buf: &mut LexStateBuf,
     ctx: &mut LexCtx,
 ) -> usize {
+    let bytes = input.as_bytes();
     match bytes[i] {
         b'\n' => {
-            *line_no += 1;
+            buf.line_no += 1;
             ctx.jsx_start = JsxStartPos::LineStart;
             i + 1
         }
         b'{' => {
+            buf.push_text("{");
             frames.push(InterpFrame::JsxExpr { brace_depth: 0 });
             ctx.jsx_start = JsxStartPos::None;
             i + 1
@@ -1229,7 +1237,7 @@ fn lex_jsx_text_step(
                 let mut j = i + 2;
                 while let Some(&b) = bytes.get(j) {
                     if b == b'\n' {
-                        *line_no += 1;
+                        buf.line_no += 1;
                     }
                     if b == b'>' {
                         j += 1;
@@ -1237,6 +1245,7 @@ fn lex_jsx_text_step(
                     }
                     j += 1;
                 }
+                buf.push_slice_tokens(input, i, j);
                 if let Some(InterpFrame::JsxText { depth }) = frames.last_mut() {
                     if *depth > 1 {
                         *depth -= 1;
@@ -1248,6 +1257,8 @@ fn lex_jsx_text_step(
                 j
             }
             Some(b'>') => {
+                buf.push_text("<");
+                buf.push_text(">");
                 if let Some(InterpFrame::JsxText { depth }) = frames.last_mut() {
                     *depth += 1;
                 }
@@ -1255,9 +1266,11 @@ fn lex_jsx_text_step(
                 i + 2
             }
             Some(&next) if is_jsx_tag_start_byte(next) => {
+                let next_i = scan_jsx_tag_name(bytes, i + 1);
+                buf.push_slice_tokens(input, i, next_i);
                 frames.push(InterpFrame::JsxTag);
                 ctx.jsx_start = JsxStartPos::None;
-                scan_jsx_tag_name(bytes, i + 1)
+                next_i
             }
             _ => {
                 ctx.jsx_start = JsxStartPos::None;
@@ -1277,7 +1290,7 @@ fn try_lex_jsx_transition(
     allow_jsx_start: bool,
     keep_source: bool,
     frames: &mut Vec<InterpFrame>,
-    out: &mut String,
+    buf: &mut LexStateBuf,
     ctx: &mut LexCtx,
 ) -> Option<usize> {
     if !ctx.is_jsx {
@@ -1289,8 +1302,10 @@ fn try_lex_jsx_transition(
         if b == b'/' && bytes.get(i + 1) == Some(&b'>') {
             frames.pop();
             ctx.jsx_start = JsxStartPos::AfterClose;
+            buf.push_text("/");
+            buf.push_text(">");
             if keep_source {
-                out.push_str("/>");
+                buf.out.push_str("/>");
             }
             return Some(i + 2);
         }
@@ -1301,15 +1316,17 @@ fn try_lex_jsx_transition(
             } else {
                 frames.push(InterpFrame::JsxText { depth: 1 });
             }
+            buf.push_text(">");
             if keep_source {
-                out.push('>');
+                buf.out.push('>');
             }
             return Some(i + 1);
         }
         if b == b'{' {
             frames.push(InterpFrame::JsxTagExpr { brace_depth: 0 });
+            buf.push_text("{");
             if keep_source {
-                out.push('{');
+                buf.out.push('{');
             }
             return Some(i + 1);
         }
@@ -1318,8 +1335,10 @@ fn try_lex_jsx_transition(
     if b == b'<' && allow_jsx_start {
         if bytes.get(i + 1) == Some(&b'>') {
             frames.push(InterpFrame::JsxText { depth: 1 });
+            buf.push_text("<");
+            buf.push_text(">");
             if keep_source {
-                out.push_str("<>");
+                buf.out.push_str("<>");
             }
             return Some(i + 2);
         }
@@ -1328,8 +1347,9 @@ fn try_lex_jsx_transition(
         {
             frames.push(InterpFrame::JsxTag);
             let next_i = scan_jsx_tag_name(bytes, i + 1);
+            buf.push_slice_tokens(input, i, next_i);
             if keep_source {
-                out.push_str(input.get(i..next_i).unwrap_or(""));
+                buf.out.push_str(input.get(i..next_i).unwrap_or(""));
             }
             return Some(next_i);
         }
@@ -1350,17 +1370,13 @@ fn append_newlines(out: &mut String, seg: &[u8], keep_source: bool) -> usize {
     n
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_lex_slash_token(
     input: &str,
     lang: GuardLanguage,
     keep_source: bool,
     i: usize,
-    line_no: &mut usize,
     state: &mut LexState,
-    tokens: &mut Vec<Token>,
-    token_lines: &mut Vec<usize>,
-    out: &mut String,
+    buf: &mut LexStateBuf,
     ctx: &mut LexCtx,
 ) -> Option<usize> {
     let bytes = input.as_bytes();
@@ -1378,19 +1394,10 @@ fn try_lex_slash_token(
         if lang == GuardLanguage::Go {
             if let Some(dir_end) = go_directive_end(bytes, i) {
                 if keep_source {
-                    out.push_str(input.get(i..dir_end).unwrap_or(""));
+                    buf.out.push_str(input.get(i..dir_end).unwrap_or(""));
                 } else {
-                    tokens.push(Token::Text("//".to_owned()));
-                    token_lines.push(*line_no);
-                    let dir_slice = input.get(..dir_end).unwrap_or(input);
-                    let mut cur = i + 2;
-                    while cur < dir_end {
-                        let before = tokens.len();
-                        cur = push_word_or_punct(dir_slice, cur, tokens);
-                        if tokens.len() > before {
-                            token_lines.push(*line_no);
-                        }
-                    }
+                    buf.push_text("//");
+                    buf.push_slice_tokens(input, i + 2, dir_end);
                 }
                 return Some(skip_to_newline(bytes, dir_end));
             }
@@ -1399,7 +1406,7 @@ fn try_lex_slash_token(
     }
     if bytes.get(i + 1) == Some(&b'*') {
         let (end, rem_depth) = skip_block_comment(bytes, i + 2, 1, lang == GuardLanguage::Rust);
-        *line_no += append_newlines(out, bytes.get(i..end).unwrap_or(&[]), keep_source);
+        buf.line_no += append_newlines(&mut buf.out, bytes.get(i..end).unwrap_or(&[]), keep_source);
         if rem_depth > 0 {
             state.mode = LexMode::BlockComment(rem_depth);
         }
@@ -1408,37 +1415,22 @@ fn try_lex_slash_token(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lex_code_step(
     input: &str,
     lang: GuardLanguage,
     keep_source: bool,
     i: usize,
-    line_no: &mut usize,
     state: &mut LexState,
-    tokens: &mut Vec<Token>,
-    token_lines: &mut Vec<usize>,
-    out: &mut String,
+    buf: &mut LexStateBuf,
     ctx: &mut LexCtx,
 ) -> usize {
     let bytes = input.as_bytes();
     let b = bytes[i];
     let allow_jsx_start =
-        ctx.jsx_start != JsxStartPos::None || prev_token_allows_jsx(tokens.last());
+        ctx.jsx_start != JsxStartPos::None || prev_token_allows_jsx(buf.tokens.last());
     ctx.jsx_start = JsxStartPos::None;
 
-    if let Some(next_i) = try_lex_slash_token(
-        input,
-        lang,
-        keep_source,
-        i,
-        line_no,
-        state,
-        tokens,
-        token_lines,
-        out,
-        ctx,
-    ) {
+    if let Some(next_i) = try_lex_slash_token(input, lang, keep_source, i, state, buf, ctx) {
         return next_i;
     }
     if let Some(next_i) = try_lex_jsx_transition(
@@ -1447,7 +1439,7 @@ fn lex_code_step(
         allow_jsx_start,
         keep_source,
         &mut state.frames,
-        out,
+        buf,
         ctx,
     ) {
         return next_i;
@@ -1460,24 +1452,39 @@ fn lex_code_step(
     {
         ctx.unmatched_block_close = true;
     }
-    if let Some((next_i, next_mode)) =
-        handle_interp_brace(bytes, i, &mut state.frames, tokens, token_lines, *line_no)
-    {
+    if let Some((next_i, next_mode)) = handle_interp_brace(
+        bytes,
+        i,
+        &mut state.frames,
+        &mut buf.tokens,
+        &mut buf.token_lines,
+        buf.line_no,
+    ) {
         let seg = input.get(i..next_i).unwrap_or("");
         if keep_source {
-            out.push_str(seg);
+            buf.out.push_str(seg);
         }
-        *line_no += seg.bytes().filter(|&cb| cb == b'\n').count();
+        buf.line_no += seg.bytes().filter(|&cb| cb == b'\n').count();
         state.mode = next_mode;
         return next_i;
+    }
+    // Prose apostrophes in mid-JSX hunks without repo context (e.g. `Don't {eval(x)} can't`)
+    // never open JS string literals because a single-quoted string cannot follow an identifier.
+    if ctx.is_jsx && b == b'\'' && i > 0 && bytes.get(i - 1).is_some_and(u8::is_ascii_alphanumeric)
+    {
+        ctx.unmatched_block_close = true;
+        if keep_source {
+            buf.out.push('\'');
+        }
+        return i + 1;
     }
     if let Some((end, next_mode, closed)) = scan_language_literal(
         input,
         i,
         lang,
-        tokens,
-        token_lines,
-        *line_no,
+        &mut buf.tokens,
+        &mut buf.token_lines,
+        buf.line_no,
         &mut state.frames,
     ) {
         if ctx.is_jsx && !closed && matches!(b, b'\'' | b'"') {
@@ -1485,26 +1492,26 @@ fn lex_code_step(
         }
         let seg = input.get(i..end).unwrap_or("");
         if keep_source {
-            out.push_str(seg);
+            buf.out.push_str(seg);
         }
-        *line_no += seg.bytes().filter(|&cb| cb == b'\n').count();
+        buf.line_no += seg.bytes().filter(|&cb| cb == b'\n').count();
         state.mode = next_mode;
         return end;
     }
     if keep_source && lang != GuardLanguage::Typescript {
         if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
+            buf.out.push(ch);
             return i + ch.len_utf8();
         }
         return bytes.len();
     }
-    let before = tokens.len();
-    let next_i = push_word_or_punct(input, i, tokens);
+    let before = buf.tokens.len();
+    let next_i = push_word_or_punct(input, i, &mut buf.tokens);
     if keep_source {
-        out.push_str(input.get(i..next_i).unwrap_or(""));
+        buf.out.push_str(input.get(i..next_i).unwrap_or(""));
     }
-    if tokens.len() > before {
-        token_lines.push(*line_no);
+    if buf.tokens.len() > before {
+        buf.token_lines.push(buf.line_no);
     }
     next_i
 }
@@ -1595,6 +1602,8 @@ fn handle_interp_brace(
         }
         (InterpFrame::JsxTagExpr { .. } | InterpFrame::JsxExpr { .. }, b'}') => {
             frames.pop();
+            tokens.push(Token::Text("}".to_owned()));
+            token_lines.push(line_no);
             Some((i + 1, LexMode::Normal))
         }
         (InterpFrame::Js { .. }, b'}') => {
@@ -2376,27 +2385,31 @@ struct EvalOptions<'a> {
     check_ambiguity: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_pure_rename(
-    guard: &Guard,
-    file: &DiffFile,
+#[derive(Clone, Copy)]
+struct FileEvalCtx<'a> {
+    guard: &'a Guard,
+    path: &'a str,
     lang: GuardLanguage,
     is_jsx: bool,
-    pat_toks: &[Token],
-    changed: &[String],
-    opts: EvalOptions<'_>,
+    pat_toks: &'a [Token],
+    changed: &'a [String],
+    opts: EvalOptions<'a>,
+}
+
+fn evaluate_moved_into_guarded_path(
+    ctx: FileEvalCtx<'_>,
     cache: &mut GuardEvalCache,
 ) -> Vec<GuardFinding> {
-    if !required_paths_match(guard, changed) {
+    if !required_paths_match(ctx.guard, ctx.changed) {
         return Vec::new();
     }
     let Some(lines) = cache
-        .repo_file_lines(opts.repo_root, &file.path)
+        .repo_file_lines(ctx.opts.repo_root, ctx.path)
         .map(<[String]>::to_vec)
     else {
         return vec![uninspected_finding(
-            guard,
-            &file.path,
+            ctx.guard,
+            ctx.path,
             "rename_uninspected",
             "pure rename into guarded path cannot be inspected offline",
         )];
@@ -2410,58 +2423,60 @@ fn evaluate_pure_rename(
         added_lines: lines.clone(),
         new_lines: lines,
     };
-    evaluate_hunk(
-        guard,
-        &file.path,
-        &synthetic,
-        lang,
-        is_jsx,
-        pat_toks,
-        changed,
-        HunkStates::default(),
-        true,
-        opts,
-    )
-    .into_iter()
-    .collect()
+    evaluate_hunk(ctx, &synthetic, HunkStates::default(), true)
+        .into_iter()
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_hunk(
-    guard: &Guard,
-    path: &str,
+    ctx: FileEvalCtx<'_>,
     hunk: &DiffHunk,
-    lang: GuardLanguage,
-    is_jsx: bool,
-    pat_toks: &[Token],
-    changed: &[String],
     states: HunkStates,
     has_context: bool,
-    opts: EvalOptions<'_>,
 ) -> Option<GuardFinding> {
     let check_added = !has_context || states.new.is_unclosed();
-    let old_lex =
-        lex_code_from_state_opts(&hunk.old_lines.join("\n"), lang, is_jsx, false, states.old);
-    let new_lex =
-        lex_code_from_state_opts(&hunk.new_lines.join("\n"), lang, is_jsx, false, states.new);
-    let old_hits = match_positions(&old_lex.tokens, pat_toks);
-    let new_hits = match_positions(&new_lex.tokens, pat_toks);
-    let old_conds_ok = conditions_match(&guard.conditions, lang, changed, &old_lex.tokens);
-    let new_conds_ok = conditions_match(&guard.conditions, lang, changed, &new_lex.tokens);
+    let old_lex = lex_code_from_state_opts(
+        &hunk.old_lines.join("\n"),
+        ctx.lang,
+        ctx.is_jsx,
+        false,
+        states.old,
+    );
+    let new_lex = lex_code_from_state_opts(
+        &hunk.new_lines.join("\n"),
+        ctx.lang,
+        ctx.is_jsx,
+        false,
+        states.new,
+    );
+    let old_hits = match_positions(&old_lex.tokens, ctx.pat_toks);
+    let new_hits = match_positions(&new_lex.tokens, ctx.pat_toks);
+    let old_conds_ok = conditions_match(
+        &ctx.guard.conditions,
+        ctx.lang,
+        ctx.changed,
+        &old_lex.tokens,
+    );
+    let new_conds_ok = conditions_match(
+        &ctx.guard.conditions,
+        ctx.lang,
+        ctx.changed,
+        &new_lex.tokens,
+    );
     let pattern_increased = new_hits.len() > old_hits.len() && new_conds_ok;
     let condition_regressed = !new_hits.is_empty() && new_conds_ok && !old_conds_ok;
     let pattern_triggered = pattern_increased || condition_regressed;
     let pat_hit = pattern_triggered && !states.conflicting;
-    let hash_hit = opts.include_hashes
-        && !guard.reverted_hunk_hashes.is_empty()
-        && hash_normalized_code_lines(&hunk.added_lines.join("\n"), lang)
-            .is_some_and(|d| guard.reverted_hunk_hashes.contains(&d));
+    let hash_hit = ctx.opts.include_hashes
+        && !ctx.guard.reverted_hunk_hashes.is_empty()
+        && hash_normalized_code_lines(&hunk.added_lines.join("\n"), ctx.lang)
+            .is_some_and(|d| ctx.guard.reverted_hunk_hashes.contains(&d));
     let (kind, mode) = match (pat_hit, hash_hit) {
-        (true, true) => ("pattern+reverted_hunk", guard.mode),
-        (true, false) => ("pattern", guard.mode),
-        (false, true) => ("reverted_hunk", guard.mode),
+        (true, true) => ("pattern+reverted_hunk", ctx.guard.mode),
+        (true, false) => ("pattern", ctx.guard.mode),
+        (false, true) => ("reverted_hunk", ctx.guard.mode),
         (false, false) => {
-            if !opts.check_ambiguity || !lang.is_syntax_aware() {
+            if !ctx.opts.check_ambiguity || !ctx.lang.is_syntax_aware() {
                 return None;
             }
             let uncertain_boundary = (!has_context
@@ -2469,10 +2484,10 @@ fn evaluate_hunk(
                 || new_lex.unmatched_block_close;
             let fresh_hit = check_added
                 && new_hits.is_empty()
-                && hunk_added_pattern_matches(hunk, lang, is_jsx, pat_toks);
+                && hunk_added_pattern_matches(hunk, ctx.lang, ctx.is_jsx, ctx.pat_toks);
             let disputed_hit = states.conflicting && pattern_triggered;
             let raw_hit = (states.conflicting || uncertain_boundary)
-                && raw_pattern_increased(hunk, &guard.pattern);
+                && raw_pattern_increased(hunk, &ctx.guard.pattern);
             if !(fresh_hit || disputed_hit || raw_hit) {
                 return None;
             }
@@ -2490,20 +2505,20 @@ fn evaluate_hunk(
     let reason = if kind == "ambiguous_lex_state" {
         format!(
             "ambiguous multiline string or comment boundary: {}",
-            guard.reason
+            ctx.guard.reason
         )
     } else {
-        guard.reason.clone()
+        ctx.guard.reason.clone()
     };
     Some(GuardFinding {
-        guard_id: guard.id.as_str().to_owned(),
-        note_id: guard.note_id.as_str().to_owned(),
+        guard_id: ctx.guard.id.as_str().to_owned(),
+        note_id: ctx.guard.note_id.as_str().to_owned(),
         mode,
-        path: path.to_owned(),
+        path: ctx.path.to_owned(),
         line,
         match_kind: kind,
         reason: sanitize_single_line_capped(&reason, 240),
-        evidence: sanitize_single_line_capped(&guard.evidence, 240),
+        evidence: sanitize_single_line_capped(&ctx.guard.evidence, 240),
     })
 }
 
@@ -2527,18 +2542,25 @@ fn evaluate_guard(
         let lang = guard.language.resolve(&file.path);
         let is_jsx = lang == GuardLanguage::Typescript && is_jsx_path(&file.path);
         let pat_toks = lex_code_from_state(&guard.pattern, lang, false, LexState::default()).tokens;
+        let ctx = FileEvalCtx {
+            guard,
+            path: &file.path,
+            lang,
+            is_jsx,
+            pat_toks: &pat_toks,
+            changed,
+            opts,
+        };
 
-        if file.is_rename && file.hunks.is_empty() && !file.is_binary {
+        if file.is_rename && !file.is_binary {
             let src_matched = file
                 .renamed_from
                 .as_deref()
                 .is_some_and(|src| guard.paths.iter().any(|g| glob_matches(g, src)));
             if !src_matched {
-                findings.extend(evaluate_pure_rename(
-                    guard, file, lang, is_jsx, &pat_toks, changed, opts, cache,
-                ));
+                findings.extend(evaluate_moved_into_guarded_path(ctx, cache));
+                continue;
             }
-            continue;
         }
 
         let hunk_states_opt = cache.hunk_states_for(file, lang, is_jsx, opts.repo_root);
@@ -2548,18 +2570,7 @@ fn evaluate_guard(
                 .and_then(|slice| slice.get(idx))
                 .cloned()
                 .unwrap_or_default();
-            if let Some(finding) = evaluate_hunk(
-                guard,
-                &file.path,
-                hunk,
-                lang,
-                is_jsx,
-                &pat_toks,
-                changed,
-                states,
-                has_context,
-                opts,
-            ) {
+            if let Some(finding) = evaluate_hunk(ctx, hunk, states, has_context) {
                 findings.push(finding);
             }
         }
