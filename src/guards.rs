@@ -1219,7 +1219,7 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
         if brace_depth == 0
             && (b == b','
                 || (b == b'e'
-                    && i.saturating_add(7) <= limit
+                    && (i.saturating_add(7) < limit || i.saturating_add(7) == bytes.len())
                     && bytes.get(i..i + 7) == Some(b"extends")
                     && bytes.get(i - 1).is_none_or(|&prev| {
                         !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
@@ -1288,19 +1288,44 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
 }
 
 fn ts_return_type_reaches_arrow(bytes: &[u8], start: usize, limit: usize) -> bool {
+    let (mut brace_depth, mut paren_depth, mut bracket_depth, mut angle_depth) =
+        (0usize, 0usize, 0usize, 0usize);
     let mut k = start;
     while k < limit {
         let Some(&b) = bytes.get(k) else {
             return false;
         };
-        if matches!(b, b'\n' | b'\r' | b';') {
+        if matches!(b, b'"' | b'\'') {
+            let Some(next) = skip_generic_string_literal(bytes, k, b, limit) else {
+                return false;
+            };
+            k = next;
+            continue;
+        }
+        if b == b'<' && k.saturating_add(1) < limit && bytes.get(k + 1) == Some(&b'/') {
             return false;
         }
-        if b == b'<' && bytes.get(k + 1) == Some(&b'/') {
+        let at_top = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0;
+        if at_top && matches!(b, b'\n' | b'\r' | b';') {
             return false;
         }
         if b == b'=' && k.saturating_add(2) <= limit && bytes.get(k..k + 2) == Some(b"=>") {
-            return true;
+            if at_top {
+                return true;
+            }
+            k += 2;
+            continue;
+        }
+        match b {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'<' => angle_depth += 1,
+            b'>' => angle_depth = angle_depth.saturating_sub(1),
+            _ => {}
         }
         k += 1;
     }

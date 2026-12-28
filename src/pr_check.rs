@@ -781,6 +781,11 @@ impl DiffParserCtx {
 
     fn handle_bare_binary_differ(&mut self) -> Result<(), PrCheckError> {
         self.reject_unmatched_minus()?;
+        if self.state.saw_any_hunk {
+            return Err(PrCheckError::MalformedDiff(
+                "binary diff missing file header".to_owned(),
+            ));
+        }
         self.flush_hunk();
         self.resolve_pending_git_header()?;
         if self.mode == DiffParseMode::GuardInspection {

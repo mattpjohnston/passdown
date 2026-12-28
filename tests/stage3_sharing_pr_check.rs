@@ -2507,6 +2507,7 @@ copy to src/docs w/new.rs
         "--- a/f\nBinary files a/x and b/x differ\n",
         "diff --git a/src b/dst\nrename from src\nrename to dst\n--- a/src\n--- a/src\n+++ b/dst\n",
         "commit 0123456789abcdef0123456789abcdef01234567\n@@ -1 +1 @@\n-old\n+new\n",
+        "diff --cc f\n--- a/f\n+++ b/f\n@@@ -1 -1 +1 @@@\n- old\n -old\n++new\nBinary files differ\n",
         "--- a/f\n+++ b/f\n+++ b/g\n@@ -1 +1 @@\n-old\n+new\n",
     ] {
         let err = parse_unified_diff(malformed)
