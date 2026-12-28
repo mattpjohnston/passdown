@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::hook_input::{parse_hook_json, read_bounded, HookInputError};
+use crate::hook_input::{parse_hook_json, read_bounded, HookInputError, DEFAULT_MAX_HOOK_BYTES};
 use crate::note::{is_safe_repo_relative_path, NoteId};
 use crate::sanitize::{
     push_unique, sanitize_single_line_capped, sanitize_text, starts_with_ascii_ci,
@@ -349,23 +349,20 @@ pub fn extract_targets(ev: &NormalizedHookEvent, repo_root: Option<&Path>) -> Ex
         for cmd in &targets.commands {
             extract_shell_paths(cmd, shell_path_ctx, &mut targets.paths);
         }
-    }
 
-    // 4a. Conservative single-file whole-file shell reads (cat/nl/bat/batcat/more/less).
-    if targets.local_read_path.is_none()
-        && is_shell_tool
-        && !is_codex_apply_patch
-        && !ran_passdown_cli
-    {
-        targets.local_read_path = single_shell_whole_file_read(ev, &targets.commands, path_ctx);
-    }
+        // 4a. Conservative single-file whole-file shell reads (cat/nl/bat/batcat/more/less).
+        if targets.local_read_path.is_none() && is_shell_tool && !ran_passdown_cli {
+            if let [cmd] = targets.commands.as_slice() {
+                targets.local_read_path = detect_shell_whole_file_read(cmd, shell_path_ctx);
+            }
+        }
 
-    // 4b. Moment 2: extract safe existing repo-relative paths from shell search
-    // output (rg/grep/fd/ls), skipping Passdown's own CLI output and wrapper blocks.
-    if ev.event_name == "PostToolUse" && is_shell_tool && !is_codex_apply_patch && !ran_passdown_cli
-    {
-        if let Some(res) = &ev.tool_result_text {
-            extract_result_paths(res, path_ctx, &mut targets.paths);
+        // 4b. Moment 2: extract safe existing repo-relative paths from shell search
+        // output (rg/grep/fd/ls), skipping Passdown's own CLI output and wrapper blocks.
+        if ev.event_name == "PostToolUse" && is_shell_tool && !ran_passdown_cli {
+            if let Some(res) = &ev.tool_result_text {
+                extract_result_paths(res, shell_path_ctx, &mut targets.paths);
+            }
         }
     }
 
@@ -848,11 +845,34 @@ fn uninstall_hooks_in_map(
     })
 }
 
+fn escape_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\x08' => out.push_str(r"\b"),
+            '\t' => out.push_str(r"\t"),
+            '\n' => out.push_str(r"\n"),
+            '\x0c' => out.push_str(r"\f"),
+            '\r' => out.push_str(r"\r"),
+            c if c.is_ascii_control() => {
+                let _ = fmt::Write::write_fmt(&mut out, format_args!("\\u{:04X}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Format the Codex hook-trust guidance shared by `setup-hooks`, `status`, and MCP status.
 #[must_use]
 pub fn codex_hook_trust_guidance(repo_hint: &str) -> String {
+    let toml_key = escape_toml_basic_string(repo_hint);
+    let toml_override = format!(r#"projects = {{ "{toml_key}" = {{ trust_level = "trusted" }} }}"#);
+    let quoted_override = quote_shell_arg(&toml_override);
     format!(
-        "Approve them in Codex with /hooks (preferred). For non-interactive `codex exec`, the per-invocation override `-c 'projects = {{ \"{repo_hint}\" = {{ trust_level = \"trusted\" }} }}'` enables loading `.codex/hooks.json` without saving trust, but does not grant hook trust on its own (avoid `--trust` unless you intend to persist project trust across future chats, including MCP commands outside the sandbox, even with `--ephemeral`): without persisted `/hooks` approval (or when passing `--ignore-user-config`), Codex runs zero hooks unless `--dangerously-bypass-hook-trust` is also passed. Because `--dangerously-bypass-hook-trust` disables trust checks for all enabled hooks (not only Passdown), use it only in automation that already vets hook sources."
+        "Approve them in Codex with /hooks (preferred). For non-interactive `codex exec`, the per-invocation override `-c {quoted_override}` enables loading `.codex/hooks.json` without saving trust, but does not grant hook trust on its own (avoid `--trust` unless you intend to persist project trust across future chats, including MCP commands outside the sandbox, even with `--ephemeral`): without persisted `/hooks` approval (or when passing `--ignore-user-config`), Codex runs zero hooks unless `--dangerously-bypass-hook-trust` is also passed. Because `--dangerously-bypass-hook-trust` disables trust checks for all enabled hooks (not only Passdown), use it only in automation that already vets hook sources."
     )
 }
 
@@ -885,6 +905,13 @@ fn format_setup_message(
             .parent()
             .filter(|p| p.file_name().is_some_and(|n| n == ".codex"))
             .and_then(Path::parent)
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    p
+                }
+            })
             .map_or_else(
                 || "<repo-realpath>".to_owned(),
                 |p| {
@@ -1057,21 +1084,47 @@ fn build_hook_entry(
 }
 
 fn is_passdown_command_for_agent(cmd: &str, agent: AgentKind) -> bool {
-    let tag = match agent {
+    let tokens = tokenize_shell_command(cmd);
+    let mut words: Vec<(&str, bool)> = Vec::with_capacity(tokens.len());
+    for token in &tokens {
+        match token {
+            ShellToken::Separator | ShellToken::Redirect => return false,
+            ShellToken::Word { text, quoted } => words.push((text.as_str(), *quoted)),
+        }
+    }
+    let Some(&(exe, _)) = words.first() else {
+        return false;
+    };
+    let Some(&("hook", false)) = words.get(1) else {
+        return false;
+    };
+    let Some(&(hook_agent, false)) = words.get(2) else {
+        return false;
+    };
+    if hook_agent != agent.as_str() {
+        return false;
+    }
+    let Some(&(event, event_quoted)) = words.get(3) else {
+        return false;
+    };
+    if event.is_empty() || (!event_quoted && (event == "#" || event.starts_with('-'))) {
+        return false;
+    }
+
+    let expected_tag = match agent {
         AgentKind::Claude => "passdown-hook:claude",
         AgentKind::Agy => "passdown-hook:agy",
         AgentKind::Codex => "passdown-hook:codex",
     };
-    let mut prev_was_hash = false;
-    for token in cmd.split_whitespace() {
-        if prev_was_hash && token == tag {
-            return true;
-        }
-        prev_was_hash = token == "#";
+    if let Some(hash_pos) = words
+        .iter()
+        .position(|&(text, quoted)| !quoted && text == "#")
+    {
+        return words.get(hash_pos + 1) == Some(&(expected_tag, false))
+            && hash_pos + 2 == words.len();
     }
 
-    let legacy_marker = format!(" hook {} ", agent.as_str());
-    cmd.to_ascii_lowercase().contains("passdown") && cmd.contains(&legacy_marker)
+    is_passdown_executable(exe)
 }
 
 fn is_direct_passdown_leaf(entry: &Value, agent: AgentKind) -> bool {
@@ -1675,14 +1728,12 @@ fn mcp_effective_tool_and_args<'a>(
                 .or_else(|| tool_args.get("arguments"));
             let args = match nested {
                 Some(Value::Object(map)) => Cow::Borrowed(map),
-                Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
-                    .ok()
-                    .and_then(|val| match val {
-                        Value::Object(map) => Some(Cow::Owned(map)),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| Cow::Borrowed(tool_args)),
-                _ => Cow::Borrowed(tool_args),
+                Some(Value::String(raw)) => {
+                    let map = parse_hook_json(raw.as_bytes(), DEFAULT_MAX_HOOK_BYTES).ok()?;
+                    Cow::Owned(map)
+                }
+                None | Some(Value::Null) => Cow::Borrowed(tool_args),
+                Some(_) => return None,
             };
             Some((effective, args))
         }
@@ -2196,19 +2247,6 @@ fn scoped_shell_path_context<'a>(
     ctx
 }
 
-fn single_shell_whole_file_read(
-    ev: &NormalizedHookEvent,
-    commands: &[String],
-    ctx: PathContext<'_>,
-) -> Option<String> {
-    let [cmd] = commands else {
-        return None;
-    };
-    let mut scoped_base = None;
-    let scoped_ctx = scoped_shell_path_context(ev, ctx, &mut scoped_base);
-    detect_shell_whole_file_read(cmd, scoped_ctx)
-}
-
 fn resolve_strict_inside_dir(raw: &Path, ctx: PathContext<'_>) -> Option<PathBuf> {
     if !raw.is_absolute()
         || raw
@@ -2239,9 +2277,9 @@ fn detect_shell_whole_file_read(command: &str, ctx: PathContext<'_>) -> Option<S
     let mut target: Option<&str> = None;
     let mut idx = 1usize;
 
-    while let Some((word, quoted)) = tokens.get(idx) {
+    while let Some((word, _)) = tokens.get(idx) {
         idx += 1;
-        if !after_double_dash && !*quoted {
+        if !after_double_dash {
             if word == "--" {
                 after_double_dash = true;
                 continue;
@@ -2606,10 +2644,11 @@ fn normalize_path(raw: &str, ctx: PathContext<'_>) -> PathResolution {
         return normalize_absolute_path(raw_path, ctx.cleaned_root, ctx.canon_root);
     }
 
-    // Reject Windows drive-prefixed paths and backslashes in relative candidates.
+    // Reject drive-relative paths on all platforms and backslashes in relative
+    // candidates on non-Windows hosts.
     let bytes = trimmed.as_bytes();
     if (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        || trimmed.contains('\\')
+        || (!cfg!(windows) && trimmed.contains('\\'))
     {
         return PathResolution::Rejected;
     }
@@ -2807,6 +2846,20 @@ fn extract_shell_paths(command: &str, ctx: PathContext<'_>, out: &mut Vec<String
     }
 }
 
+fn command_basename(cmd_raw: &str) -> &str {
+    let trimmed = cmd_raw.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit_once(['/', '\\'])
+        .map_or(trimmed, |(_, name)| name)
+}
+
+fn is_passdown_executable(cmd_raw: &str) -> bool {
+    let name = command_basename(cmd_raw);
+    name == "passdown"
+        || (cfg!(windows) && name.eq_ignore_ascii_case("passdown"))
+        || name.eq_ignore_ascii_case("passdown.exe")
+}
+
 fn extract_paths_from_shell_segment(
     segment: &[ShellToken],
     ctx: PathContext<'_>,
@@ -2829,13 +2882,10 @@ fn extract_paths_from_shell_segment(
     let Some(ShellToken::Word { text: cmd_raw, .. }) = segment.get(idx) else {
         return;
     };
-    let cmd_name = Path::new(cmd_raw)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(cmd_raw.as_str());
-    if cmd_name == "passdown" {
+    if is_passdown_executable(cmd_raw) {
         return;
     }
+    let cmd_name = command_basename(cmd_raw);
     idx += 1;
 
     let takes_pattern_first = matches!(
@@ -2864,11 +2914,11 @@ fn extract_paths_from_shell_segment(
                     skip_next_arg = false;
                     continue;
                 }
-                if !after_double_dash && !quoted && text == "--" {
+                if !after_double_dash && text == "--" {
                     after_double_dash = true;
                     continue;
                 }
-                if !after_double_dash && !quoted && text.starts_with('-') && text.len() > 1 {
+                if !after_double_dash && text.starts_with('-') && text.len() > 1 {
                     if flag_supplies_pattern(cmd_name, text) {
                         pattern_seen = true;
                         if flag_takes_separate_value(cmd_name, text) {
@@ -2891,20 +2941,62 @@ fn extract_paths_from_shell_segment(
 
 fn flag_supplies_pattern(cmd_name: &str, flag: &str) -> bool {
     match cmd_name {
-        "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" => {
+        "rg" | "grep" | "egrep" | "fgrep" => {
             matches!(flag, "-e" | "--regexp" | "-f" | "--file")
+                || (cmd_name == "rg" && flag == "--files")
+                || (flag.starts_with("-e") && flag.len() > 2)
+                || (flag.starts_with("-f") && flag.len() > 2)
                 || flag.starts_with("--regexp=")
                 || flag.starts_with("--file=")
         }
-        "sed" => matches!(flag, "-e" | "-f" | "--expression" | "--file"),
-        "awk" => matches!(flag, "-f" | "--file"),
+        "ag" | "ack" => {
+            matches!(flag, "-e" | "--regexp" | "-f" | "--file")
+                || (flag.starts_with("-e") && flag.len() > 2)
+                || flag.starts_with("--regexp=")
+                || flag.starts_with("--file=")
+        }
+        "sed" => {
+            matches!(flag, "-e" | "-f" | "--expression" | "--file")
+                || (flag.starts_with("-e") && flag.len() > 2)
+                || (flag.starts_with("-f") && flag.len() > 2)
+                || flag.starts_with("--expression=")
+                || flag.starts_with("--file=")
+        }
+        "awk" => {
+            matches!(flag, "-f" | "--file")
+                || (flag.starts_with("-f") && flag.len() > 2)
+                || flag.starts_with("--file=")
+        }
         _ => false,
     }
 }
 
 fn flag_takes_separate_value(cmd_name: &str, flag: &str) -> bool {
     match cmd_name {
-        "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" => matches!(
+        "rg" | "grep" | "egrep" | "fgrep" => matches!(
+            flag,
+            "-e" | "--regexp"
+                | "-f"
+                | "--file"
+                | "-g"
+                | "--glob"
+                | "-t"
+                | "--type"
+                | "-T"
+                | "--type-not"
+                | "-m"
+                | "--max-count"
+                | "-A"
+                | "-B"
+                | "-C"
+                | "--context"
+                | "--after-context"
+                | "--before-context"
+                | "-j"
+                | "--threads"
+                | "--max-depth"
+        ),
+        "ag" | "ack" => matches!(
             flag,
             "-e" | "--regexp"
                 | "-g"
@@ -2926,8 +3018,8 @@ fn flag_takes_separate_value(cmd_name: &str, flag: &str) -> bool {
                 | "--max-depth"
         ),
         "head" | "tail" => matches!(flag, "-n" | "-c" | "--lines" | "--bytes"),
-        "sed" => matches!(flag, "-e" | "--expression"),
-        "awk" => matches!(flag, "-F" | "-v"),
+        "sed" => matches!(flag, "-e" | "--expression" | "-f" | "--file"),
+        "awk" => matches!(flag, "-F" | "-v" | "-f" | "--file"),
         "python" | "python3" | "node" | "bash" | "sh" => matches!(flag, "-c" | "-m" | "-e"),
         _ => false,
     }
@@ -2949,11 +3041,7 @@ fn command_invokes_passdown_cli(command: &str) -> bool {
             }
         }
         if let Some(ShellToken::Word { text: cmd_raw, .. }) = segment.get(idx) {
-            let cmd_name = Path::new(cmd_raw)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(cmd_raw.as_str());
-            if cmd_name == "passdown" {
+            if is_passdown_executable(cmd_raw) {
                 return true;
             }
         }
@@ -3122,11 +3210,14 @@ fn extract_result_paths(text: &str, ctx: PathContext<'_>, out: &mut Vec<String>)
         let Some((raw_path, from_colon_prefix)) = candidate else {
             continue;
         };
-        if raw_path.is_empty()
+        // Allow a leading Windows verbatim prefix (`\\?\`) emitted by canonicalize()
+        // without treating its `?` as a shell glob.
+        let check_path = raw_path.strip_prefix(r"\\?\").unwrap_or(raw_path);
+        if check_path.is_empty()
             || raw_path == "."
             || raw_path == ".."
             || has_url_scheme(raw_path)
-            || raw_path.contains(['*', '?', '\0'])
+            || check_path.contains(['*', '?', '\0'])
         {
             continue;
         }
@@ -3155,21 +3246,49 @@ fn sanitize_single_line_no_cap(raw: &str) -> String {
         .to_owned()
 }
 
+fn windows_drive_prefix_len(line: &str) -> usize {
+    let (offset, rest) = line
+        .strip_prefix(r"\\?\")
+        .map_or((0, line), |stripped| (4, stripped));
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        offset + 3
+    } else {
+        0
+    }
+}
+
+fn is_line_number_suffix(rest: &str) -> bool {
+    let head = rest.split_once(':').map_or(rest, |(digits, _)| digits);
+    !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn extract_path_prefix_from_result_line(line: &str) -> Option<(&str, bool)> {
-    if let Some((prefix, rest)) = line.split_once(':') {
-        let is_windows_drive = prefix.len() == 1
-            && prefix.as_bytes()[0].is_ascii_alphabetic()
-            && (rest.starts_with('/') || rest.starts_with('\\'));
-        if !is_windows_drive
-            && !prefix.is_empty()
+    let search_start = windows_drive_prefix_len(line);
+    if let Some(rel_colon) = line.get(search_start..).and_then(|s| s.find(':')) {
+        let colon_idx = search_start + rel_colon;
+        let prefix = &line[..colon_idx];
+        let rest = &line[colon_idx + 1..];
+        if !prefix.is_empty()
             && !rest.is_empty()
-            && !prefix.contains(char::is_whitespace)
+            && (!prefix.contains(char::is_whitespace) || is_line_number_suffix(rest))
         {
             return Some((prefix, true));
         }
     }
-    if line.contains('/') || !line.contains(char::is_whitespace) {
-        let trimmed = line.trim_end_matches('/');
+    if line.contains('/')
+        || (cfg!(windows) && line.contains('\\'))
+        || !line.contains(char::is_whitespace)
+    {
+        let trimmed = if cfg!(windows) {
+            line.trim_end_matches(['/', '\\'])
+        } else {
+            line.trim_end_matches('/')
+        };
         if !trimmed.is_empty() && trimmed.len() <= 240 {
             return Some((trimmed, false));
         }
@@ -3562,7 +3681,7 @@ pub fn inspect_hooks_file(
                 if is_passdown_command_for_agent(cmd, agent) {
                     matched_event = true;
                     if let Some(bin) = extract_command_binary(cmd) {
-                        if !hook_binary_exists(&bin, repo_root) {
+                        if !executable_exists(&bin, Some(repo_root)) {
                             let safe_bin = sanitize_single_line_capped(&bin, 240);
                             push_unique(&mut diag.missing_binaries, safe_bin);
                         }
@@ -3662,35 +3781,169 @@ fn extract_command_binary(cmd: &str) -> Option<String> {
     }
 }
 
-fn hook_binary_exists(bin: &str, repo_root: &Path) -> bool {
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn has_executable_candidate(path: &Path) -> bool {
+    if is_executable_file(path) {
+        return true;
+    }
     let exe_suffix = std::env::consts::EXE_SUFFIX;
-    let has_exe_candidate = |path: &Path| {
-        if path.is_file() {
-            return true;
-        }
-        if !exe_suffix.is_empty()
-            && !path
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .ends_with(exe_suffix)
-        {
-            let mut os = path.as_os_str().to_os_string();
-            os.push(exe_suffix);
-            return Path::new(&os).is_file();
-        }
-        false
-    };
+    if !exe_suffix.is_empty()
+        && !path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(exe_suffix)
+    {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(exe_suffix);
+        return is_executable_file(Path::new(&os));
+    }
+    false
+}
+
+/// Return `true` when `bin` resolves to an executable file either directly
+/// (relative to `base_dir` when provided) or on `PATH`, checking Unix execute
+/// bits and `EXE_SUFFIX` candidates consistently.
+#[must_use]
+pub fn executable_exists(bin: &str, base_dir: Option<&Path>) -> bool {
+    if bin.is_empty() {
+        return false;
+    }
     if bin.contains('/') || bin.contains('\\') {
         let candidate = Path::new(bin);
         let resolved = if candidate.is_absolute() {
             candidate.to_path_buf()
+        } else if let Some(base) = base_dir {
+            base.join(candidate)
         } else {
-            repo_root.join(candidate)
+            candidate.to_path_buf()
         };
-        return has_exe_candidate(&resolved);
+        return has_executable_candidate(&resolved);
     }
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path_var).any(|dir| has_exe_candidate(&dir.join(bin)))
+    std::env::split_paths(&path_var).any(|dir| has_executable_candidate(&dir.join(bin)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_drive_and_verbatim_result_prefixes_split_after_drive() {
+        assert_eq!(
+            extract_path_prefix_from_result_line(r"C:\repo\src\lib.rs:12:hit"),
+            Some((r"C:\repo\src\lib.rs", true))
+        );
+        assert_eq!(
+            extract_path_prefix_from_result_line(r"C:/repo/src/lib.rs:12:4:hit"),
+            Some((r"C:/repo/src/lib.rs", true))
+        );
+        assert_eq!(
+            extract_path_prefix_from_result_line(r"\\?\C:\repo\src\lib.rs:12:hit"),
+            Some((r"\\?\C:\repo\src\lib.rs", true))
+        );
+        assert_eq!(
+            extract_path_prefix_from_result_line(r"\\?\C:\repo\src\lib.rs"),
+            Some((r"\\?\C:\repo\src\lib.rs", false))
+        );
+        assert_eq!(
+            extract_path_prefix_from_result_line("guide.md:12:hit"),
+            Some(("guide.md", true))
+        );
+        assert_eq!(
+            extract_path_prefix_from_result_line(r"C:\my repo\src\lib.rs:12:hit"),
+            Some((r"C:\my repo\src\lib.rs", true))
+        );
+        assert_eq!(
+            extract_path_prefix_from_result_line("/tmp/project check/repo/docs/guide.md:12:hit"),
+            Some(("/tmp/project check/repo/docs/guide.md", true))
+        );
+        assert_eq!(
+            extract_path_prefix_from_result_line("Error in foo: 42 items"),
+            None
+        );
+    }
+
+    #[test]
+    fn passdown_executable_predicate_handles_exe_suffix_and_paths() {
+        assert!(is_passdown_executable("passdown"));
+        assert!(is_passdown_executable("/usr/local/bin/passdown"));
+        assert!(is_passdown_executable("passdown.exe"));
+        assert!(is_passdown_executable("PASSDOWN.EXE"));
+        assert!(is_passdown_executable(r"C:\tools\Passdown.Exe"));
+        assert!(!is_passdown_executable("my-passdown"));
+        assert!(!is_passdown_executable("passdown-wrapper.exe"));
+        assert!(!is_passdown_executable("echo"));
+    }
+
+    #[test]
+    fn passdown_hook_detection_rejects_foreign_commands_and_matches_real_hooks() {
+        assert!(is_passdown_command_for_agent(
+            "passdown hook claude PreToolUse",
+            AgentKind::Claude
+        ));
+        assert!(is_passdown_command_for_agent(
+            "'/opt/my tools/passdown' hook claude PreToolUse # passdown-hook:claude",
+            AgentKind::Claude
+        ));
+        assert!(is_passdown_command_for_agent(
+            "/opt/pd hook claude PreToolUse # passdown-hook:claude",
+            AgentKind::Claude
+        ));
+        assert!(is_passdown_command_for_agent(
+            r"'C:\tools\passdown.exe' hook codex SessionStart --data-dir 'C:\my data'",
+            AgentKind::Codex
+        ));
+        assert!(is_passdown_command_for_agent(
+            "passdown hook claude PreToolUse --data-dir 'dir # with hash' # passdown-hook:claude",
+            AgentKind::Claude
+        ));
+        assert!(!is_passdown_command_for_agent(
+            "echo \"passdown hook claude example\"",
+            AgentKind::Claude
+        ));
+        assert!(!is_passdown_command_for_agent(
+            "echo \"foo # passdown-hook:claude\"",
+            AgentKind::Claude
+        ));
+        assert!(!is_passdown_command_for_agent(
+            "echo hi # passdown-hook:claude",
+            AgentKind::Claude
+        ));
+        assert!(!is_passdown_command_for_agent(
+            "other-tool hook claude PreToolUse",
+            AgentKind::Claude
+        ));
+        assert!(!is_passdown_command_for_agent(
+            "passdown hook claude PreToolUse && echo done",
+            AgentKind::Claude
+        ));
+        assert!(!is_passdown_command_for_agent(
+            "passdown hook claude PreToolUse # passdown-hook:claude extra",
+            AgentKind::Claude
+        ));
+        assert!(!is_passdown_command_for_agent(
+            "passdown hook codex PreToolUse # passdown-hook:codex",
+            AgentKind::Claude
+        ));
+    }
+
+    #[test]
+    fn escape_toml_basic_string_escapes_control_quotes_and_backslashes() {
+        assert_eq!(
+            escape_toml_basic_string("C:\\bob's \"repo\"\t\n\x08\x0c\r\x1b"),
+            r#"C:\\bob's \"repo\"\t\n\b\f\r\u001B"#
+        );
+    }
 }

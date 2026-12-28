@@ -12,11 +12,12 @@ use std::process::{Command, Stdio};
 use common::{path_str, run_cli, run_cli_in, write_file};
 use passdown::hook_input::{parse_hook_json, HookInputError, DEFAULT_MAX_HOOK_BYTES};
 use passdown::hooks::{
-    extract_targets, format_codex_pointer, format_codex_pointer_with_bin,
-    format_codex_pointer_with_bin_and_data_dir, format_context_injection, format_data_dir_arg,
-    format_fail_open, format_hold_once, is_cursor_env, is_cursor_payload, parse_hook_event,
-    setup_hooks_in_file, setup_hooks_in_file_with_data_dir, AgentKind, HookSetupError,
-    DEFAULT_HOOK_TIMEOUT_SECS, MAX_HOOK_TIMEOUT_SECS,
+    codex_hook_trust_guidance, executable_exists, extract_targets, format_codex_pointer,
+    format_codex_pointer_with_bin, format_codex_pointer_with_bin_and_data_dir,
+    format_context_injection, format_data_dir_arg, format_fail_open, format_hold_once,
+    inspect_hooks_file, is_cursor_env, is_cursor_payload, parse_hook_event, setup_hooks_in_file,
+    setup_hooks_in_file_with_data_dir, AgentKind, HookSetupError, DEFAULT_HOOK_TIMEOUT_SECS,
+    MAX_HOOK_TIMEOUT_SECS,
 };
 use passdown::note::NoteId;
 use passdown::project::init_project;
@@ -3220,6 +3221,531 @@ fn agy_run_command_windows_verbatim_prefix_and_globs() -> Result<(), Box<dyn Err
             Vec::<String>::new(),
             "verbatim negative control should not extract paths: {bad_verbatim}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_hooks_preserves_foreign_commands_mentioning_passdown() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let claude_path = tmp.path().join(".claude").join("settings.json");
+    fs::create_dir_all(claude_path.parent().ok_or("missing parent")?)?;
+
+    let foreign_cmds = [
+        r#"echo "passdown hook claude example""#,
+        r#"echo "foo # passdown-hook:claude""#,
+        "other-tool hook claude PreToolUse",
+        "passdown hook claude PreToolUse && echo done",
+    ];
+    let mut pre_entries: Vec<Value> = foreign_cmds
+        .iter()
+        .map(|cmd| json!({ "hooks": [{ "type": "command", "command": cmd, "timeout": 5 }] }))
+        .collect();
+    // Legacy unmarked Passdown hook that SHOULD be replaced and removed.
+    pre_entries.push(json!({
+        "hooks": [{ "type": "command", "command": "passdown hook claude PreToolUse", "timeout": 5 }]
+    }));
+    fs::write(
+        &claude_path,
+        serde_json::to_string_pretty(&json!({ "hooks": { "PreToolUse": pre_entries } }))?,
+    )?;
+
+    let bin = Path::new("/usr/local/bin/passdown");
+    assert!(setup_hooks_in_file(AgentKind::Claude, &claude_path, bin, 10, false)?.changed);
+    let installed_doc: Value = serde_json::from_slice(&fs::read(&claude_path)?)?;
+    let installed_pre = installed_doc["hooks"]["PreToolUse"]
+        .as_array()
+        .ok_or("PreToolUse missing")?;
+    // 4 foreign entries + 1 new Passdown hook (legacy replaced, not duplicated).
+    assert_eq!(installed_pre.len(), foreign_cmds.len() + 1);
+    for (idx, expected) in foreign_cmds.iter().enumerate() {
+        assert_eq!(installed_pre[idx]["hooks"][0]["command"], *expected);
+    }
+
+    assert!(setup_hooks_in_file(AgentKind::Claude, &claude_path, bin, 10, true)?.changed);
+    let after_doc: Value = serde_json::from_slice(&fs::read(&claude_path)?)?;
+    let after_pre = after_doc["hooks"]["PreToolUse"]
+        .as_array()
+        .ok_or("PreToolUse lost")?;
+    assert_eq!(after_pre.len(), foreign_cmds.len());
+    for (idx, expected) in foreign_cmds.iter().enumerate() {
+        assert_eq!(after_pre[idx]["hooks"][0]["command"], *expected);
+    }
+
+    let diag = inspect_hooks_file(AgentKind::Claude, tmp.path(), ".claude/settings.json");
+    assert!(!diag.installed);
+    assert_eq!(diag.events, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn agy_run_command_result_paths_respect_cwd_and_reject_bad_cwd() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("docs"))?;
+    write_file(&repo.join("guide.md"), "root guide\n")?;
+    write_file(&repo.join("docs/guide.md"), "docs guide\n")?;
+    let real_repo = fs::canonicalize(&repo)?;
+
+    let parse_agy_post = |cwd_arg: Value, result: &str| {
+        let raw = json!({
+            "hookEventName": "PostToolUse",
+            "workspacePaths": [real_repo.to_string_lossy()],
+            "toolCall": {
+                "name": "run_command",
+                "args": { "Cwd": cwd_arg, "CommandLine": "rg hit" }
+            },
+            "result": result
+        })
+        .to_string();
+        parse_hook_event(AgentKind::Agy, "PostToolUse", raw.as_bytes(), 16 * 1024)
+    };
+
+    let scoped_ev = parse_agy_post(json!(real_repo.join("docs")), "guide.md:12:hit")?;
+    let scoped_paths = extract_targets(&scoped_ev, Some(&real_repo)).paths;
+    assert_eq!(scoped_paths, vec!["docs/guide.md"]);
+
+    let bad_ev = parse_agy_post(json!(tmp.path()), "guide.md:12:hit")?;
+    assert_eq!(
+        extract_targets(&bad_ev, Some(&real_repo)).paths,
+        Vec::<String>::new()
+    );
+
+    let abs_result = format!("{}:12:hit", real_repo.join("docs/guide.md").display());
+    let bad_abs_ev = parse_agy_post(json!(tmp.path()), &abs_result)?;
+    assert_eq!(
+        extract_targets(&bad_abs_ev, Some(&real_repo)).paths,
+        vec!["docs/guide.md"]
+    );
+    Ok(())
+}
+
+#[test]
+fn quoted_options_parsed_before_double_dash_and_expansions_rejected() -> Result<(), Box<dyn Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("docs"))?;
+    fs::create_dir_all(repo.join("src"))?;
+    write_file(&repo.join("docs/guide.md"), "guide\n")?;
+    write_file(&repo.join("src/lib.rs"), "pub fn a() {}\n")?;
+    let real_repo = fs::canonicalize(&repo)?;
+
+    let parse_bash = |cmd: &str| {
+        let raw = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": real_repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        })
+        .to_string();
+        parse_hook_event(AgentKind::Claude, "PreToolUse", raw.as_bytes(), 16 * 1024)
+    };
+
+    for cmd in [
+        r#"cat "-n" docs/guide.md"#,
+        "cat '-n' docs/guide.md",
+        r#"cat "--" docs/guide.md"#,
+    ] {
+        let ev = parse_bash(cmd)?;
+        assert_eq!(
+            extract_targets(&ev, Some(&real_repo))
+                .local_read_path
+                .as_deref(),
+            Some("docs/guide.md"),
+            "cmd={cmd}"
+        );
+    }
+    for cmd in [
+        r#"cat "-""#,
+        r#"less "+10" docs/guide.md"#,
+        r#"bat "--line-range=1:20" docs/guide.md"#,
+        r#"cat "$OPT" docs/guide.md"#,
+    ] {
+        let ev = parse_bash(cmd)?;
+        assert_eq!(
+            extract_targets(&ev, Some(&real_repo)).local_read_path,
+            None,
+            "negative control cmd={cmd}"
+        );
+    }
+    for (cmd, expected) in [
+        (r#"rg "-e" pat src/lib.rs"#, vec!["src/lib.rs"]),
+        (r#"rg "-n" pat src/lib.rs"#, vec!["src/lib.rs"]),
+        (r#"rg -- "-pat" src/lib.rs"#, vec!["src/lib.rs"]),
+    ] {
+        let ev = parse_bash(cmd)?;
+        assert_eq!(
+            extract_targets(&ev, Some(&real_repo)).paths,
+            expected,
+            "cmd={cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rg_no_pattern_and_attached_pattern_options_extract_paths() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("docs"))?;
+    fs::create_dir_all(repo.join("src"))?;
+    write_file(&repo.join("src/lib.rs"), "pub fn a() {}\n")?;
+    let real_repo = fs::canonicalize(&repo)?;
+
+    for (cmd, expected) in [
+        ("rg --files docs/", vec!["docs"]),
+        ("rg --files -g '*.rs' docs/", vec!["docs"]),
+        ("rg -efoo src/lib.rs", vec!["src/lib.rs"]),
+        ("rg -fpatterns.txt src/lib.rs", vec!["src/lib.rs"]),
+        ("rg -f patterns.txt src/lib.rs", vec!["src/lib.rs"]),
+        ("rg --regexp=foo src/lib.rs", vec!["src/lib.rs"]),
+        ("rg --file=patterns.txt src/lib.rs", vec!["src/lib.rs"]),
+        ("grep -efoo src/lib.rs", vec!["src/lib.rs"]),
+        ("grep -fpatterns.txt src/lib.rs", vec!["src/lib.rs"]),
+        ("sed -f script.sed src/lib.rs", vec!["src/lib.rs"]),
+        ("ack -f docs/", vec!["docs"]),
+    ] {
+        let raw = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": real_repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        })
+        .to_string();
+        let ev = parse_hook_event(AgentKind::Claude, "PreToolUse", raw.as_bytes(), 16 * 1024)?;
+        assert_eq!(
+            extract_targets(&ev, Some(&real_repo)).paths,
+            expected,
+            "cmd={cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn windows_and_non_windows_read_and_result_paths() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::create_dir_all(repo.join("docs"))?;
+    write_file(&repo.join("src/lib.rs"), "pub fn a() {}\n")?;
+    write_file(&repo.join("docs/guide.md"), "guide\n")?;
+    let real_repo = fs::canonicalize(&repo)?;
+
+    let read_raw = json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": real_repo.to_string_lossy(),
+        "tool_name": "Read",
+        "tool_input": { "file_path": r"src\lib.rs" }
+    })
+    .to_string();
+    let read_ev = parse_hook_event(
+        AgentKind::Claude,
+        "PreToolUse",
+        read_raw.as_bytes(),
+        16 * 1024,
+    )?;
+    let read_targets = extract_targets(&read_ev, Some(&real_repo));
+
+    #[cfg(windows)]
+    {
+        assert_eq!(read_targets.local_read_path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(read_targets.paths, vec!["src/lib.rs"]);
+
+        let drive_rel_raw = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": real_repo.to_string_lossy(),
+            "tool_name": "Read",
+            "tool_input": { "file_path": r"C:relative.rs" }
+        })
+        .to_string();
+        let drive_rel_ev = parse_hook_event(
+            AgentKind::Claude,
+            "PreToolUse",
+            drive_rel_raw.as_bytes(),
+            16 * 1024,
+        )?;
+        assert_eq!(
+            extract_targets(&drive_rel_ev, Some(&real_repo)).local_read_path,
+            None
+        );
+
+        let verbatim_repo = fs::canonicalize(&repo)?;
+        let verbatim_guide = fs::canonicalize(repo.join("docs/guide.md"))?;
+        let drive_guide = real_repo.join("docs/guide.md");
+        let res_text = format!(
+            "{}:12:hit\n{}:15:hit\n{}\\docs\\guid?.md:1:bad\n",
+            drive_guide.display(),
+            verbatim_guide.display(),
+            verbatim_repo.display(),
+        );
+        let post_raw = json!({
+            "hookEventName": "PostToolUse",
+            "workspacePaths": [real_repo.to_string_lossy()],
+            "toolCall": {
+                "name": "run_command",
+                "args": { "Cwd": real_repo.to_string_lossy(), "CommandLine": "rg hit" }
+            },
+            "result": res_text
+        })
+        .to_string();
+        let post_ev = parse_hook_event(
+            AgentKind::Agy,
+            "PostToolUse",
+            post_raw.as_bytes(),
+            16 * 1024,
+        )?;
+        assert_eq!(
+            extract_targets(&post_ev, Some(&real_repo)).paths,
+            vec!["docs/guide.md"]
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(read_targets.local_read_path, None);
+        assert_eq!(read_targets.paths, Vec::<String>::new());
+    }
+    Ok(())
+}
+
+#[test]
+fn passdown_exe_command_is_ignored_as_self_cli_output() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("docs"))?;
+    write_file(&repo.join("docs/guide.md"), "guide\n")?;
+    let real_repo = fs::canonicalize(&repo)?;
+
+    for cmd in [
+        "passdown.exe show guide --format plain",
+        "PASSDOWN.EXE show guide",
+        r"'C:\tools\passdown.exe' show guide",
+    ] {
+        let raw = json!({
+            "hook_event_name": "PostToolUse",
+            "cwd": real_repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+            "tool_response": {
+                "stdout": "docs/guide.md:1:hit\nCommand exited with code 1\n"
+            }
+        })
+        .to_string();
+        let ev = parse_hook_event(AgentKind::Claude, "PostToolUse", raw.as_bytes(), 16 * 1024)?;
+        let targets = extract_targets(&ev, Some(&real_repo));
+        assert_eq!(
+            targets.paths,
+            Vec::<String>::new(),
+            "expected no paths for {cmd}"
+        );
+        assert_eq!(
+            targets.errors,
+            Vec::<String>::new(),
+            "expected no errors for {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_mcp_string_arguments_use_strict_duplicate_key_parsing() -> Result<(), Box<dyn Error>> {
+    let valid_raw = json!({
+        "hookEventName": "PostToolUse",
+        "workspacePaths": ["/repo"],
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {
+                "ToolName": "fetch_page",
+                "Arguments": r#"{"url":"https://docs.example.test/valid"}"#
+            }
+        }
+    })
+    .to_string();
+    let valid_ev = parse_hook_event(
+        AgentKind::Agy,
+        "PostToolUse",
+        valid_raw.as_bytes(),
+        16 * 1024,
+    )?;
+    assert_eq!(
+        valid_ev.fetch_url.as_deref(),
+        Some("https://docs.example.test/valid")
+    );
+    assert_eq!(
+        extract_targets(&valid_ev, None).urls,
+        vec!["https://docs.example.test/valid"]
+    );
+
+    for bad_args in [
+        json!(r#"{"url":"https://a.example.test","url":"https://b.example.test"}"#),
+        json!(r#"{"url":"https://a.example.test","\u0075rl":"https://b.example.test"}"#),
+        json!("{not json"),
+        json!(r#"["https://arr.example.test"]"#),
+        json!(42),
+    ] {
+        let raw = json!({
+            "hookEventName": "PostToolUse",
+            "workspacePaths": ["/repo"],
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ToolName": "fetch_page",
+                    "Arguments": bad_args,
+                    "href": "https://outer.example.test/must-not-fallback"
+                }
+            }
+        })
+        .to_string();
+        let ev = parse_hook_event(AgentKind::Agy, "PostToolUse", raw.as_bytes(), 16 * 1024)?;
+        assert_eq!(ev.fetch_url, None, "bad_args={bad_args}");
+        assert_eq!(
+            extract_targets(&ev, None).urls,
+            Vec::<String>::new(),
+            "bad_args={bad_args}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_trust_guidance_handles_relative_dot_codex_and_escaping() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let real_tmp = fs::canonicalize(tmp.path())?;
+    let bin = env!("CARGO_BIN_EXE_passdown");
+    let out = run_cli_in(
+        tmp.path(),
+        &[
+            "setup-hooks",
+            "--agent",
+            "codex",
+            "--settings",
+            ".codex/hooks.json",
+            "--bin",
+            bin,
+        ],
+    )?;
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout)?;
+    assert!(
+        !stdout.contains(r#"projects = { "" ="#),
+        "empty project key in guidance: {stdout}"
+    );
+    let escaped_tmp = real_tmp
+        .display()
+        .to_string()
+        .replace('\\', r"\\")
+        .replace('"', r#"\""#);
+    assert!(
+        stdout.contains(&format!(r#"projects = {{ "{escaped_tmp}" ="#)),
+        "expected canonical cwd in guidance: {stdout}"
+    );
+
+    let tricky = "C:\\Users\\bob's \"repo\"\tdir";
+    let guidance = codex_hook_trust_guidance(tricky);
+    assert!(
+        guidance.contains(r"'\''"),
+        "missing shell quote escape: {guidance}"
+    );
+    let after_c = guidance
+        .split_once("-c '")
+        .and_then(|(_, rest)| rest.split_once("'`"))
+        .map(|(quoted, _)| quoted)
+        .ok_or("missing -c '...' override")?;
+    let unquoted = after_c.replace("'\\''", "'");
+    let parsed: toml::Value = toml::from_str(&unquoted)?;
+    assert_eq!(
+        parsed["projects"][tricky]["trust_level"].as_str(),
+        Some("trusted")
+    );
+    Ok(())
+}
+
+#[test]
+fn executable_exists_is_consistent_across_setup_hooks_and_inspect() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let non_exec = bin_dir.join("pd-noexec");
+        write_file(&non_exec, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644))?;
+        assert!(!executable_exists(path_str(&non_exec)?, None));
+
+        let settings = tmp.path().join(".claude/settings.json");
+        let warn_out = run_cli(&[
+            "setup-hooks",
+            "--agent",
+            "claude",
+            "--settings",
+            path_str(&settings)?,
+            "--bin",
+            path_str(&non_exec)?,
+        ])?;
+        assert!(warn_out.status.success());
+        assert!(String::from_utf8_lossy(&warn_out.stderr).contains("not an executable file"));
+        let diag_bad = inspect_hooks_file(AgentKind::Claude, tmp.path(), ".claude/settings.json");
+        assert!(diag_bad
+            .missing_binaries
+            .contains(&path_str(&non_exec)?.to_owned()));
+
+        let exec_bin = bin_dir.join("pd-exec");
+        write_file(&exec_bin, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&exec_bin, fs::Permissions::from_mode(0o755))?;
+        assert!(executable_exists(path_str(&exec_bin)?, None));
+
+        let ok_out = run_cli(&[
+            "setup-hooks",
+            "--agent",
+            "claude",
+            "--settings",
+            path_str(&settings)?,
+            "--bin",
+            path_str(&exec_bin)?,
+        ])?;
+        assert!(ok_out.status.success());
+        assert!(
+            !String::from_utf8_lossy(&ok_out.stderr).contains("not an executable file"),
+            "unexpected warning: {}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        let diag_ok = inspect_hooks_file(AgentKind::Claude, tmp.path(), ".claude/settings.json");
+        assert_eq!(diag_ok.missing_binaries, Vec::<String>::new());
+    }
+
+    #[cfg(windows)]
+    {
+        let exe_path = bin_dir.join("pd-win.exe");
+        write_file(&exe_path, "stub")?;
+        let without_suffix = bin_dir.join("pd-win");
+        assert!(executable_exists(path_str(&without_suffix)?, None));
+
+        let settings = tmp.path().join(".claude/settings.json");
+        let ok_out = run_cli(&[
+            "setup-hooks",
+            "--agent",
+            "claude",
+            "--settings",
+            path_str(&settings)?,
+            "--bin",
+            path_str(&without_suffix)?,
+        ])?;
+        assert!(ok_out.status.success());
+        assert!(
+            !String::from_utf8_lossy(&ok_out.stderr).contains("not an executable file"),
+            "unexpected warning: {}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        let diag_ok = inspect_hooks_file(AgentKind::Claude, tmp.path(), ".claude/settings.json");
+        assert_eq!(diag_ok.missing_binaries, Vec::<String>::new());
     }
     Ok(())
 }
