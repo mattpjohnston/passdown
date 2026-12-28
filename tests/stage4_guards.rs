@@ -2927,13 +2927,33 @@ fn binary_diff_edge_cases_and_required_path() -> Result<(), Box<dyn Error>> {
         1
     );
 
-    // Combined binary diffs without paths fail closed.
+    // Combined binary diffs without paths fail closed (even after a `GIT binary patch`).
     assert!(check_diff_with_guards(
         std::slice::from_ref(&block_guard),
         vec![],
         "diff --cc src/lib.rs\nBinary files differ\n"
     )
     .is_err());
+    assert!(check_diff_with_guards(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        "diff --git a/assets/logo.png b/assets/logo.png\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n\ndiff --cc src/lib.rs\nBinary files differ\n"
+    )
+    .is_err());
+    // Plain `Binary files` and plain unified hunks after a `GIT binary patch` are not skipped.
+    let patch_then_summary = "diff --git a/assets/logo.png b/assets/logo.png\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n\nBinary files a/src/lib.rs and b/src/lib.rs differ\n";
+    let sum_rep = check_diff_with_guards(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        patch_then_summary,
+    )?;
+    assert_eq!(sum_rep.block_count, 1);
+    assert_eq!(sum_rep.findings[0].path, "src/lib.rs");
+    let patch_then_plain = "diff --git a/assets/logo.png b/assets/logo.png\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +1,1 @@\n+let _ = fs::remove_dir_all(target);\n";
+    let plain_rep =
+        check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], patch_then_plain)?;
+    assert_eq!(plain_rep.block_count, 1);
+    assert_eq!(plain_rep.findings[0].match_kind, "pattern");
 
     // Unquoted ` and b/` and octal-escaped UTF-8 binary paths resolve accurately.
     let and_b = "Binary files a/src/a and b/c.rs and b/src/a and b/c.rs differ\n";

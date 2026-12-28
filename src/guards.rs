@@ -1681,16 +1681,54 @@ fn split_diff_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
+#[derive(Default)]
+enum GitDest {
+    #[default]
+    None,
+    Header(String),
+    Explicit(String),
+}
+
+impl GitDest {
+    fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Header(p) | Self::Explicit(p) => Some(p.as_str()),
+        }
+    }
+
+    fn explicit(&self) -> Option<&str> {
+        match self {
+            Self::Explicit(p) => Some(p.as_str()),
+            Self::None | Self::Header(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiffHeaderState {
+    cur_path: Option<String>,
+    git_dest: GitDest,
+    in_diff_git: bool,
+    is_deleted: bool,
+    in_binary_patch: bool,
+}
+
+impl DiffHeaderState {
+    fn reset(&mut self, in_diff_git: bool) {
+        self.cur_path = None;
+        self.git_dest = GitDest::None;
+        self.in_diff_git = in_diff_git;
+        self.is_deleted = false;
+        self.in_binary_patch = false;
+    }
+}
+
 fn parse_diff_hunks(diff_text: &str) -> Result<(Vec<String>, Vec<DiffFile>), GuardError> {
     let mut changed_files =
         parse_unified_diff(diff_text).map_err(|e| GuardError::MalformedDiff(e.to_string()))?;
     let mut files = Vec::new();
-    let mut cur_path: Option<String> = None;
-    let mut cur_git_new_path: Option<String> = None;
-    let mut in_diff_git = false;
-    let mut cur_has_explicit_dest = false;
-    let mut cur_is_deleted = false;
-    let mut in_binary_patch = false;
+    let mut hdr = DiffHeaderState::default();
     let mut cur_hunk: Option<DiffHunk> = None;
     let (mut old_rem, mut new_rem) = (0usize, 0usize);
     let mut changed_dirty = false;
@@ -1701,16 +1739,19 @@ fn parse_diff_hunks(diff_text: &str) -> Result<(Vec<String>, Vec<DiffFile>), Gua
                 push_hunk_line(h, line, &mut old_rem, &mut new_rem);
             }
             if old_rem == 0 && new_rem == 0 {
-                flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
+                flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
             }
             continue;
         }
-        if in_binary_patch && !line.starts_with("diff --git ") {
-            continue;
+        if hdr.in_binary_patch {
+            if !starts_next_diff_section(line) {
+                continue;
+            }
+            hdr.reset(false);
         }
         if let Some((old_s, old_c, new_s, new_c)) = parse_hunk_hdr(line) {
-            flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
-            if cur_path.is_some() {
+            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
+            if hdr.cur_path.is_some() {
                 cur_hunk = Some(DiffHunk {
                     old_start: old_s,
                     new_start: new_s,
@@ -1723,26 +1764,22 @@ fn parse_diff_hunks(diff_text: &str) -> Result<(Vec<String>, Vec<DiffFile>), Gua
                 new_rem = new_c;
             }
         } else if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
-            cur_path = None;
-            in_diff_git = true;
-            cur_has_explicit_dest = false;
-            cur_is_deleted = false;
-            in_binary_patch = false;
-            cur_git_new_path = parse_diff_git_new_path(rest)?;
+            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
+            hdr.reset(true);
+            hdr.git_dest = parse_diff_git_new_path(rest)?.map_or(GitDest::None, GitDest::Header);
         } else if line.starts_with("deleted file mode ") {
-            cur_is_deleted = true;
+            hdr.is_deleted = true;
         } else if let Some(rest) = line
             .strip_prefix("rename to ")
             .or_else(|| line.strip_prefix("copy to "))
         {
             let decoded = decode_diff_path(rest.trim())?;
-            cur_git_new_path = normalize_diff_rel_path(&decoded, false)?;
-            cur_has_explicit_dest = cur_git_new_path.is_some();
+            hdr.git_dest =
+                normalize_diff_rel_path(&decoded, false)?.map_or(GitDest::None, GitDest::Explicit);
         } else if let Some(rest) = line.strip_prefix("+++ ") {
-            flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
+            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
             let decoded = decode_diff_path(rest.split('\t').next().unwrap_or(rest).trim())?;
-            cur_path = normalize_diff_rel_path(&decoded, true)?;
+            hdr.cur_path = normalize_diff_rel_path(&decoded, true)?;
         } else if line == "Binary files differ" {
             return Err(GuardError::MalformedDiff(
                 "combined binary diff without paths cannot be inspected offline".to_owned(),
@@ -1751,23 +1788,19 @@ fn parse_diff_hunks(diff_text: &str) -> Result<(Vec<String>, Vec<DiffFile>), Gua
             .strip_prefix("Binary files ")
             .and_then(|s| s.strip_suffix(" differ"))
         {
-            flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
-            if let Some(path) = resolve_binary_diff_path(
-                rest,
-                cur_git_new_path.as_deref(),
-                cur_has_explicit_dest,
-                in_diff_git,
-                cur_is_deleted,
-            )? {
+            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
+            if let Some(path) = resolve_binary_diff_path(rest, &hdr)? {
                 mark_binary_file(&mut files, &mut changed_files, &mut changed_dirty, &path);
             }
         } else if line == "GIT binary patch" {
-            flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
-            in_binary_patch = true;
-            if !cur_is_deleted {
-                let path = cur_path
-                    .clone()
-                    .or_else(|| cur_git_new_path.clone())
+            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
+            hdr.in_binary_patch = true;
+            if !hdr.is_deleted {
+                let path = hdr
+                    .cur_path
+                    .as_deref()
+                    .or_else(|| hdr.git_dest.as_deref())
+                    .map(str::to_owned)
                     .ok_or_else(|| {
                         GuardError::MalformedDiff("binary patch missing file header".to_owned())
                     })?;
@@ -1775,12 +1808,20 @@ fn parse_diff_hunks(diff_text: &str) -> Result<(Vec<String>, Vec<DiffFile>), Gua
             }
         }
     }
-    flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
+    flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
     if changed_dirty {
         changed_files.sort();
         changed_files.dedup();
     }
     Ok((changed_files, files))
+}
+
+fn starts_next_diff_section(line: &str) -> bool {
+    line.starts_with("diff --git ")
+        || line.starts_with("diff --cc ")
+        || line.starts_with("diff --combined ")
+        || line.starts_with("--- ")
+        || line.starts_with("Binary files ")
 }
 
 fn push_hunk_line(h: &mut DiffHunk, line: &str, old_rem: &mut usize, new_rem: &mut usize) {
@@ -1898,10 +1939,7 @@ fn parse_diff_git_new_path(rest: &str) -> Result<Option<String>, GuardError> {
 
 fn resolve_binary_diff_path(
     rest: &str,
-    git_new_path: Option<&str>,
-    explicit_dest: bool,
-    in_diff_git: bool,
-    is_deleted: bool,
+    hdr: &DiffHeaderState,
 ) -> Result<Option<String>, GuardError> {
     // Check `/dev/null` on the old side first so a new file ending in ` and /dev/null`
     // is never mistaken for a deletion.
@@ -1909,13 +1947,11 @@ fn resolve_binary_diff_path(
         let decoded = decode_diff_path(after_null.trim())?;
         return normalize_diff_rel_path(&decoded, true);
     }
-    if (is_deleted || !in_diff_git) && rest.ends_with(" and /dev/null") {
+    if (hdr.is_deleted || !hdr.in_diff_git) && rest.ends_with(" and /dev/null") {
         return Ok(None);
     }
-    if explicit_dest {
-        if let Some(dest) = git_new_path {
-            return Ok(Some(dest.to_owned()));
-        }
+    if let Some(dest) = hdr.git_dest.explicit() {
+        return Ok(Some(dest.to_owned()));
     }
     let new_raw = if rest.starts_with('"') {
         let (_, tail) = scan_quoted_token(rest)?;
@@ -1927,7 +1963,7 @@ fn resolve_binary_diff_path(
         new_tok
     } else if let Some(same) = split_identical_halves(rest, " and ") {
         same
-    } else if let Some(fallback) = git_new_path {
+    } else if let Some(fallback) = hdr.git_dest.as_deref() {
         return Ok(Some(fallback.to_owned()));
     } else {
         return Err(GuardError::MalformedDiff(
