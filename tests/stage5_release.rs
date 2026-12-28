@@ -293,41 +293,7 @@ fn assert_packaging_and_no_network_files(repo_root: &Path) -> Result<(), Box<dyn
     assert!(ps_finally.contains("Remove-Item -Path $tmpDest -Force"));
     assert!(install_ps1.contains("$BaseUrl.StartsWith(\"https://\""));
 
-    let pkgbuild = fs::read_to_string(repo_root.join("packaging/PKGBUILD"))?;
-    assert!(pkgbuild.contains("license=('Apache-2.0')"));
-    assert!(pkgbuild.contains("cargo build --release --locked"));
-    assert!(pkgbuild.contains("Placeholder"));
-    assert!(!pkgbuild.contains("'SKIP'"));
-
-    let formula = fs::read_to_string(repo_root.join("packaging/homebrew/passdown.rb"))?;
-    assert!(formula.contains("class Passdown < Formula"));
-    assert!(formula.contains("Placeholder"));
-    assert!(formula.contains("homepage \"https://github.com/mattpjohnston/passdown\""));
-    assert!(formula.contains("license \"Apache-2.0\""));
-    assert!(formula.contains(&format!("version \"{}\"", env!("CARGO_PKG_VERSION"))));
-    for block in ["on_macos do", "on_linux do", "on_arm do", "on_intel do"] {
-        assert!(formula.contains(block), "missing {block} in passdown.rb");
-    }
-    for target in [
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
-        "aarch64-unknown-linux-gnu",
-        "x86_64-unknown-linux-gnu",
-    ] {
-        assert!(
-            formula.contains(&format!("passdown-v#{{version}}-{target}.tar.gz")),
-            "missing archive template for {target} in passdown.rb"
-        );
-    }
-    let zero_sha = format!("sha256 \"{}\"", "0".repeat(64));
-    assert_eq!(
-        formula.matches(&zero_sha).count(),
-        4,
-        "expected 4 fail-closed placeholder sha256 entries in passdown.rb"
-    );
-    assert!(formula.contains("bin.install \"passdown\""));
-    assert!(formula.contains("passdown --version"));
-    assert!(formula.contains("passdown self-test --format plain"));
+    assert_pkgbuild_and_homebrew_checksums(repo_root)?;
 
     let release_yml = fs::read_to_string(repo_root.join(".github/workflows/release.yml"))?;
     assert!(release_yml.contains("archive=\"passdown-v${VERSION}-${TARGET}.tar.gz\""));
@@ -352,6 +318,83 @@ fn assert_packaging_and_no_network_files(repo_root: &Path) -> Result<(), Box<dyn
 
     let ci_yml = fs::read_to_string(repo_root.join(".github/workflows/ci.yml"))?;
     assert!(ci_yml.contains("PASSDOWN_REQUIRE_NETNS: \"1\""));
+    Ok(())
+}
+
+fn assert_pkgbuild_and_homebrew_checksums(repo_root: &Path) -> Result<(), Box<dyn Error>> {
+    let zero_hex = "0".repeat(64);
+    let is_lower_hex_sha256 = |digest: &str| {
+        digest.len() == 64
+            && digest != zero_hex
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+
+    let pkgbuild = fs::read_to_string(repo_root.join("packaging/PKGBUILD"))?;
+    assert!(pkgbuild.contains("license=('Apache-2.0')"));
+    assert!(pkgbuild.contains("cargo build --release --locked"));
+    assert!(!pkgbuild.contains("Placeholder"));
+    assert!(!pkgbuild.contains(&zero_hex));
+    assert!(!pkgbuild.contains("'SKIP'"));
+    let pkg_sha = pkgbuild
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("sha256sums=('")
+                .and_then(|rest| rest.strip_suffix("')"))
+        })
+        .ok_or("missing sha256sums entry in packaging/PKGBUILD")?;
+    assert!(
+        is_lower_hex_sha256(pkg_sha),
+        "invalid PKGBUILD sha256sums digest: {pkg_sha}"
+    );
+
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let formula = fs::read_to_string(repo_root.join("packaging/homebrew/passdown.rb"))?;
+    assert!(formula.contains("class Passdown < Formula"));
+    assert!(!formula.contains("Placeholder"));
+    assert!(!formula.contains(&zero_hex));
+    assert!(formula.contains("homepage \"https://github.com/mattpjohnston/passdown\""));
+    assert!(formula.contains("license \"Apache-2.0\""));
+    for block in ["on_macos do", "on_linux do", "on_arm do", "on_intel do"] {
+        assert!(formula.contains(block), "missing {block} in passdown.rb");
+    }
+    for target in [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+    ] {
+        assert!(
+            formula.contains(&format!(
+                "https://github.com/mattpjohnston/passdown/releases/download/v{pkg_ver}/passdown-v{pkg_ver}-{target}.tar.gz"
+            )),
+            "missing archive URL for {target} in passdown.rb"
+        );
+    }
+    let formula_shas: Vec<&str> = formula
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("sha256 \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+        .collect();
+    assert_eq!(
+        formula_shas.len(),
+        4,
+        "expected 4 sha256 entries in passdown.rb, got {}",
+        formula_shas.len()
+    );
+    for sha in formula_shas {
+        assert!(
+            is_lower_hex_sha256(sha),
+            "invalid sha256 entry in passdown.rb: {sha}"
+        );
+    }
+    assert!(formula.contains("bin.install \"passdown\""));
+    assert!(formula.contains("passdown --version"));
+    assert!(formula.contains("passdown self-test --format plain"));
     Ok(())
 }
 

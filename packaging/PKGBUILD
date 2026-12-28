@@ -1,6 +1,4 @@
 # Maintainer: Passdown Maintainers
-# Placeholder PKGBUILD template for the Passdown 0.1 release (Arch Linux / Omarchy).
-# Replace the placeholder source tarball URL and sha256sums before publishing 0.1.
 
 pkgname=passdown
 pkgver=0.1.0
@@ -11,9 +9,8 @@ url='https://github.com/mattpjohnston/passdown'
 license=('Apache-2.0')
 depends=('gcc-libs')
 makedepends=('cargo')
-# Placeholder URL and checksum (64 zeros fail closed until replaced) for the 0.1 tagged release.
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums=('849c072dcd14a7df4c0fb456de266fe7a47a8660d8d2241cc6a3a651087aeb06')
 
 prepare() {
   cd "${srcdir}/${pkgname}-${pkgver}"

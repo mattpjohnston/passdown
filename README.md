@@ -2,6 +2,40 @@
 
 Passdown passes what one coding agent learns to the next. It is a standalone Rust CLI with no server, account, or extra model key.
 
+## Install
+
+Homebrew (macOS and Linux, arm64 and x86-64):
+
+```sh
+brew install mattpjohnston/tap/passdown
+```
+
+Release binary installer (Linux and macOS, verifies SHA-256 over HTTPS):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mattpjohnston/passdown/v0.1.0/packaging/install.sh | sh
+```
+
+Windows (PowerShell; `v0.1.0` binaries are unsigned, Authenticode signing is planned for `0.1.1`):
+
+```powershell
+irm https://raw.githubusercontent.com/mattpjohnston/passdown/v0.1.0/packaging/install.ps1 | iex
+```
+
+From a trusted source checkout (Rust >= 1.89):
+
+```sh
+cargo install --path . --locked
+```
+
+Verify the installed binary without touching any repository or agent configuration:
+
+```sh
+passdown self-test --format plain
+```
+
+The release installers write to `~/.local/bin` (Linux/macOS) and `%LOCALAPPDATA%\Programs\passdown\bin` (Windows) without modifying `PATH`. Add that directory to `PATH` or run the full-path command printed by the installer.
+
 ## Status
 
 Local storage, secret scanning, search, truth checking, hook wiring, layered team sharing, `pr-check`, offline syntax-aware guards, the stdio MCP server, and the static HTML hub are implemented.
