@@ -5,12 +5,13 @@ use super::{
     CliResult, Parsed,
 };
 use crate::print_subcommand_help;
-use passdown::hook_input::parse_hook_json;
+use passdown::hook_input::{parse_hook_json, HookInputError};
 use passdown::hooks::{
-    extract_targets, format_codex_pointer_with_bin_and_data_dir, format_command_binary,
-    format_context_injection, format_data_dir_arg, format_fail_open, format_hold_once,
-    is_cursor_env, is_cursor_payload, parse_hook_event, setup_hooks_in_file_with_data_dir,
-    AgentKind, ExtractedTargets, NormalizedHookEvent, DEFAULT_HOOK_TIMEOUT_SECS,
+    executable_exists, extract_targets, format_codex_pointer_with_bin_and_data_dir,
+    format_command_binary, format_context_injection, format_data_dir_arg, format_fail_open,
+    format_hold_once, is_cursor_env, is_cursor_payload, parse_hook_event,
+    setup_hooks_in_file_with_data_dir, AgentKind, ExtractedTargets, NormalizedHookEvent,
+    DEFAULT_HOOK_TIMEOUT_SECS,
 };
 use passdown::mcp::{serve_stdio, McpConfig};
 use passdown::note::{CalendarDate, Label, Note, NoteId, PinKind, SourceKind, Status};
@@ -197,7 +198,8 @@ fn execute_hook_fail_open(parsed: &HookArgs) -> String {
                 event: Some(ev.event_name.clone()),
                 detail: format!("corrupt delivery state ({moved_note}): {err}"),
             });
-            DeliveryState::default()
+            let _ = event_log.append_batch_unlocked(&pending_events);
+            return event_fallback;
         }
         Err(err) => {
             write_stderr_warning(&format!("failed to read delivery state: {err}"));
@@ -993,32 +995,8 @@ struct SetupHooksArgs {
     uninstall: bool,
 }
 
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.is_file() && fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
-}
-
-fn find_executable_in_path(name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let exe_suffix = std::env::consts::EXE_SUFFIX;
-    std::env::split_paths(&path_var).any(|dir| {
-        is_executable_file(&dir.join(name))
-            || (!exe_suffix.is_empty()
-                && !name.to_ascii_lowercase().ends_with(exe_suffix)
-                && is_executable_file(&dir.join(format!("{name}{exe_suffix}"))))
-    })
-}
-
 fn resolve_display_passdown_bin() -> String {
-    if find_executable_in_path("passdown") {
+    if executable_exists("passdown", None) {
         return "passdown".to_owned();
     }
     std::env::current_exe()
@@ -1050,20 +1028,11 @@ pub(crate) fn run_setup_hooks(args: &[String]) -> CliResult<()> {
         })?
     };
 
-    if !parsed.uninstall {
-        let bin_str = bin.to_string_lossy();
-        let has_sep = bin_str.contains('/') || bin_str.contains('\\');
-        let ok = if has_sep {
-            is_executable_file(&bin)
-        } else {
-            find_executable_in_path(&bin_str)
-        };
-        if !ok {
-            write_stderr_warning(&format!(
-                "configured binary {} is not an executable file or not found on PATH",
-                bin.display()
-            ));
-        }
+    if !parsed.uninstall && !executable_exists(&bin.to_string_lossy(), None) {
+        write_stderr_warning(&format!(
+            "configured binary {} is not an executable file or not found on PATH",
+            bin.display()
+        ));
     }
 
     let result = setup_hooks_in_file_with_data_dir(
@@ -1163,7 +1132,15 @@ pub(crate) fn run_inspect_hook(args: &[String]) -> CliResult<()> {
     };
     let raw =
         read_bounded(io::stdin().lock(), max_bytes).map_err(|err| usage_err(err.to_string()))?;
-    let envelope = parse_hook_payload(&raw, max_bytes).map_err(|err| usage_err(err.to_string()))?;
+    let envelope = parse_hook_payload(&raw, max_bytes).map_err(|err| match err {
+        HookInputError::DuplicateKey(key) => {
+            let safe_key = sanitize_or_redact_secret("json_key", &key, 120, "[redacted]");
+            usage_err(format!(
+                "hook payload contains duplicate JSON key {safe_key:?}"
+            ))
+        }
+        other => usage_err(other.to_string()),
+    })?;
     let output = serde_json::to_string(&envelope).map_err(|err| {
         (
             ExitCode::from(1),

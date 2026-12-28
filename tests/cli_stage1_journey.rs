@@ -3582,3 +3582,131 @@ fn verify_uninit_and_broken_pipe(tmp: &Path, data: &Path) -> Result<(), Box<dyn 
     assert_eq!(bp_out.stderr, [] as [u8; 0]);
     Ok(())
 }
+
+#[test]
+fn test_corrupt_deliveries_pre_tool_use_fails_open_without_holding_large_read(
+) -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    make_fake_git_repo(
+        &repo,
+        "feat/corrupt-hold",
+        Some("https://example.test/org/ch.git"),
+    )?;
+    write_file(&repo.join("src/big.rs"), &make_large_source("MAP_ANCHOR_X"))?;
+    let _ = init_repo(&repo, &data)?;
+    assert!(keep_code_note(
+        &repo,
+        &data,
+        &KeepSpec {
+            id: Some("big-map"),
+            label: "map",
+            pin: "file=src/big.rs",
+            src: "src/big.rs",
+            quote: "MAP_ANCHOR_X",
+            body: "Map guide for src/big.rs.",
+        },
+        &[],
+    )?
+    .status
+    .success());
+
+    // Sanity check: healthy delivery state holds the first session-bearing Read.
+    let healthy_ev = claude_read_payload(&repo, "s-healthy", "src/big.rs")?;
+    let healthy_resp = run_hook("claude", "PreToolUse", &data, &healthy_ev, &[])?;
+    assert_eq!(
+        healthy_resp["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let state_dir = find_single_project_dir(&data)?.join("state");
+    let deliveries_path = state_dir.join("deliveries.json");
+    let corrupt_backup = state_dir.join("deliveries.json.corrupt");
+
+    // Claude, Codex, and Agy must all quarantine corrupt state and allow on that invocation.
+    for (agent, payload, expected) in [
+        (
+            "claude",
+            claude_read_payload(&repo, "s-corrupt-claude", "src/big.rs")?,
+            json!({}),
+        ),
+        (
+            "codex",
+            claude_read_payload(&repo, "s-corrupt-codex", "src/big.rs")?,
+            json!({}),
+        ),
+        (
+            "agy",
+            json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "c-corrupt-agy",
+                "rootConversationId": "c-corrupt-agy",
+                "workspacePaths": [path_str(&repo)?],
+                "toolCall": {
+                    "name": "read_file",
+                    "args": { "Path": path_str(&repo.join("src/big.rs"))? }
+                }
+            }),
+            json!({ "decision": "allow" }),
+        ),
+    ] {
+        if corrupt_backup.exists() {
+            fs::remove_file(&corrupt_backup)?;
+        }
+        write_file(&deliveries_path, "{corrupt")?;
+        let out = run_cli(
+            &["hook", agent, "PreToolUse", "--data-dir", path_str(&data)?],
+            payload.to_string().as_bytes(),
+            None,
+            &[],
+        )?;
+        assert!(out.status.success(), "{agent} exited {:?}", out.status);
+        let parsed: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(parsed, expected, "{agent} must fail open on corrupt state");
+        assert!(
+            corrupt_backup.is_file(),
+            "{agent} must quarantine corrupt state"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("corrupt delivery state"),
+            "{agent} missing stderr warning: {stderr}"
+        );
+    }
+
+    let status_out = run_cli(
+        &[
+            "status",
+            "--repo",
+            path_str(&repo)?,
+            "--data-dir",
+            path_str(&data)?,
+            "--format",
+            "json",
+        ],
+        b"",
+        None,
+        &[],
+    )?;
+    assert!(status_out.status.success());
+    let status_val: Value = serde_json::from_slice(&status_out.stdout)?;
+    assert!(status_val["events"]["error"].as_u64().unwrap_or(0) >= 3);
+    Ok(())
+}
+
+#[test]
+fn test_inspect_hook_redacts_secret_duplicate_key() -> Result<(), Box<dyn Error>> {
+    let synthetic_suffix = "a1b2c3d4e5f6g7h8i9j0k1l2";
+    let synthetic_token = format!("{}{}", "ghp_", synthetic_suffix);
+    let payload = format!(r#"{{"{synthetic_token}":1,"{synthetic_token}":2}}"#);
+    let out = run_cli(&["inspect-hook"], payload.as_bytes(), None, &[])?;
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("duplicate"), "unexpected stderr: {stderr}");
+    assert!(stderr.contains("[redacted]"), "unexpected stderr: {stderr}");
+    assert!(
+        !stderr.contains(&synthetic_token) && !stderr.contains(synthetic_suffix),
+        "secret leaked in stderr: {stderr}"
+    );
+    Ok(())
+}
