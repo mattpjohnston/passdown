@@ -33,3 +33,8 @@ jobs:
         env:
           PASSDOWN_REQUIRE_NETNS: "1"
         run: ./scripts/check
+      - name: Run architecture checks
+        run: |
+          bash -n scripts/check-arch scripts/test-check-arch
+          bash scripts/check-arch
+          bash scripts/test-check-arch
