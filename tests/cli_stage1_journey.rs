@@ -10,7 +10,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use common::{make_git_repo as make_fake_git_repo, path_str, run_cli_full as run_cli, write_file};
+use common::{
+    make_git_repo as make_fake_git_repo, path_str, run_cli_full as run_cli, run_cli_in,
+    synthetic_gh_token, write_file,
+};
+use passdown::project::{discover_repo, init_project};
 use serde_json::{json, Value};
 
 const TODAY: &str = "2026-12-25";
@@ -3174,5 +3178,406 @@ fn assert_bash_hold_once_negatives(
             "unexpected Codex PreToolUse output for negative control {cmd}: {codex_res}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn keep_duplicate_pin_with_secret_redacts_before_duplicate_error() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    make_fake_git_repo(&repo, "main", Some("https://example.test/org/repo.git"))?;
+    write_file(&repo.join("src/a.rs"), "pub fn a() {}\n")?;
+    init_project(&repo, &data)?;
+    let secret = synthetic_gh_token();
+    let pin = format!("command=echo {secret}");
+    let out = common::run_cli(&[
+        "keep",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--label",
+        "why",
+        "--pin",
+        &pin,
+        "--pin",
+        &pin,
+        "--source",
+        "code:src/a.rs",
+        "--quote",
+        "pub fn a() {}",
+        "--body",
+        "body",
+    ])?;
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("secret detected"), "{stderr}");
+    assert!(
+        !stderr.contains(&secret),
+        "secret leaked in stderr: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_help_flag_eq_and_keep_validation() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    make_fake_git_repo(&repo, "main", Some("https://example.test/org/repo.git"))?;
+    write_file(&repo.join("src/sub/file.rs"), "pub fn sub() {}\n")?;
+    let _ = init_project(&repo, &data)?;
+
+    assert!(common::run_cli(&["help", "keep"])?.status.success());
+    assert!(common::run_cli(&["show", "--help"])?.status.success());
+    assert!(common::run_cli(&["search", "-h"])?.status.success());
+    assert_eq!(
+        common::run_cli(&["--help", "extra"])?.status.code(),
+        Some(2)
+    );
+    let full_help = String::from_utf8(common::run_cli(&["--help"])?.stdout)?;
+    assert!(full_help.contains("--body-file") && full_help.contains("Options for `search`:"));
+    assert_eq!(
+        common::run_cli(&["open", "--output", "--no-open"])?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        common::run_cli(&["init", "--repo", "--data-dir"])?
+            .status
+            .code(),
+        Some(2)
+    );
+
+    let bom_file = tmp.path().join("bom.txt");
+    write_file(&bom_file, "\u{FEFF}   \n")?;
+    let r = path_str(&repo)?;
+    let d = path_str(&data)?;
+    assert_eq!(
+        common::run_cli(&[
+            "keep",
+            &format!("--repo={r}"),
+            &format!("--data-dir={d}"),
+            "--label=why",
+            "--pin=file=src/sub/file.rs",
+            "--source=code:src/sub/file.rs",
+            "--quote=pub fn sub() {}",
+            &format!("--body-file={}", path_str(&bom_file)?),
+        ])?
+        .status
+        .code(),
+        Some(2)
+    );
+    for (extra, expected_err) in [
+        (
+            [
+                "--label",
+                "why",
+                "--pin",
+                "file=src/sub/file.rs",
+                "--pin",
+                "file=src/sub/file.rs",
+                "--source",
+                "code:src/sub/file.rs",
+            ]
+            .as_slice(),
+            "duplicate --pin",
+        ),
+        (
+            [
+                "--label",
+                "why",
+                "--pin",
+                "file=src/sub/file.rs",
+                "--source",
+                "code:src/sub/file.rs",
+                "--source",
+                "code:src/sub/file.rs",
+            ]
+            .as_slice(),
+            "duplicate --source",
+        ),
+        (
+            [
+                "--label",
+                "handoff",
+                "--pin",
+                "file=src/sub/file.rs",
+                "--source",
+                "code:src/sub/file.rs",
+            ]
+            .as_slice(),
+            "branch=",
+        ),
+    ] {
+        let mut args = vec!["keep", "--repo", r, "--data-dir", d];
+        args.extend_from_slice(extra);
+        args.extend(["--quote", "pub fn sub() {}", "--body", "body"]);
+        let out = common::run_cli(&args)?;
+        assert!(String::from_utf8_lossy(&out.stderr).contains(expected_err));
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_show_search_review_share_and_broken_pipe() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    make_fake_git_repo(&repo, "main", Some("https://example.test/org/repo.git"))?;
+    write_file(&repo.join("src/sub/file.rs"), "pub fn sub() {}\n")?;
+    let paths = init_project(&repo, &data)?;
+    let (r, d) = (path_str(&repo)?, path_str(&data)?);
+
+    let keep_ok = common::run_cli(&[
+        "keep",
+        "--repo",
+        r,
+        "--data-dir",
+        d,
+        "--today",
+        "2026-12-26",
+        "--id",
+        "sub-note",
+        "--label",
+        "why",
+        "--pin",
+        "file=src/sub/file.rs",
+        "--source",
+        "code:src/sub/file.rs",
+        "--quote",
+        "pub fn sub() {}",
+        "--expires",
+        "2026-12-01",
+        "--last-worked-on",
+        "2027-01-01",
+        "--body",
+        "Subdir note.",
+    ])?;
+    assert!(keep_ok.status.success());
+    let keep_warn = String::from_utf8_lossy(&keep_ok.stderr);
+    assert!(keep_warn.contains("earlier than") && keep_warn.contains("later than"));
+
+    let note_file = paths.notes_dir.join("sub-note.md");
+    let show_sub = run_cli_in(
+        &repo.join("src/sub"),
+        &[
+            "show",
+            "--today",
+            "2026-11-30",
+            "--format=json",
+            "--",
+            path_str(&note_file)?,
+        ],
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&show_sub.stdout)?["verdict"],
+        json!("valid")
+    );
+
+    let show_nd = common::run_cli(&[
+        "show",
+        "--notes-dir",
+        path_str(&paths.notes_dir)?,
+        path_str(&note_file)?,
+    ])?;
+    assert!(String::from_utf8_lossy(&show_nd.stderr).contains("cannot combine --notes-dir"));
+
+    let search_q = common::run_cli(&["search", "--repo", r, "--data-dir", d, "two", "words"])?;
+    assert!(String::from_utf8_lossy(&search_q.stderr).contains("quote multi-word queries"));
+
+    let bad_dismiss = common::run_cli(&[
+        "review",
+        "--repo",
+        r,
+        "--data-dir",
+        d,
+        "--dismiss",
+        "missing-id",
+    ])?;
+    assert_eq!(bad_dismiss.status.code(), Some(2));
+    write_file(&paths.notes_dir.join("bad-review.md"), "not valid")?;
+    let rev_text = String::from_utf8(
+        common::run_cli(&[
+            "review",
+            "--repo",
+            r,
+            "--data-dir",
+            d,
+            "--today",
+            "2026-12-26",
+            "--format=plain",
+        ])?
+        .stdout,
+    )?;
+    assert!(rev_text.contains("bad-review.md") && rev_text.contains("passdown status"));
+
+    verify_share_and_pipe_polish(tmp.path(), &repo, &data)?;
+    verify_uninit_and_broken_pipe(tmp.path(), &data)?;
+    Ok(())
+}
+
+fn verify_share_and_pipe_polish(
+    tmp: &Path,
+    repo: &Path,
+    data: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let (r, d) = (path_str(repo)?, path_str(data)?);
+    let empty_confirm = common::run_cli(&[
+        "share",
+        "--repo",
+        r,
+        "--data-dir",
+        d,
+        "sub-note",
+        "--allow-expired",
+        "--confirm",
+        "",
+    ])?;
+    let empty_err = String::from_utf8_lossy(&empty_confirm.stderr);
+    assert!(empty_err.contains("<empty>") && !empty_err.contains("for ."));
+
+    let preview = String::from_utf8(
+        common::run_cli(&[
+            "share",
+            "--repo",
+            r,
+            "--data-dir",
+            d,
+            "sub-note",
+            "--allow-expired",
+        ])?
+        .stdout,
+    )?;
+    let digest = preview
+        .lines()
+        .find_map(|l| l.strip_prefix("Digest: "))
+        .ok_or("missing digest")?
+        .trim()
+        .to_owned();
+    assert!(common::run_cli(&[
+        "share",
+        "--repo",
+        r,
+        "--data-dir",
+        d,
+        "sub-note",
+        "--allow-expired",
+        "--confirm",
+        &digest
+    ])?
+    .status
+    .success());
+    let reshare_bad = common::run_cli(&[
+        "share",
+        "--repo",
+        r,
+        "--data-dir",
+        d,
+        "sub-note",
+        "--allow-expired",
+        "--confirm",
+        "deadbeef",
+    ])?;
+    assert!(String::from_utf8_lossy(&reshare_bad.stderr)
+        .contains("already shared with identical content"));
+
+    let ext_non_git = tmp.join("plain-ext-dir");
+    fs::create_dir_all(&ext_non_git)?;
+    assert!(common::run_cli(&[
+        "keep",
+        "--repo",
+        r,
+        "--data-dir",
+        d,
+        "--id",
+        "ext-nongit",
+        "--label",
+        "map",
+        "--pin",
+        "web_page=https://docs.example.test/page",
+        "--source",
+        "external:https://docs.example.test/page",
+        "--quote",
+        "Quoted fact.",
+        "--body",
+        "Map body.",
+    ])?
+    .status
+    .success());
+    let share_missing_ext =
+        common::run_cli(&["share", "--repo", r, "--data-dir", d, "ext-nongit"])?;
+    assert_eq!(share_missing_ext.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&share_missing_ext.stderr).contains("require --external-repo"));
+
+    let share_nongit = common::run_cli(&[
+        "share",
+        "--repo",
+        r,
+        "--data-dir",
+        d,
+        "ext-nongit",
+        "--external-repo",
+        path_str(&ext_non_git)?,
+    ])?;
+    assert_eq!(share_nongit.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&share_nongit.stderr).contains("separate git repository"));
+    Ok(())
+}
+
+#[test]
+fn cli_option_values_are_never_reread_as_flags() -> Result<(), Box<dyn Error>> {
+    let q_help = common::run_cli(&["keep", "--label", "why", "--quote", "--help"])?;
+    assert_eq!(q_help.status.code(), Some(2));
+    assert_eq!(q_help.stdout, [] as [u8; 0]);
+
+    let q_repo = common::run_cli(&["keep", "--pin", "command=x", "--quote", "--repo=/srv/app"])?;
+    assert_eq!(q_repo.status.code(), Some(2));
+    let q_repo_err = String::from_utf8_lossy(&q_repo.stderr);
+    assert!(
+        !q_repo_err.contains("unknown argument \"/srv/app\""),
+        "{q_repo_err}"
+    );
+    assert!(
+        q_repo_err.contains("missing required --label"),
+        "{q_repo_err}"
+    );
+
+    let inline_dash = common::run_cli(&["init", "--repo=-nope"])?;
+    assert_eq!(inline_dash.status.code(), Some(2));
+    let inline_err = String::from_utf8_lossy(&inline_dash.stderr);
+    assert!(!inline_err.contains("if intentional"), "{inline_err}");
+    assert!(
+        inline_err.contains("not inside a git repository"),
+        "{inline_err}"
+    );
+    Ok(())
+}
+
+fn verify_uninit_and_broken_pipe(tmp: &Path, data: &Path) -> Result<(), Box<dyn Error>> {
+    let d = path_str(data)?;
+    let uninit = tmp.join("uninit");
+    make_fake_git_repo(&uninit, "main", Some("https://example.test/org/uninit.git"))?;
+    let show_uninit = common::run_cli(&[
+        "show",
+        "no-such-note",
+        "--repo",
+        path_str(&uninit)?,
+        "--data-dir",
+        d,
+    ])?;
+    assert!(
+        String::from_utf8_lossy(&show_uninit.stderr).contains("not turned on for this repository")
+    );
+    assert!(discover_repo(&uninit)?.is_some());
+
+    let mut bp_child = Command::new(env!("CARGO_BIN_EXE_passdown"))
+        .arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    drop(bp_child.stdout.take());
+    let bp_out = bp_child.wait_with_output()?;
+    assert!(bp_out.status.success());
+    assert_eq!(bp_out.stderr, [] as [u8; 0]);
     Ok(())
 }

@@ -1534,3 +1534,50 @@ fn shared_note_by_path_logs_manual_show_and_clears_pointer() -> Result<(), Box<d
     assert_eq!(after["events"]["pointers_without_show"], json!(0));
     Ok(())
 }
+
+#[test]
+fn hub_empty_uses_neutral_tones_and_hides_secret_repo_name() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let secret = synthetic_gh_token();
+    let repo_dir = tmp.path().join(&secret);
+    fs::create_dir_all(&repo_dir)?;
+    let repo = RepoInfo {
+        worktree_root: repo_dir.clone(),
+        git_dir: repo_dir.join(".git"),
+        common_dir: repo_dir.join(".git"),
+        branch: Some("main".to_owned()),
+        remote_url: None,
+        project_id: "0123456789abcdef".to_owned(),
+    };
+    let html = render_hub_html(&HubOptions {
+        repo: &repo,
+        notes: &[],
+        corrupt: &[],
+        events: &[],
+        event_summary: &EventSummary::default(),
+        today: TODAY.parse::<CalendarDate>()?,
+    });
+    assert!(!html.contains(&secret));
+    assert!(html.contains("<h1>Project 0123456789abcdef</h1>"));
+    assert!(html.contains(
+        "tone-neutral\"><dt class=\"stat-label\">Verified</dt><dd class=\"stat-value\">0</dd>"
+    ));
+    assert!(html.contains(
+        "tone-neutral\"><dt class=\"stat-label\">Shown</dt><dd class=\"stat-value\">0</dd>"
+    ));
+    assert!(html.contains(
+        "tone-neutral\"><dt class=\"stat-label\">Saved</dt><dd class=\"stat-value\">0</dd>"
+    ));
+    assert!(!html.contains("class=\"stat-card tone-ok\""));
+    assert!(!html.contains("class=\"note-card tone-ok\""));
+    assert!(html.contains("min-width: 0;"));
+    assert!(html.contains("overflow-wrap: anywhere;"));
+    assert!(html.contains(".hub-header .meta code:last-child { white-space: nowrap; }"));
+    assert!(html.contains("min-height: 24px;"));
+    assert!(html.contains("tabular-nums"));
+    assert!(html.contains("scroll-margin-top: 1rem;"));
+    assert!(html.contains(".table-wrap + .meta { margin-top: 0.65rem; }"));
+    assert!(html.contains("white-space: nowrap;"));
+    assert!(html.contains("th.nowrap, td.nowrap, td.nowrap code"));
+    Ok(())
+}

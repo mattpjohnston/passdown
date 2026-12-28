@@ -8,9 +8,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use common::{path_str, setup_project, synthetic_gh_token, write_file};
+use common::{make_git_repo, path_str, setup_project, synthetic_gh_token, write_file};
 use passdown::mcp::{truncate_reply, MAX_MCP_REPLY_BYTES};
-use passdown::project::discover_repo;
+use passdown::project::{discover_repo, init_project};
 use serde_json::{json, Value};
 
 const TODAY: &str = "2026-12-26";
@@ -1079,5 +1079,76 @@ fn mcp_not_read_truncates_before_body_in_show_and_search_and_withdraw_tool_menti
     let (status, stderr) = client.finish_eof()?;
     assert!(status.success());
     assert_eq!(stderr, "");
+    Ok(())
+}
+
+#[test]
+fn mcp_wrong_withdraw_refusal_wording_and_status_parity() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    make_git_repo(&repo, "main", Some("https://example.test/org/repo.git"))?;
+    write_file(&repo.join("src/lib.rs"), "pub fn ok() {}\n")?;
+    let _ = init_project(&repo, &data)?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_passdown"))
+        .args([
+            "mcp",
+            "--repo",
+            path_str(&repo)?,
+            "--data-dir",
+            path_str(&data)?,
+            "--today",
+            TODAY,
+        ])
+        .env_remove("PASSDOWN_DATA_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+    let secret = synthetic_gh_token();
+
+    for req in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"passdown_wrong","arguments":{"id":"n1","reason":secret}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"passdown_withdraw","arguments":{"id":"n1","reason":secret}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"passdown_status","arguments":{}}}),
+    ] {
+        writeln!(stdin, "{}", serde_json::to_string(&req)?)?;
+        stdin.flush()?;
+    }
+    drop(stdin);
+
+    let mut lines = Vec::new();
+    for _ in 0..4 {
+        let mut line = String::new();
+        stdout.read_line(&mut line)?;
+        lines.push(serde_json::from_str::<Value>(line.trim())?);
+    }
+    let _ = child.wait()?;
+
+    let wrong_text = lines[1]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing wrong text")?;
+    let wd_text = lines[2]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing withdraw text")?;
+    assert!(
+        wrong_text.contains("refused to record reason"),
+        "{wrong_text}"
+    );
+    assert!(wd_text.contains("refused to record reason"), "{wd_text}");
+    assert!(!wrong_text.contains(&secret) && !wd_text.contains(&secret));
+
+    let status_text = lines[3]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing status text")?;
+    let status_json: Value = serde_json::from_str(status_text)?;
+    assert!(status_json.get("notes_dir").is_some());
+    assert!(status_json["hooks"].get("claude").is_some());
+    assert!(status_json["hooks"].get("agy").is_some());
+    assert!(status_json["hooks"].get("codex").is_some());
     Ok(())
 }

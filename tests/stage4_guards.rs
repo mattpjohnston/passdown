@@ -2392,3 +2392,94 @@ fn base_policy_catches_guard_weakening_pr_on_uninitialized_checkout() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn guard_help_flags_exit_zero_and_print_usage() -> Result<(), Box<dyn Error>> {
+    for flag in ["--help", "-h", "help"] {
+        let out = common::run_cli(&["guard", flag])?;
+        assert!(out.status.success(), "guard {flag} failed");
+        let stdout = String::from_utf8(out.stdout)?;
+        assert!(stdout.contains("Usage: passdown guard <add|test|check|promote|record|list>"));
+        assert_eq!(out.stderr, [] as [u8; 0]);
+    }
+    let extra = common::run_cli(&["guard", "--help", "extra"])?;
+    assert_eq!(extra.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&extra.stderr).contains("unexpected argument"));
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    make_git_repo(&repo)?;
+    init_project(&repo, &data)?;
+    let (repo_s, data_s) = (common::path_str(&repo)?, common::path_str(&data)?);
+    let (before_repo, before_data) = (common::snapshot_tree(&repo)?, common::snapshot_tree(&data)?);
+
+    for sub in ["add", "test", "check", "promote", "record", "list"] {
+        let prefix = format!("Usage: passdown guard {sub} ");
+        for args in [
+            vec!["guard", sub, "--help"],
+            vec!["guard", sub, "-h"],
+            vec!["guard", "help", sub],
+            vec![
+                "guard",
+                sub,
+                "--repo",
+                repo_s,
+                "--data-dir",
+                data_s,
+                "--help",
+            ],
+        ] {
+            let out = common::run_cli(&args)?;
+            assert!(out.status.success(), "{args:?} failed");
+            let stdout = String::from_utf8(out.stdout)?;
+            assert!(stdout.starts_with(&prefix), "{args:?}: {stdout}");
+            assert_eq!(out.stderr, [] as [u8; 0], "{args:?} wrote to stderr");
+        }
+        assert_eq!(
+            common::run_cli(&["guard", sub, "--help=yes"])?
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+
+    for args in [
+        vec![
+            "guard",
+            "add",
+            "--from",
+            "/nonexistent-guard.toml",
+            "--help",
+        ],
+        vec!["guard", "check", "--diff", "-", "--help"],
+        vec![
+            "guard",
+            "record",
+            "my-guard",
+            "--outcome",
+            "accepted",
+            "--repo",
+            repo_s,
+            "--data-dir",
+            data_s,
+            "--help",
+        ],
+    ] {
+        let out = common::run_cli(&args)?;
+        assert!(out.status.success(), "{args:?} failed");
+        assert_eq!(out.stderr, [] as [u8; 0]);
+    }
+
+    let bad_help = common::run_cli(&["guard", "help", "bogus"])?;
+    assert_eq!(bad_help.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_help.stderr).contains("unknown `guard` subcommand"));
+
+    let help_extra = common::run_cli(&["guard", "help", "add", "extra"])?;
+    assert_eq!(help_extra.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&help_extra.stderr)
+        .contains("unexpected argument \"extra\" for guard help add"));
+
+    assert_eq!(common::snapshot_tree(&repo)?, before_repo);
+    assert_eq!(common::snapshot_tree(&data)?, before_data);
+    Ok(())
+}
