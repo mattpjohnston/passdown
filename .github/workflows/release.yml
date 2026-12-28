@@ -277,3 +277,90 @@ jobs:
             release_args+=(--prerelease)
           fi
           gh release create "${release_args[@]}" dist/*
+
+  homebrew-tap:
+    name: Update Homebrew tap
+    needs: publish
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: passdown-homebrew-tap-update
+      cancel-in-progress: false
+    steps:
+      - name: Check Homebrew tap update prerequisites
+        id: gate
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$TAG" == *-* ]]; then
+            echo "Prerelease tag $TAG; skipping Homebrew tap update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout passdown
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout mattpjohnston/homebrew-tap
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: mattpjohnston/homebrew-tap
+          path: tap-repo
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: true
+
+      - name: Download release checksums and render formula
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- tap-stage
+          mkdir -p -- tap-stage/out
+          gh release download "$TAG" --repo "$REPO" --pattern 'passdown-v*.sha256' --dir tap-stage
+          shopt -s nullglob
+          tar_checksums=(tap-stage/passdown-v*.tar.gz.sha256)
+          if [[ "${#tar_checksums[@]}" -ne 4 ]]; then
+            echo "error: expected 4 .tar.gz.sha256 files for ${TAG}, got ${#tar_checksums[@]}" >&2
+            ls -la tap-stage
+            exit 1
+          fi
+          awk '1' "${tar_checksums[@]}" > tap-stage/SHA256SUMS.txt
+          python3 packaging/homebrew/render-tap.py \
+            --version "${TAG#v}" \
+            --tag "${TAG}" \
+            --checksums tap-stage/SHA256SUMS.txt \
+            --tap-out-dir tap-stage/out
+
+      - name: Update mattpjohnston/homebrew-tap
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tap-repo/scripts/update-tap.py \
+            --package passdown \
+            --tag "${TAG}" \
+            --staged-dir tap-stage/out \
+            --tap-repo tap-repo \
+            --stable-only

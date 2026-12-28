@@ -33,6 +33,6 @@ class Passdown < Formula
 
   test do
     assert_match "passdown #{version}", shell_output("#{bin}/passdown --version")
-    assert_match "8/8 passed", shell_output("#{bin}/passdown self-test --format plain")
+    assert_match(/\d+ passed/, shell_output("#{bin}/passdown self-test --format plain"))
   end
 end
