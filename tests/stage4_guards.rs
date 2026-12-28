@@ -1071,6 +1071,7 @@ fn loader_and_stats_reject_symlinks() -> Result<(), Box<dyn Error>> {
         Some((&NoteId::parse("weak-promo")?, GuardOutcome::Accepted))
     )
     .is_err());
+    assert!(reset_guard_stats(&sym_state, &NoteId::parse("weak-promo")?).is_err());
     Ok(())
 }
 
@@ -2884,6 +2885,99 @@ fn check_guard_record_errors(repo_s: &str, data_s: &str) -> Result<(), Box<dyn E
     );
     assert!(!combined.contains(&secret), "secret leaked: {combined}");
     assert!(combined.contains("[redacted]"), "{combined}");
+    Ok(())
+}
+
+#[test]
+fn binary_diff_edge_cases_and_required_path() -> Result<(), Box<dyn Error>> {
+    let mut block_guard = sample_rust_guard("no-rmdir", "dont-rmdir")?;
+    block_guard.mode = GuardMode::Block;
+    let mut broad_guard = block_guard.clone();
+    broad_guard.paths = vec!["src/**".to_owned()];
+    broad_guard.language = GuardLanguage::Rust;
+
+    // File ending in ` and /dev/null` is NOT misclassified as a deletion.
+    let tricky_new = "Binary files /dev/null and b/src/x and /dev/null differ\n";
+    let tricky_rep =
+        check_diff_with_guards(std::slice::from_ref(&broad_guard), vec![], tricky_new)?;
+    assert_eq!(tricky_rep.block_count, 1);
+    assert_eq!(tricky_rep.findings[0].path, "src/x and /dev/null");
+    let tricky_mod = "diff --git a/src/x and /dev/null b/src/x and /dev/null\nBinary files a/src/x and /dev/null and b/src/x and /dev/null differ\n";
+    let mod_rep = check_diff_with_guards(&[broad_guard], vec![], tricky_mod)?;
+    assert_eq!(mod_rep.block_count, 1);
+    assert_eq!(mod_rep.findings[0].path, "src/x and /dev/null");
+
+    // Crafted rename with ` and b/` in the old name still attributes the finding to `rename to`.
+    let crafted_rename = "diff --git a/z and b/src/evil.rs and b/z b/src/evil.rs\nrename from z and b/src/evil.rs and b/z\nrename to src/evil.rs\nBinary files a/z and b/src/evil.rs and b/z and b/src/evil.rs differ\n";
+    let ren_rep =
+        check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], crafted_rename)?;
+    assert_eq!(ren_rep.block_count, 1);
+    assert_eq!(ren_rep.findings[0].path, "src/evil.rs");
+
+    // `diff.noprefix` binary diffs ignore unguarded files and catch guarded files.
+    let noprefix_asset = "diff --git assets/logo.png assets/logo.png\nBinary files assets/logo.png and assets/logo.png differ\n";
+    assert_no_findings(&block_guard, noprefix_asset)?;
+    let noprefix_patch = "diff --git assets/logo.png assets/logo.png\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n";
+    assert_no_findings(&block_guard, noprefix_patch)?;
+    let noprefix_rs =
+        "diff --git src/lib.rs src/lib.rs\nBinary files src/lib.rs and src/lib.rs differ\n";
+    assert_eq!(
+        check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], noprefix_rs)?
+            .block_count,
+        1
+    );
+
+    // Combined binary diffs without paths fail closed.
+    assert!(check_diff_with_guards(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        "diff --cc src/lib.rs\nBinary files differ\n"
+    )
+    .is_err());
+
+    // Unquoted ` and b/` and octal-escaped UTF-8 binary paths resolve accurately.
+    let and_b = "Binary files a/src/a and b/c.rs and b/src/a and b/c.rs differ\n";
+    assert_eq!(
+        check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], and_b)?.findings[0].path,
+        "src/a and b/c.rs"
+    );
+    let octal = "Binary files \"a/src/caf\\303\\251.rs\" and \"b/src/caf\\303\\251.rs\" differ\n";
+    assert_eq!(
+        check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], octal)?.findings[0].path,
+        "src/caf\u{00e9}.rs"
+    );
+
+    // `RequiredPath` still gates binary-diff findings.
+    let mut req_guard = block_guard;
+    req_guard.conditions = vec![GuardCondition::RequiredPath {
+        glob: "Cargo.toml".to_owned(),
+    }];
+    let only_rs =
+        "diff --git a/src/lib.rs b/src/lib.rs\nBinary files a/src/lib.rs and b/src/lib.rs differ\n";
+    assert_no_findings(&req_guard, only_rs)?;
+    let with_cargo = format!("{only_rs}--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1 +1 @@\n-a\n+b\n");
+    assert_eq!(
+        check_diff_with_guards(&[req_guard], vec![], &with_cargo)?.block_count,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn reset_guard_stats_fails_cleanly_while_project_lock_is_held() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    make_git_repo(&repo)?;
+    let paths = init_project(&repo, &data)?;
+    let id = NoteId::parse("locked-guard")?;
+    let _ = update_guard_stats(&paths.state_dir, std::slice::from_ref(&id), None)?;
+    let _held =
+        passdown::store::ProjectLock::acquire(&paths.state_dir, std::time::Duration::from_secs(1))?;
+    assert!(reset_guard_stats(&paths.state_dir, &id).is_err());
+    assert!(load_guard_stats(&paths.state_dir)?
+        .guards
+        .contains_key("locked-guard"));
     Ok(())
 }
 
