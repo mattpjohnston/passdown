@@ -2483,3 +2483,30 @@ fn guard_help_flags_exit_zero_and_print_usage() -> Result<(), Box<dyn Error>> {
     assert_eq!(common::snapshot_tree(&data)?, before_data);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn snapshot_tree_detects_symlink_mutations() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("dir");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("target-a"), "a\n")?;
+    fs::write(root.join("target-b"), "b\n")?;
+
+    let before = common::snapshot_tree(&root)?;
+    std::os::unix::fs::symlink(root.join("target-a"), root.join("link"))?;
+    let after_create = common::snapshot_tree(&root)?;
+    assert_ne!(
+        after_create, before,
+        "creating a symlink must change the snapshot"
+    );
+
+    fs::remove_file(root.join("link"))?;
+    std::os::unix::fs::symlink(root.join("target-b"), root.join("link"))?;
+    let after_retarget = common::snapshot_tree(&root)?;
+    assert_ne!(
+        after_retarget, after_create,
+        "retargeting a symlink must change the snapshot"
+    );
+    Ok(())
+}

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use common::{path_str as pstr, run_cli, snapshot_tree_ignoring, write_file};
+use common::{path_str as pstr, run_cli, snapshot_tree_ignoring, write_file, TreeEntry};
 use serde_json::Value;
 
 use passdown::handover::{INDEX_END_MARKER, INDEX_START_MARKER};
@@ -264,7 +264,7 @@ fn seed_three_layers(ws: &Workspace) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     Ok(vec![p_a, p_w, p_t, p_b, r_a, e_a])
 }
 
-fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, Box<dyn Error>> {
+fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, TreeEntry>, Box<dyn Error>> {
     snapshot_tree_ignoring(root, &[".passdown.lock"])
 }
 

@@ -120,14 +120,20 @@ pub(crate) fn synthetic_gh_token() -> String {
     format!("{prefix}{tail}")
 }
 
-pub(crate) fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, Box<dyn Error>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TreeEntry {
+    File(Vec<u8>),
+    Symlink(PathBuf),
+}
+
+pub(crate) fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, TreeEntry>, Box<dyn Error>> {
     snapshot_tree_ignoring(root, &[])
 }
 
 pub(crate) fn snapshot_tree_ignoring(
     root: &Path,
     ignored_file_names: &[&str],
-) -> Result<BTreeMap<PathBuf, Vec<u8>>, Box<dyn Error>> {
+) -> Result<BTreeMap<PathBuf, TreeEntry>, Box<dyn Error>> {
     let mut out = BTreeMap::new();
     walk_tree(root, root, ignored_file_names, &mut out)?;
     Ok(out)
@@ -137,7 +143,7 @@ fn walk_tree(
     base: &Path,
     dir: &Path,
     ignored_file_names: &[&str],
-    out: &mut BTreeMap<PathBuf, Vec<u8>>,
+    out: &mut BTreeMap<PathBuf, TreeEntry>,
 ) -> Result<(), Box<dyn Error>> {
     if !dir.exists() {
         return Ok(());
@@ -147,6 +153,16 @@ fn walk_tree(
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_dir() {
             walk_tree(base, &path, ignored_file_names, out)?;
+        } else if meta.file_type().is_symlink() {
+            let rel = path.strip_prefix(base)?.to_path_buf();
+            if rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| ignored_file_names.contains(&name))
+            {
+                continue;
+            }
+            out.insert(rel, TreeEntry::Symlink(fs::read_link(&path)?));
         } else if meta.file_type().is_file() {
             let rel = path.strip_prefix(base)?.to_path_buf();
             if rel
@@ -156,7 +172,7 @@ fn walk_tree(
             {
                 continue;
             }
-            out.insert(rel, fs::read(&path)?);
+            out.insert(rel, TreeEntry::File(fs::read(&path)?));
         }
     }
     Ok(())
