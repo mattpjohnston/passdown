@@ -1,0 +1,50 @@
+# AST-level offline boundary enforcement for Passdown library and binary targets.
+# Loaded via CLIPPY_CONF_DIR in scripts/check_no_network.sh because Clippy has
+# no allow-in-tests toggle for disallowed-types/disallowed-methods and
+# integration tests under tests/ legitimately spawn the passdown binary via
+# std::process::Command.
+
+disallowed-types = [
+  { path = "std::net::TcpStream", reason = "Passdown must not perform networking" },
+  { path = "std::net::TcpListener", reason = "Passdown must not perform networking" },
+  { path = "std::net::UdpSocket", reason = "Passdown must not perform networking" },
+  { path = "std::net::SocketAddr", reason = "Passdown must not perform networking" },
+  { path = "std::net::SocketAddrV4", reason = "Passdown must not perform networking" },
+  { path = "std::net::SocketAddrV6", reason = "Passdown must not perform networking" },
+  { path = "std::net::IpAddr", reason = "Passdown must not perform networking" },
+  { path = "std::net::Ipv4Addr", reason = "Passdown must not perform networking" },
+  { path = "std::net::Ipv6Addr", reason = "Passdown must not perform networking" },
+  { path = "std::net::Shutdown", reason = "Passdown must not perform networking" },
+  { path = "std::net::Incoming", reason = "Passdown must not perform networking" },
+  { path = "std::net::AddrParseError", reason = "Passdown must not perform networking" },
+  { path = "std::os::unix::net::UnixStream", reason = "Passdown must not perform networking", allow-invalid = true },
+  { path = "std::os::unix::net::UnixListener", reason = "Passdown must not perform networking", allow-invalid = true },
+  { path = "std::os::unix::net::UnixDatagram", reason = "Passdown must not perform networking", allow-invalid = true },
+  { path = "std::process::Command", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::Child", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::ChildStdin", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::ChildStdout", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::ChildStderr", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::CommandArgs", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::CommandEnvs", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::Stdio", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::Output", reason = "Passdown must not spawn subprocesses" },
+]
+
+disallowed-methods = [
+  { path = "std::net::TcpStream::connect", reason = "Passdown must not perform networking" },
+  { path = "std::net::TcpStream::connect_timeout", reason = "Passdown must not perform networking" },
+  { path = "std::net::TcpListener::bind", reason = "Passdown must not perform networking" },
+  { path = "std::net::UdpSocket::bind", reason = "Passdown must not perform networking" },
+  { path = "std::net::UdpSocket::connect", reason = "Passdown must not perform networking" },
+  { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "Passdown must not perform networking" },
+  { path = "std::os::unix::net::UnixStream::connect", reason = "Passdown must not perform networking", allow-invalid = true },
+  { path = "std::os::unix::net::UnixListener::bind", reason = "Passdown must not perform networking", allow-invalid = true },
+  { path = "std::os::unix::net::UnixDatagram::bind", reason = "Passdown must not perform networking", allow-invalid = true },
+  { path = "std::os::unix::net::UnixDatagram::connect", reason = "Passdown must not perform networking", allow-invalid = true },
+  { path = "std::os::unix::net::UnixDatagram::unbound", reason = "Passdown must not perform networking", allow-invalid = true },
+  { path = "std::process::Command::new", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::Command::spawn", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::Command::output", reason = "Passdown must not spawn subprocesses" },
+  { path = "std::process::Command::status", reason = "Passdown must not spawn subprocesses" },
+]

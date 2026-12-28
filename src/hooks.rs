@@ -1,0 +1,3707 @@
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::hook_input::{parse_hook_json, read_bounded, HookInputError};
+use crate::note::{is_safe_repo_relative_path, NoteId};
+use crate::sanitize::{sanitize_single_line_capped, sanitize_text};
+
+/// Maximum size of a tool result text loaded from a hook payload or step output file (16 MiB).
+pub const MAX_HOOK_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default per-hook execution timeout written by [`setup_hooks_in_file`] (10 seconds).
+pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 10;
+
+/// Maximum per-hook execution timeout accepted by [`setup_hooks_in_file`] (10 minutes).
+pub const MAX_HOOK_TIMEOUT_SECS: u64 = 600;
+
+/// Maximum size of a step `output.txt` file echoed back as `overwriteResult`
+/// when Antigravity omits inline `result` (16 KiB).
+const AGY_MAX_INLINE_OVERWRITE_BYTES: usize = 16 * 1024;
+
+/// Maximum settings file size accepted by [`setup_hooks_in_file`] (16 MiB).
+const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of distinct URLs extracted from a single hook event.
+const MAX_EXTRACTED_URLS: usize = 256;
+
+/// Maximum number of note IDs expanded inline in a Codex pointer notice.
+const MAX_CODEX_INLINE_IDS: usize = 10;
+
+/// Maximum symlink hops followed when resolving a dangling settings symlink.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Prefix emitted by Antigravity when a large tool result is saved to `output.txt`.
+const AGY_LARGE_OUTPUT_PREFIX: &str = "The output was large and was saved to:";
+
+/// Generic argument keys inspected for document URLs on MCP tool calls.
+const MCP_URL_ARG_KEYS: &[&str] = &["uri", "url", "document_url", "page_url", "resource", "href"];
+
+/// Generic JSON response keys inspected for external document versions.
+const MCP_VERSION_KEYS: &[&str] = &["version", "revision", "etag", "updated_at"];
+
+/// Maximum byte length accepted for an extracted external version string.
+const MAX_EXTERNAL_VERSION_BYTES: usize = 256;
+
+const CLAUDE_HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PreCompact",
+    "PostCompact",
+];
+
+const AGY_HOOK_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse"];
+
+const CODEX_HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+];
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Supported coding-agent hook dialects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+    Claude,
+    Agy,
+    Codex,
+}
+
+impl AgentKind {
+    /// Canonical lowercase identifier used in CLI flags and hook commands.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// Hook events registered by Passdown for this agent.
+    #[must_use]
+    pub fn hook_events(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => CLAUDE_HOOK_EVENTS,
+            Self::Agy => AGY_HOOK_EVENTS,
+            Self::Codex => CODEX_HOOK_EVENTS,
+        }
+    }
+}
+
+impl fmt::Display for AgentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing an unrecognized [`AgentKind`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown agent {0:?}; expected claude, agy, or codex")]
+pub struct ParseAgentError(pub String);
+
+impl FromStr for AgentKind {
+    type Err = ParseAgentError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Ok(Self::Claude),
+            "agy" | "antigravity" => Ok(Self::Agy),
+            "codex" => Ok(Self::Codex),
+            _ => Err(ParseAgentError(s.to_owned())),
+        }
+    }
+}
+
+/// Detect whether a parsed hook JSON payload originated from Cursor.
+///
+/// Prevents Cursor running Claude-compatible hook schemas from being mistaken
+/// for Claude Code.
+#[must_use]
+pub fn is_cursor_payload(obj: &Map<String, Value>) -> bool {
+    let val = obj
+        .get("cursor_version")
+        .or_else(|| obj.get("cursorVersion"));
+    match val {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Detect whether environment variables indicate a Cursor agent hook host.
+///
+/// Only checks `CURSOR_AGENT` rather than `CURSOR_TRACE_ID` or
+/// `CURSOR_VERSION`, because Cursor's integrated terminal exports trace and
+/// version variables to standalone Claude Code, Codex, and Antigravity
+/// sessions running inside it.
+#[must_use]
+pub fn is_cursor_env<F>(lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup("CURSOR_AGENT").is_some_and(|val| {
+        let trimmed = val.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Normalized representation of an incoming hook event across all supported agents.
+#[allow(clippy::struct_excessive_bools)] // Public normalized event flags match the hook contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedHookEvent {
+    pub agent: AgentKind,
+    pub event_name: String,
+    pub cwd: Option<PathBuf>,
+    pub project_hint_dir: Option<PathBuf>,
+    pub session_id: String,
+    pub has_session_id: bool,
+    pub agent_key: String,
+    pub is_helper: bool,
+    pub is_reviewer: bool,
+    pub is_compaction: bool,
+    pub prompt_text: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_args: Map<String, Value>,
+    pub fetch_url: Option<String>,
+    pub tool_result_text: Option<String>,
+    pub tool_result_version: Option<String>,
+    pub overwrite_base_text: Option<String>,
+    pub tool_error_text: Option<String>,
+    pub changed_files: Vec<String>,
+    pub is_unranged_local_read: bool,
+    pub is_search_web: bool,
+}
+
+/// Parse and normalize an untrusted hook JSON payload for `agent`.
+///
+/// Falls back to `event_arg` when the payload omits `hook_event_name` /
+/// `hookEventName`. Never spawns external commands or makes network requests.
+///
+/// # Errors
+///
+/// Returns [`HookInputError`] if `raw` exceeds `max_bytes`, is invalid UTF-8
+/// or JSON, contains duplicate keys at any depth, or is not a JSON object.
+pub fn parse_hook_event(
+    agent: AgentKind,
+    event_arg: &str,
+    raw: &[u8],
+    max_bytes: usize,
+) -> Result<NormalizedHookEvent, HookInputError> {
+    let obj = parse_hook_json(raw, max_bytes)?;
+
+    let event_name = extract_event_name(agent, &obj, event_arg);
+    let cwd = non_empty_str(&obj, "cwd").map(PathBuf::from);
+    let project_hint_dir = extract_project_hint_dir(agent, &obj);
+    let (session_id, has_session_id) = extract_session_id(agent, &obj);
+    let agent_key = extract_agent_key(agent, &obj);
+    let is_helper = detect_helper(agent, &obj);
+    let is_reviewer = detect_reviewer(&obj);
+    let is_compaction = detect_compaction(agent, &event_name, &obj);
+    let prompt_text = extract_prompt_text(agent, &event_name, &obj);
+    let (tool_name, tool_args) = extract_tool_call(agent, &obj);
+    let fetch_url = extract_fetch_url(agent, tool_name.as_deref(), &tool_args);
+    let tool_error_text = extract_tool_error(&obj);
+    let (tool_result_text, overwrite_base_text, tool_result_version) =
+        extract_tool_result_and_overwrite_base(agent, &event_name, tool_name.as_deref(), &obj);
+    let changed_files = extract_changed_files(
+        agent,
+        &event_name,
+        tool_name.as_deref(),
+        &tool_args,
+        &obj,
+        tool_error_text.is_some(),
+    );
+    let is_unranged_local_read =
+        detect_unranged_local_read(agent, tool_name.as_deref(), &tool_args);
+    let is_search_web = detect_search_web(agent, tool_name.as_deref(), &tool_args);
+
+    Ok(NormalizedHookEvent {
+        agent,
+        event_name,
+        cwd,
+        project_hint_dir,
+        session_id,
+        has_session_id,
+        agent_key,
+        is_helper,
+        is_reviewer,
+        is_compaction,
+        prompt_text,
+        tool_name,
+        tool_args,
+        fetch_url,
+        tool_result_text,
+        tool_result_version,
+        overwrite_base_text,
+        tool_error_text,
+        changed_files,
+        is_unranged_local_read,
+        is_search_web,
+    })
+}
+
+/// Targets extracted from a [`NormalizedHookEvent`] for note lookup and gating.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtractedTargets {
+    pub paths: Vec<String>,
+    pub urls: Vec<String>,
+    pub commands: Vec<String>,
+    pub errors: Vec<String>,
+    pub prompt_text: Option<String>,
+    pub local_read_path: Option<String>,
+}
+
+/// Extract normalized repo-relative paths, URLs, commands, errors, prompt text,
+/// and unranged local-read target from `ev`.
+#[must_use]
+pub fn extract_targets(ev: &NormalizedHookEvent, repo_root: Option<&Path>) -> ExtractedTargets {
+    let canon_root = repo_root.and_then(|root| fs::canonicalize(root).ok());
+    let cleaned_root = repo_root.and_then(clean_root_path);
+    let rel_base = resolve_relative_base(
+        ev.cwd.as_deref(),
+        cleaned_root.as_deref(),
+        canon_root.as_deref(),
+    );
+    let path_ctx = PathContext {
+        rel_base: rel_base.as_deref(),
+        cleaned_root: cleaned_root.as_deref(),
+        canon_root: canon_root.as_deref(),
+    };
+
+    let mut targets = ExtractedTargets {
+        prompt_text: ev.prompt_text.clone(),
+        ..ExtractedTargets::default()
+    };
+
+    // 1. Direct file/folder path arguments from tool_args.
+    for key in [
+        "file_path",
+        "Path",
+        "path",
+        "TargetFile",
+        "DirectoryPath",
+        "SearchPath",
+    ] {
+        if let Some(raw_path) = non_empty_str(&ev.tool_args, key) {
+            record_explicit_path(raw_path, path_ctx, &mut targets.paths);
+        }
+    }
+
+    // 2. Changed files from edits and shell diffs.
+    for raw_path in &ev.changed_files {
+        record_explicit_path(raw_path, path_ctx, &mut targets.paths);
+    }
+    let is_codex_apply_patch = is_codex_apply_patch(ev.agent, ev.tool_name.as_deref());
+    if is_codex_apply_patch {
+        if let Some(patch) = apply_patch_text(&ev.tool_args) {
+            for raw_path in extract_apply_patch_paths(patch) {
+                record_explicit_path(&raw_path, path_ctx, &mut targets.paths);
+            }
+        }
+    }
+
+    // 3. Unranged local read path (strictly inside repo_root, never web/MCP/shell).
+    if ev.is_unranged_local_read {
+        let read_arg_key = match ev.agent {
+            AgentKind::Agy => "Path",
+            AgentKind::Claude | AgentKind::Codex => "file_path",
+        };
+        if let Some(raw_path) = non_empty_str(&ev.tool_args, read_arg_key) {
+            if let PathResolution::InsideRepo(rel) = normalize_path(raw_path, path_ctx) {
+                targets.local_read_path = Some(rel);
+            }
+        }
+    }
+
+    // 4. Shell commands and shell-referenced relative/repo paths.
+    // Codex apply_patch stores patch text under "command", not a shell command.
+    let is_shell_tool = matches!(ev.tool_name.as_deref(), Some("Bash" | "run_command"));
+    let mut ran_passdown_cli = false;
+    if !is_codex_apply_patch {
+        let mut scoped_shell_base = None;
+        let shell_path_ctx = scoped_shell_path_context(ev, path_ctx, &mut scoped_shell_base);
+        for key in ["command", "CommandLine"] {
+            if let Some(cmd) = non_empty_str(&ev.tool_args, key) {
+                push_unique(&mut targets.commands, cmd.to_owned());
+                if command_invokes_passdown_cli(cmd) {
+                    ran_passdown_cli = true;
+                }
+            }
+        }
+        for cmd in &targets.commands {
+            extract_shell_paths(cmd, shell_path_ctx, &mut targets.paths);
+        }
+    }
+
+    // 4a. Conservative single-file whole-file shell reads (cat/nl/bat/batcat/more/less).
+    if targets.local_read_path.is_none()
+        && is_shell_tool
+        && !is_codex_apply_patch
+        && !ran_passdown_cli
+    {
+        targets.local_read_path = single_shell_whole_file_read(ev, &targets.commands, path_ctx);
+    }
+
+    // 4b. Moment 2: extract safe existing repo-relative paths from shell search
+    // output (rg/grep/fd/ls), skipping Passdown's own CLI output and wrapper blocks.
+    if ev.event_name == "PostToolUse" && is_shell_tool && !is_codex_apply_patch && !ran_passdown_cli
+    {
+        if let Some(res) = &ev.tool_result_text {
+            extract_result_paths(res, path_ctx, &mut targets.paths);
+        }
+    }
+
+    // 5. URLs from tool args, MCP args, prompt, tool result, and shell commands.
+    extract_event_urls(ev, &targets.commands, ran_passdown_cli, &mut targets.urls);
+
+    // 6. Error and failed command text (skip Passdown CLI output and strip wrapper blocks).
+    if !ran_passdown_cli {
+        extract_event_errors(ev, is_shell_tool, &mut targets.errors);
+    }
+
+    targets
+}
+
+fn extract_event_errors(ev: &NormalizedHookEvent, is_shell_tool: bool, out: &mut Vec<String>) {
+    if let Some(err) = &ev.tool_error_text {
+        let cleaned = strip_untrusted_note_blocks(err);
+        if !cleaned.trim().is_empty() {
+            push_unique(out, cleaned.into_owned());
+        }
+    }
+    if let Some(res) = &ev.tool_result_text {
+        let include_result_as_error = ev.event_name == "PostToolUseFailure"
+            || (ev.event_name == "PostToolUse" && ev.tool_error_text.is_some())
+            || (ev.event_name == "PostToolUse"
+                && is_shell_tool
+                && looks_like_failed_command_output(res));
+        if include_result_as_error {
+            let cleaned = strip_untrusted_note_blocks(res);
+            if !cleaned.trim().is_empty() {
+                push_unique(out, cleaned.into_owned());
+            }
+        }
+    }
+}
+
+fn extract_event_urls(
+    ev: &NormalizedHookEvent,
+    commands: &[String],
+    skip_result_urls: bool,
+    out: &mut Vec<String>,
+) {
+    for key in ["url", "Url", "URL"] {
+        if let Some(raw_url) = non_empty_str(&ev.tool_args, key) {
+            extract_urls_from_text(raw_url, out);
+        }
+    }
+    if let Some((_, mcp_args)) =
+        mcp_effective_tool_and_args(ev.agent, ev.tool_name.as_deref(), &ev.tool_args)
+    {
+        for (key, value) in mcp_args.iter() {
+            if is_mcp_url_arg_key(key) {
+                if let Some(raw_url) = value.as_str() {
+                    extract_urls_from_text(raw_url, out);
+                }
+            }
+        }
+    }
+    if ev.agent == AgentKind::Codex && ev.tool_name.as_deref() == Some("webrun") {
+        extract_codex_webrun_urls(&ev.tool_args, out);
+    }
+    if let Some(query) = non_empty_str(&ev.tool_args, "query") {
+        extract_urls_from_text(query, out);
+    }
+    if let Some(prompt) = &ev.prompt_text {
+        extract_urls_from_text(prompt, out);
+    }
+    if !skip_result_urls {
+        if let Some(result) = &ev.tool_result_text {
+            let cleaned = strip_untrusted_note_blocks(result);
+            extract_urls_from_text(&cleaned, out);
+        }
+    }
+    for cmd in commands {
+        if !command_invokes_passdown_cli(cmd) {
+            extract_urls_from_text(cmd, out);
+        }
+    }
+}
+
+/// Format a fail-open allow/no-op JSON response for `agent` and `event_name`.
+#[must_use]
+pub fn format_fail_open(agent: AgentKind, event_name: &str) -> String {
+    match (agent, event_name) {
+        (AgentKind::Agy, "PreToolUse") => r#"{"decision":"allow"}"#.to_owned(),
+        (AgentKind::Agy, "Stop") => r#"{"decision":""}"#.to_owned(),
+        _ => "{}".to_owned(),
+    }
+}
+
+/// Format a single-turn hold/deny response showing a sanitized file map before
+/// an unranged local read.
+#[must_use]
+pub fn format_hold_once(agent: AgentKind, map_text: &str) -> String {
+    let clean = sanitize_text(map_text);
+    match agent {
+        AgentKind::Agy => json!({
+            "decision": "deny",
+            "reason": clean,
+        })
+        .to_string(),
+        AgentKind::Claude | AgentKind::Codex => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": clean,
+            }
+        })
+        .to_string(),
+    }
+}
+
+/// Format a fixed-sentence pointer response for Codex that never embeds raw note bodies.
+#[must_use]
+pub fn format_codex_pointer(
+    event_name: &str,
+    note_ids: &[NoteId],
+    target_label: &str,
+    blind_review: bool,
+) -> String {
+    format_codex_pointer_with_bin(event_name, note_ids, target_label, blind_review, "passdown")
+}
+
+/// Like [`format_codex_pointer`], using `bin_cmd` (already safely shell-quoted
+/// when needed) so Codex can invoke Passdown even when it is not on `PATH`.
+#[must_use]
+pub fn format_codex_pointer_with_bin(
+    event_name: &str,
+    note_ids: &[NoteId],
+    target_label: &str,
+    blind_review: bool,
+    bin_cmd: &str,
+) -> String {
+    format_codex_pointer_with_bin_and_data_dir(
+        event_name,
+        note_ids,
+        target_label,
+        blind_review,
+        bin_cmd,
+        None,
+    )
+}
+
+/// Like [`format_codex_pointer_with_bin`], appending a shell-quoted
+/// `--data-dir <dir>` argument after the note ID when `data_dir` is set so
+/// Codex queries the same Passdown store even if `bin_cmd` falls back to
+/// `"passdown"`.
+#[must_use]
+pub fn format_codex_pointer_with_bin_and_data_dir(
+    event_name: &str,
+    note_ids: &[NoteId],
+    target_label: &str,
+    blind_review: bool,
+    bin_cmd: &str,
+    data_dir: Option<&Path>,
+) -> String {
+    if note_ids.is_empty() {
+        return format_fail_open(AgentKind::Codex, event_name);
+    }
+
+    let clean_target = sanitize_single_line_capped(target_label.trim(), 120);
+    let label = if clean_target.is_empty() {
+        "this target"
+    } else {
+        clean_target.as_str()
+    };
+    let sanitized_bin = sanitize_single_line_no_cap(bin_cmd.trim());
+    let clean_bin = if sanitized_bin.is_empty() || sanitized_bin.len() > 260 {
+        "passdown"
+    } else {
+        sanitized_bin.as_str()
+    };
+    let data_dir_suffix = data_dir
+        .and_then(|dir| format_data_dir_arg(dir).ok())
+        .map_or_else(String::new, |quoted| format!(" --data-dir {quoted}"));
+
+    let commands: Vec<String> = note_ids
+        .iter()
+        .take(MAX_CODEX_INLINE_IDS)
+        .map(|id| {
+            if blind_review {
+                format!(
+                    "`{clean_bin} show {} --blind-review{data_dir_suffix}`",
+                    id.as_str()
+                )
+            } else {
+                format!("`{clean_bin} show {}{data_dir_suffix}`", id.as_str())
+            }
+        })
+        .collect();
+    let count = note_ids.len();
+    let sentence = if count > MAX_CODEX_INLINE_IDS {
+        format!(
+            "Passdown has {count} note(s) for {label}. Run {} (and {} more) to verify and read.",
+            commands.join(", "),
+            count - MAX_CODEX_INLINE_IDS
+        )
+    } else {
+        format!(
+            "Passdown has {count} note(s) for {label}. Run {} to verify and read.",
+            commands.join(", ")
+        )
+    };
+
+    format_claude_like_context(event_name, &sentence)
+}
+
+/// Format a context-injection hook response for `agent` and `event_name`.
+///
+/// For [`AgentKind::Codex`], `formatted_notes` is never embedded directly; a
+/// fixed-sentence placeholder instructing the agent to run `passdown show <id>`
+/// is returned instead. For [`AgentKind::Agy`] `PreToolUse`, returns
+/// `{"decision":"allow"}` because Antigravity drops `reason` on `allow`.
+/// For [`AgentKind::Agy`] `PostToolUse`, returns `"{}"` whenever `orig_result`
+/// is missing or empty so tool output is never replaced with notes alone.
+#[must_use]
+pub fn format_context_injection(
+    agent: AgentKind,
+    event_name: &str,
+    formatted_notes: &str,
+    orig_result: Option<&str>,
+) -> String {
+    if formatted_notes.trim().is_empty() {
+        return format_fail_open(agent, event_name);
+    }
+
+    match agent {
+        AgentKind::Claude => {
+            let clean_notes = sanitize_text(formatted_notes);
+            format_claude_like_context(event_name, &clean_notes)
+        }
+        AgentKind::Codex => {
+            let fixed =
+                "Passdown has relevant note(s). Run `passdown show <id>` to verify and read.";
+            format_claude_like_context(event_name, fixed)
+        }
+        AgentKind::Agy => {
+            let clean_notes = sanitize_text(formatted_notes);
+            match event_name {
+                "SessionStart" | "PreInvocation" => json!({
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": clean_notes
+                            }
+                        }
+                    ]
+                })
+                .to_string(),
+                "PostToolUse" => match orig_result {
+                    Some(orig) if !orig.is_empty() => {
+                        let combined = format!("{orig}\n\n{clean_notes}");
+                        json!({ "overwriteResult": combined }).to_string()
+                    }
+                    _ => format_fail_open(AgentKind::Agy, "PostToolUse"),
+                },
+                "PreToolUse" => format_fail_open(AgentKind::Agy, "PreToolUse"),
+                other => format_fail_open(AgentKind::Agy, other),
+            }
+        }
+    }
+}
+
+/// Outcome returned by [`setup_hooks_in_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupResult {
+    pub changed: bool,
+    pub settings_path: PathBuf,
+    pub events_touched: usize,
+    pub message: String,
+}
+
+/// Errors returned while reading, validating, or updating an agent settings file.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum HookSetupError {
+    #[error("settings file I/O error: {0}")]
+    Io(String),
+
+    #[error("settings file exceeds maximum size of {max_bytes} bytes")]
+    SettingsTooLarge { max_bytes: usize },
+
+    #[error("settings file is not valid UTF-8")]
+    InvalidUtf8,
+
+    #[error("settings file is not valid JSON: {0}")]
+    InvalidJson(String),
+
+    #[error("settings file root must be a JSON object")]
+    NotAnObject,
+
+    #[error("settings file has invalid hooks structure: {0}")]
+    InvalidHooksField(String),
+
+    #[error("hook timeout must be between 1 and {MAX_HOOK_TIMEOUT_SECS} seconds")]
+    InvalidTimeout,
+
+    #[error("invalid passdown binary path: {0}")]
+    InvalidBinaryPath(String),
+
+    #[error("invalid data directory path: {0}")]
+    InvalidDataDir(String),
+}
+
+/// Idempotently install or uninstall Passdown hook entries in `settings_path`.
+///
+/// Preserves all unrelated top-level JSON keys and foreign hook entries.
+/// Writes atomically (temporary file in the target directory + `sync_all` +
+/// `rename`) only when changes are required, leaving the file byte-identical
+/// on repeated installs or no-op uninstalls.
+///
+/// # Errors
+///
+/// Returns [`HookSetupError`] when inputs are invalid, the existing settings
+/// file is malformed or has an unexpected `"hooks"` schema, or filesystem I/O
+/// fails.
+pub fn setup_hooks_in_file(
+    agent: AgentKind,
+    settings_path: &Path,
+    binary_path: &Path,
+    timeout_secs: u64,
+    uninstall: bool,
+) -> Result<SetupResult, HookSetupError> {
+    setup_hooks_in_file_with_data_dir(
+        agent,
+        settings_path,
+        binary_path,
+        timeout_secs,
+        uninstall,
+        None,
+    )
+}
+
+/// Like [`setup_hooks_in_file`], optionally pinning `--data-dir <quoted>` on
+/// every installed hook command line.
+///
+/// # Errors
+///
+/// Returns [`HookSetupError`] when inputs (including `data_dir`) are invalid,
+/// the existing settings file is malformed or has an unexpected `"hooks"`
+/// schema, or filesystem I/O fails.
+pub fn setup_hooks_in_file_with_data_dir(
+    agent: AgentKind,
+    settings_path: &Path,
+    binary_path: &Path,
+    timeout_secs: u64,
+    uninstall: bool,
+    data_dir: Option<&Path>,
+) -> Result<SetupResult, HookSetupError> {
+    let data_dir_arg = data_dir.map(format_data_dir_arg).transpose()?;
+    if !uninstall {
+        if timeout_secs == 0 || timeout_secs > MAX_HOOK_TIMEOUT_SECS {
+            return Err(HookSetupError::InvalidTimeout);
+        }
+        validate_binary_path(binary_path)?;
+    }
+
+    let existing = load_existing_settings(settings_path)?;
+    if uninstall {
+        return uninstall_hooks_in_map(agent, settings_path, existing);
+    }
+
+    let container_key = hooks_container_key(agent);
+    let mut root = existing.unwrap_or_default();
+    let hooks_map = ensure_hooks_object_mut(&mut root, container_key)?;
+    let bin_cmd = format_command_binary(binary_path)?;
+
+    let mut events_touched = 0usize;
+    for &event in agent.hook_events() {
+        let desired = build_hook_entry(
+            agent,
+            &bin_cmd,
+            data_dir_arg.as_deref(),
+            event,
+            timeout_secs,
+        );
+        let event_changed = upsert_event_hook(agent, container_key, hooks_map, event, desired)?;
+        if event_changed {
+            events_touched += 1;
+        }
+    }
+
+    let changed = events_touched > 0;
+    if changed {
+        write_json_atomic(settings_path, &Value::Object(root))?;
+    }
+
+    let message = format_setup_message(agent, settings_path, changed, false, events_touched);
+    Ok(SetupResult {
+        changed,
+        settings_path: settings_path.to_path_buf(),
+        events_touched,
+        message,
+    })
+}
+
+fn hooks_container_key(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => "hooks",
+        AgentKind::Agy => "passdown",
+    }
+}
+
+fn uninstall_hooks_in_map(
+    agent: AgentKind,
+    settings_path: &Path,
+    existing: Option<Map<String, Value>>,
+) -> Result<SetupResult, HookSetupError> {
+    let Some(mut root) = existing else {
+        let message = format_setup_message(agent, settings_path, false, true, 0);
+        return Ok(SetupResult {
+            changed: false,
+            settings_path: settings_path.to_path_buf(),
+            events_touched: 0,
+            message,
+        });
+    };
+
+    let container_key = hooks_container_key(agent);
+    let Some(hooks_val) = root.get_mut(container_key) else {
+        let message = format_setup_message(agent, settings_path, false, true, 0);
+        return Ok(SetupResult {
+            changed: false,
+            settings_path: settings_path.to_path_buf(),
+            events_touched: 0,
+            message,
+        });
+    };
+
+    if hooks_val.is_null() {
+        let message = format_setup_message(agent, settings_path, false, true, 0);
+        return Ok(SetupResult {
+            changed: false,
+            settings_path: settings_path.to_path_buf(),
+            events_touched: 0,
+            message,
+        });
+    }
+
+    let Some(hooks_map) = hooks_val.as_object_mut() else {
+        return Err(HookSetupError::InvalidHooksField(format!(
+            "`{container_key}` must be a JSON object"
+        )));
+    };
+
+    let mut events_touched = 0usize;
+    let mut empty_events_to_remove = Vec::new();
+
+    for (event_name, entry_val) in hooks_map.iter_mut() {
+        let Some(arr) = entry_val.as_array_mut() else {
+            continue;
+        };
+        if strip_passdown_entries_for_agent(agent, arr) {
+            events_touched += 1;
+            if arr.is_empty() {
+                empty_events_to_remove.push(event_name.clone());
+            }
+        }
+    }
+
+    for event_name in empty_events_to_remove {
+        hooks_map.shift_remove(&event_name);
+    }
+
+    let remove_container = agent == AgentKind::Agy && events_touched > 0 && hooks_map.is_empty();
+    if remove_container {
+        root.shift_remove(container_key);
+    }
+
+    let changed = events_touched > 0;
+    if changed {
+        write_json_atomic(settings_path, &Value::Object(root))?;
+    }
+
+    let message = format_setup_message(agent, settings_path, changed, true, events_touched);
+    Ok(SetupResult {
+        changed,
+        settings_path: settings_path.to_path_buf(),
+        events_touched,
+        message,
+    })
+}
+
+/// Format the Codex hook-trust guidance shared by `setup-hooks`, `status`, and MCP status.
+#[must_use]
+pub fn codex_hook_trust_guidance(repo_hint: &str) -> String {
+    format!(
+        "Approve them in Codex with /hooks (preferred). For non-interactive `codex exec`, the per-invocation override `-c 'projects = {{ \"{repo_hint}\" = {{ trust_level = \"trusted\" }} }}'` enables loading `.codex/hooks.json` without saving trust, but does not grant hook trust on its own (avoid `--trust` unless you intend to persist project trust across future chats, including MCP commands outside the sandbox, even with `--ephemeral`): without persisted `/hooks` approval (or when passing `--ignore-user-config`), Codex runs zero hooks unless `--dangerously-bypass-hook-trust` is also passed. Because `--dangerously-bypass-hook-trust` disables trust checks for all enabled hooks (not only Passdown), use it only in automation that already vets hook sources."
+    )
+}
+
+fn format_setup_message(
+    agent: AgentKind,
+    settings_path: &Path,
+    changed: bool,
+    uninstall: bool,
+    events_touched: usize,
+) -> String {
+    let path_str = settings_path.display();
+    let agent_name = agent.as_str();
+    if uninstall {
+        if changed {
+            return format!(
+                "Removed Passdown hooks for {agent_name} from {events_touched} event(s) in {path_str}."
+            );
+        }
+        return format!("No Passdown hooks for {agent_name} found in {path_str}.");
+    }
+
+    let base = if changed {
+        format!("Installed {events_touched} Passdown hook(s) for {agent_name} in {path_str}.")
+    } else {
+        format!("Passdown hooks for {agent_name} are already up to date in {path_str}.")
+    };
+
+    if agent == AgentKind::Codex {
+        let repo_hint = settings_path
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == ".codex"))
+            .and_then(Path::parent)
+            .map_or_else(
+                || "<repo-realpath>".to_owned(),
+                |p| {
+                    fs::canonicalize(p)
+                        .unwrap_or_else(|_| p.to_path_buf())
+                        .display()
+                        .to_string()
+                },
+            );
+        format!(
+            "{base} {} Codex skips untrusted hooks and re-prompts when the command changes.",
+            codex_hook_trust_guidance(&repo_hint)
+        )
+    } else {
+        base
+    }
+}
+
+fn load_existing_settings(
+    settings_path: &Path,
+) -> Result<Option<Map<String, Value>>, HookSetupError> {
+    let file = match File::open(settings_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(HookSetupError::Io(err.to_string())),
+    };
+
+    let raw = read_bounded(file, MAX_SETTINGS_BYTES).map_err(|err| match err {
+        HookInputError::PayloadTooLarge { max_bytes } => {
+            HookSetupError::SettingsTooLarge { max_bytes }
+        }
+        HookInputError::Io(msg) => HookSetupError::Io(msg),
+        other => HookSetupError::Io(other.to_string()),
+    })?;
+
+    let without_bom = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let text = std::str::from_utf8(without_bom).map_err(|_| HookSetupError::InvalidUtf8)?;
+    let parsed: Value =
+        serde_json::from_str(text).map_err(|err| HookSetupError::InvalidJson(err.to_string()))?;
+    let Value::Object(map) = parsed else {
+        return Err(HookSetupError::NotAnObject);
+    };
+    Ok(Some(map))
+}
+
+fn ensure_hooks_object_mut<'a>(
+    root: &'a mut Map<String, Value>,
+    container_key: &str,
+) -> Result<&'a mut Map<String, Value>, HookSetupError> {
+    let needs_init = match root.get(container_key) {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(_)) => false,
+        Some(_) => {
+            return Err(HookSetupError::InvalidHooksField(format!(
+                "`{container_key}` must be a JSON object"
+            )));
+        }
+    };
+    if needs_init {
+        root.insert(container_key.to_owned(), Value::Object(Map::new()));
+    }
+    root.get_mut(container_key)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            HookSetupError::InvalidHooksField(format!("`{container_key}` must be a JSON object"))
+        })
+}
+
+fn validate_command_path(path: &Path) -> Result<&str, String> {
+    let Some(text) = path.to_str() else {
+        return Err("path is not valid UTF-8".to_owned());
+    };
+    if text.trim().is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    if text
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("path must not contain control characters".to_owned());
+    }
+    Ok(text)
+}
+
+fn validate_binary_path(binary_path: &Path) -> Result<&str, HookSetupError> {
+    validate_command_path(binary_path).map_err(HookSetupError::InvalidBinaryPath)
+}
+
+fn quote_shell_arg(text: &str) -> String {
+    let needs_quoting = text
+        .bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b':')));
+    if needs_quoting {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Validate, absolutize, and POSIX shell-quote a `--data-dir` path for hook
+/// commands. Rejects empty paths, control characters, non-UTF-8, and leading `~`.
+///
+/// # Errors
+///
+/// Returns [`HookSetupError::InvalidDataDir`] when `data_dir` is invalid or
+/// cannot be resolved to an absolute path.
+pub fn format_data_dir_arg(data_dir: &Path) -> Result<String, HookSetupError> {
+    let text = validate_command_path(data_dir).map_err(HookSetupError::InvalidDataDir)?;
+    if text.starts_with('~') {
+        return Err(HookSetupError::InvalidDataDir(
+            "path must not start with '~'; pass an absolute or relative path".to_owned(),
+        ));
+    }
+    let resolved = if data_dir.is_relative() {
+        std::path::absolute(data_dir).map_err(|err| {
+            HookSetupError::InvalidDataDir(format!("cannot resolve relative path: {err}"))
+        })?
+    } else {
+        data_dir.to_path_buf()
+    };
+    let resolved_text = validate_command_path(&resolved).map_err(HookSetupError::InvalidDataDir)?;
+    Ok(quote_shell_arg(resolved_text))
+}
+
+/// Quote `binary_path` for safe POSIX shell invocation when it contains special characters.
+///
+/// # Errors
+///
+/// Returns [`HookSetupError::InvalidBinaryPath`] if the path is empty, non-UTF-8,
+/// or contains control characters.
+pub fn format_command_binary(binary_path: &Path) -> Result<String, HookSetupError> {
+    let text = validate_binary_path(binary_path)?;
+    Ok(quote_shell_arg(text))
+}
+
+fn build_hook_entry(
+    agent: AgentKind,
+    bin_cmd: &str,
+    data_dir_arg: Option<&str>,
+    event: &str,
+    timeout_secs: u64,
+) -> Value {
+    let agent_name = agent.as_str();
+    let command = match data_dir_arg {
+        Some(dir) => format!(
+            "{bin_cmd} hook {agent_name} {event} --data-dir {dir} # passdown-hook:{agent_name}"
+        ),
+        None => format!("{bin_cmd} hook {agent_name} {event} # passdown-hook:{agent_name}"),
+    };
+    let leaf = json!({
+        "type": "command",
+        "command": command,
+        "timeout": timeout_secs,
+    });
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => json!({
+            "hooks": [leaf]
+        }),
+        AgentKind::Agy => {
+            if matches!(event, "PreToolUse" | "PostToolUse") {
+                json!({
+                    "matcher": "*",
+                    "hooks": [leaf]
+                })
+            } else {
+                leaf
+            }
+        }
+    }
+}
+
+fn is_passdown_command_for_agent(cmd: &str, agent: AgentKind) -> bool {
+    let tag = match agent {
+        AgentKind::Claude => "passdown-hook:claude",
+        AgentKind::Agy => "passdown-hook:agy",
+        AgentKind::Codex => "passdown-hook:codex",
+    };
+    let mut prev_was_hash = false;
+    for token in cmd.split_whitespace() {
+        if prev_was_hash && token == tag {
+            return true;
+        }
+        prev_was_hash = token == "#";
+    }
+
+    let legacy_marker = format!(" hook {} ", agent.as_str());
+    cmd.to_ascii_lowercase().contains("passdown") && cmd.contains(&legacy_marker)
+}
+
+fn is_direct_passdown_leaf(entry: &Value, agent: AgentKind) -> bool {
+    entry
+        .as_object()
+        .and_then(|obj| obj.get("command"))
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| is_passdown_command_for_agent(cmd, agent))
+}
+
+fn is_passdown_group_entry(entry: &Value, agent: AgentKind) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    let Some(inner) = obj.get("hooks").and_then(Value::as_array) else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner
+            .iter()
+            .any(|item| is_direct_passdown_leaf(item, agent))
+}
+
+fn upsert_event_hook(
+    agent: AgentKind,
+    container_key: &str,
+    hooks_map: &mut Map<String, Value>,
+    event: &str,
+    desired: Value,
+) -> Result<bool, HookSetupError> {
+    let entry_val = hooks_map
+        .entry(event.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(arr) = entry_val.as_array_mut() else {
+        return Err(HookSetupError::InvalidHooksField(format!(
+            "`{container_key}.{event}` must be a JSON array"
+        )));
+    };
+
+    let passdown_indices: Vec<usize> = arr
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let matches =
+                is_direct_passdown_leaf(item, agent) || is_passdown_group_entry(item, agent);
+            matches.then_some(idx)
+        })
+        .collect();
+
+    if passdown_indices.len() == 1 {
+        if let Some(&idx) = passdown_indices.first() {
+            if arr.get(idx) == Some(&desired) {
+                return Ok(false);
+            }
+        }
+    }
+
+    strip_passdown_entries_for_agent(agent, arr);
+    arr.push(desired);
+    Ok(true)
+}
+
+fn strip_passdown_entries_for_agent(agent: AgentKind, arr: &mut Vec<Value>) -> bool {
+    let mut removed_any = false;
+    let mut kept = Vec::with_capacity(arr.len());
+
+    for mut item in arr.drain(..) {
+        if is_direct_passdown_leaf(&item, agent) {
+            removed_any = true;
+            continue;
+        }
+        if let Some(obj) = item.as_object_mut() {
+            if let Some(inner) = obj.get_mut("hooks").and_then(Value::as_array_mut) {
+                let before_len = inner.len();
+                inner.retain(|leaf| !is_direct_passdown_leaf(leaf, agent));
+                if inner.len() != before_len {
+                    removed_any = true;
+                    if inner.is_empty() {
+                        continue;
+                    }
+                }
+            }
+        }
+        kept.push(item);
+    }
+
+    *arr = kept;
+    removed_any
+}
+
+fn resolve_settings_write_target(settings_path: &Path) -> Result<PathBuf, HookSetupError> {
+    let meta = match fs::symlink_metadata(settings_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(settings_path.to_path_buf()),
+        Err(err) => return Err(HookSetupError::Io(err.to_string())),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(settings_path.to_path_buf());
+    }
+    if let Ok(canon) = fs::canonicalize(settings_path) {
+        return Ok(canon);
+    }
+
+    // Dangling symlink: resolve relative link targets against each symlink's parent.
+    let mut current = settings_path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        match fs::symlink_metadata(&current) {
+            Ok(curr_meta) if curr_meta.file_type().is_symlink() => {
+                let link_target =
+                    fs::read_link(&current).map_err(|err| HookSetupError::Io(err.to_string()))?;
+                current = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map_or_else(|| link_target.clone(), |parent| parent.join(&link_target))
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(HookSetupError::Io(err.to_string())),
+        }
+    }
+    Err(HookSetupError::Io(
+        "settings symlink chain exceeded maximum depth".to_owned(),
+    ))
+}
+
+#[cfg(unix)]
+fn capture_existing_mode(target_path: &Path) -> Result<Option<u32>, HookSetupError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match fs::metadata(target_path) {
+        Ok(meta) => Ok(Some(meta.permissions().mode() & 0o777)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(HookSetupError::Io(err.to_string())),
+    }
+}
+
+#[cfg(not(unix))]
+fn capture_existing_permissions(
+    target_path: &Path,
+) -> Result<Option<fs::Permissions>, HookSetupError> {
+    match fs::metadata(target_path) {
+        Ok(meta) => Ok(Some(meta.permissions())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(HookSetupError::Io(err.to_string())),
+    }
+}
+
+#[cfg(unix)]
+fn open_temp_file(candidate: &Path, mode: Option<u32>) -> std::io::Result<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    if let Some(m) = mode {
+        opts.mode(m);
+    }
+    let file = opts.open(candidate)?;
+    if let Some(m) = mode {
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(m)) {
+            drop(file);
+            let _ = fs::remove_file(candidate);
+            return Err(err);
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_temp_file(candidate: &Path, perms: Option<&fs::Permissions>) -> std::io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)?;
+    if let Some(p) = perms {
+        if let Err(err) = file.set_permissions(p.clone()) {
+            drop(file);
+            let _ = fs::remove_file(candidate);
+            return Err(err);
+        }
+    }
+    Ok(file)
+}
+
+fn write_json_atomic(settings_path: &Path, value: &Value) -> Result<(), HookSetupError> {
+    let target_path = resolve_settings_write_target(settings_path)?;
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| HookSetupError::Io(err.to_string()))?;
+        }
+    }
+
+    let mut rendered =
+        serde_json::to_string_pretty(value).map_err(|err| HookSetupError::Io(err.to_string()))?;
+    rendered.push('\n');
+
+    let parent_dir = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_stem = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+
+    #[cfg(unix)]
+    let (tmp_path, mut tmp_file) = {
+        let mode = capture_existing_mode(&target_path)?;
+        create_unique_temp_file(parent_dir, file_stem, |cand| open_temp_file(cand, mode))?
+    };
+
+    #[cfg(not(unix))]
+    let (tmp_path, mut tmp_file) = {
+        let perms = capture_existing_permissions(&target_path)?;
+        create_unique_temp_file(parent_dir, file_stem, |cand| {
+            open_temp_file(cand, perms.as_ref())
+        })?
+    };
+
+    let write_res = (|| -> Result<(), HookSetupError> {
+        tmp_file
+            .write_all(rendered.as_bytes())
+            .map_err(|err| HookSetupError::Io(err.to_string()))?;
+        tmp_file
+            .sync_all()
+            .map_err(|err| HookSetupError::Io(err.to_string()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+
+    if let Err(err) = fs::rename(&tmp_path, &target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(HookSetupError::Io(err.to_string()));
+    }
+
+    Ok(())
+}
+
+fn create_unique_temp_file<F>(
+    parent_dir: &Path,
+    file_stem: &str,
+    mut opener: F,
+) -> Result<(PathBuf, File), HookSetupError>
+where
+    F: FnMut(&Path) -> std::io::Result<File>,
+{
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent_dir.join(format!(".{file_stem}.passdown.{pid}.{seq}.tmp"));
+        match opener(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(HookSetupError::Io(err.to_string())),
+        }
+    }
+    Err(HookSetupError::Io(
+        "failed to allocate temporary settings file".to_owned(),
+    ))
+}
+
+fn format_claude_like_context(event_name: &str, context: &str) -> String {
+    let clean_event = sanitize_single_line_capped(event_name, 120);
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": clean_event,
+            "additionalContext": context,
+        }
+    })
+    .to_string()
+}
+
+fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn extract_event_name(agent: AgentKind, obj: &Map<String, Value>, event_arg: &str) -> String {
+    let primary =
+        match agent {
+            AgentKind::Agy => non_empty_str(obj, "hookEventName")
+                .or_else(|| non_empty_str(obj, "hook_event_name")),
+            AgentKind::Claude | AgentKind::Codex => non_empty_str(obj, "hook_event_name")
+                .or_else(|| non_empty_str(obj, "hookEventName")),
+        };
+    primary.unwrap_or(event_arg).to_owned()
+}
+
+fn extract_project_hint_dir(agent: AgentKind, obj: &Map<String, Value>) -> Option<PathBuf> {
+    match agent {
+        AgentKind::Agy => obj
+            .get("workspacePaths")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .find(|s| !s.trim().is_empty())
+            })
+            .or_else(|| non_empty_str(obj, "cwd"))
+            .map(PathBuf::from),
+        AgentKind::Claude | AgentKind::Codex => non_empty_str(obj, "cwd").map(PathBuf::from),
+    }
+}
+
+fn extract_session_id(agent: AgentKind, obj: &Map<String, Value>) -> (String, bool) {
+    let found = match agent {
+        AgentKind::Agy => non_empty_str(obj, "rootConversationId")
+            .or_else(|| non_empty_str(obj, "conversationId")),
+        AgentKind::Claude | AgentKind::Codex => non_empty_str(obj, "session_id"),
+    };
+    found.map_or_else(
+        || (String::new(), false),
+        |session| (session.to_owned(), true),
+    )
+}
+
+fn extract_agent_key(agent: AgentKind, obj: &Map<String, Value>) -> String {
+    match agent {
+        AgentKind::Agy => non_empty_str(obj, "conversationId")
+            .unwrap_or("root")
+            .to_owned(),
+        AgentKind::Claude | AgentKind::Codex => {
+            non_empty_str(obj, "agent_id").unwrap_or("root").to_owned()
+        }
+    }
+}
+
+fn detect_helper(agent: AgentKind, obj: &Map<String, Value>) -> bool {
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => {
+            non_empty_str(obj, "agent_id").is_some() || non_empty_str(obj, "agent_type").is_some()
+        }
+        AgentKind::Agy => matches!(
+            (
+                non_empty_str(obj, "conversationId"),
+                non_empty_str(obj, "rootConversationId"),
+            ),
+            (Some(conv), Some(root)) if conv != root
+        ),
+    }
+}
+
+fn detect_reviewer(obj: &Map<String, Value>) -> bool {
+    non_empty_str(obj, "agent_type")
+        .or_else(|| non_empty_str(obj, "agentType"))
+        .is_some_and(|kind| kind.to_ascii_lowercase().contains("review"))
+}
+
+fn detect_compaction(agent: AgentKind, event_name: &str, obj: &Map<String, Value>) -> bool {
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => {
+            matches!(event_name, "PreCompact" | "PostCompact")
+                || (event_name == "SessionStart" && non_empty_str(obj, "source") == Some("compact"))
+        }
+        AgentKind::Agy => false,
+    }
+}
+
+fn extract_prompt_text(
+    agent: AgentKind,
+    event_name: &str,
+    obj: &Map<String, Value>,
+) -> Option<String> {
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => {
+            if event_name == "UserPromptSubmit" {
+                non_empty_str(obj, "prompt").map(str::to_owned)
+            } else {
+                None
+            }
+        }
+        AgentKind::Agy => match event_name {
+            "SessionStart" => non_empty_str(obj, "lastUserInput").map(str::to_owned),
+            "PreInvocation" if obj.get("invocationNum").and_then(Value::as_u64) == Some(0) => {
+                non_empty_str(obj, "lastUserInput").map(str::to_owned)
+            }
+            _ => None,
+        },
+    }
+}
+
+fn extract_tool_call(
+    agent: AgentKind,
+    obj: &Map<String, Value>,
+) -> (Option<String>, Map<String, Value>) {
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => {
+            let name = non_empty_str(obj, "tool_name").map(str::to_owned);
+            let args = obj
+                .get("tool_input")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            (name, args)
+        }
+        AgentKind::Agy => {
+            let tool_call = obj.get("toolCall").and_then(Value::as_object);
+            let name = tool_call
+                .and_then(|tc| non_empty_str(tc, "name"))
+                .map(str::to_owned);
+            let args = tool_call
+                .and_then(|tc| tc.get("args"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            (name, args)
+        }
+    }
+}
+
+fn extract_tool_error(obj: &Map<String, Value>) -> Option<String> {
+    if let Some(err) = non_empty_str(obj, "error") {
+        return bound_result_string(err.to_owned());
+    }
+    obj.get("error")
+        .and_then(Value::as_object)
+        .and_then(|map| non_empty_str(map, "message"))
+        .and_then(|msg| bound_result_string(msg.to_owned()))
+}
+
+fn extract_validated_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let scheme_len = if starts_with_ignore_ascii_case(trimmed, "https://") {
+        8
+    } else if starts_with_ignore_ascii_case(trimmed, "http://") {
+        7
+    } else {
+        return None;
+    };
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    is_valid_extracted_url(trimmed, scheme_len).then(|| trimmed.to_owned())
+}
+
+fn is_codex_apply_patch(agent: AgentKind, tool_name: Option<&str>) -> bool {
+    agent == AgentKind::Codex && tool_name == Some("apply_patch")
+}
+
+fn apply_patch_text(tool_args: &Map<String, Value>) -> Option<&str> {
+    non_empty_str(tool_args, "command")
+        .or_else(|| non_empty_str(tool_args, "patch"))
+        .or_else(|| non_empty_str(tool_args, "input"))
+}
+
+fn extract_apply_patch_paths(patch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for raw_line in patch.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                let candidate = rest.trim();
+                if !candidate.is_empty() {
+                    push_unique(&mut paths, candidate.to_owned());
+                }
+                break;
+            }
+        }
+    }
+    paths
+}
+
+fn extract_codex_webrun_open_urls(tool_args: &Map<String, Value>) -> Vec<String> {
+    let mut urls = Vec::new();
+    let Some(items) = tool_args.get("open").and_then(Value::as_array) else {
+        return urls;
+    };
+    for item in items {
+        let extracted = match item {
+            Value::String(raw) => extract_validated_http_url(raw),
+            Value::Object(obj) => non_empty_str(obj, "ref_id")
+                .and_then(extract_validated_http_url)
+                .or_else(|| non_empty_str(obj, "url").and_then(extract_validated_http_url)),
+            _ => None,
+        };
+        if let Some(url) = extracted {
+            push_unique(&mut urls, url);
+        }
+    }
+    urls
+}
+
+fn codex_webrun_has_search(tool_args: &Map<String, Value>) -> bool {
+    ["search_query", "search"]
+        .into_iter()
+        .any(|key| match tool_args.get(key) {
+            Some(Value::Array(items)) => !items.is_empty(),
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            _ => false,
+        })
+}
+
+fn extract_codex_webrun_urls(tool_args: &Map<String, Value>, out: &mut Vec<String>) {
+    for url in extract_codex_webrun_open_urls(tool_args) {
+        if out.len() < MAX_EXTRACTED_URLS {
+            push_unique(out, url);
+        }
+    }
+    for key in ["search_query", "search"] {
+        extract_urls_from_search_value(tool_args.get(key), out);
+    }
+}
+
+fn extract_urls_from_search_value(value: Option<&Value>, out: &mut Vec<String>) {
+    match value {
+        Some(Value::String(s)) => extract_urls_from_text(s, out),
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(s) => extract_urls_from_text(s, out),
+                    Value::Object(obj) => {
+                        for key in ["q", "query"] {
+                            if let Some(s) = non_empty_str(obj, key) {
+                                extract_urls_from_text(s, out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_fetch_url(
+    agent: AgentKind,
+    tool_name: Option<&str>,
+    tool_args: &Map<String, Value>,
+) -> Option<String> {
+    match (agent, tool_name) {
+        (AgentKind::Claude | AgentKind::Codex, Some("WebFetch")) => {
+            non_empty_str(tool_args, "url").and_then(extract_validated_http_url)
+        }
+        (AgentKind::Agy, Some("read_url_content")) => non_empty_str(tool_args, "Url")
+            .or_else(|| non_empty_str(tool_args, "url"))
+            .and_then(extract_validated_http_url),
+        (AgentKind::Codex, Some("webrun")) => {
+            if codex_webrun_has_search(tool_args) {
+                return None;
+            }
+            let raw_len = tool_args
+                .get("open")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if raw_len != 1 {
+                return None;
+            }
+            let open_urls = extract_codex_webrun_open_urls(tool_args);
+            (open_urls.len() == 1).then(|| open_urls.into_iter().next())?
+        }
+        _ => {
+            let (effective_name, mcp_args) =
+                mcp_effective_tool_and_args(agent, tool_name, tool_args)?;
+            if is_mcp_search_like_tool(effective_name) {
+                return None;
+            }
+            let urls = extract_mcp_single_urls(&mcp_args);
+            (urls.len() == 1).then(|| urls.into_iter().next())?
+        }
+    }
+}
+
+fn mcp_effective_tool_and_args<'a>(
+    agent: AgentKind,
+    tool_name: Option<&'a str>,
+    tool_args: &'a Map<String, Value>,
+) -> Option<(&'a str, Cow<'a, Map<String, Value>>)> {
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => {
+            let name = tool_name?;
+            let rest = name.strip_prefix("mcp__")?;
+            let effective = rest.split_once("__").map_or(rest, |(_, tool)| tool);
+            Some((effective, Cow::Borrowed(tool_args)))
+        }
+        AgentKind::Agy => {
+            if tool_name != Some("call_mcp_tool") {
+                return None;
+            }
+            let effective = non_empty_str(tool_args, "ToolName")
+                .or_else(|| non_empty_str(tool_args, "toolName"))
+                .or_else(|| non_empty_str(tool_args, "tool_name"))
+                .unwrap_or("call_mcp_tool");
+            let nested = tool_args
+                .get("Arguments")
+                .or_else(|| tool_args.get("arguments"));
+            let args = match nested {
+                Some(Value::Object(map)) => Cow::Borrowed(map),
+                Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|val| match val {
+                        Value::Object(map) => Some(Cow::Owned(map)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| Cow::Borrowed(tool_args)),
+                _ => Cow::Borrowed(tool_args),
+            };
+            Some((effective, args))
+        }
+    }
+}
+
+fn is_mcp_url_arg_key(key: &str) -> bool {
+    MCP_URL_ARG_KEYS
+        .iter()
+        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
+fn is_mcp_search_like_tool(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase();
+    lower.contains("search") || lower.contains("list") || lower.contains("query")
+}
+
+fn extract_mcp_single_urls(args: &Map<String, Value>) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut seen_norm: Vec<String> = Vec::new();
+    for (key, value) in args {
+        if !is_mcp_url_arg_key(key) {
+            continue;
+        }
+        let Some(raw) = value.as_str() else {
+            continue;
+        };
+        if let Some(url) = extract_validated_http_url(raw) {
+            let norm = url.trim_end_matches('/').to_owned();
+            if !seen_norm.iter().any(|existing| existing == &norm) {
+                seen_norm.push(norm);
+                urls.push(url);
+            }
+        }
+    }
+    urls
+}
+
+fn extract_tool_result_version(
+    agent: AgentKind,
+    event_name: &str,
+    obj: &Map<String, Value>,
+    raw_result_text: Option<&str>,
+) -> Option<String> {
+    if event_name != "PostToolUse" || agent == AgentKind::Agy {
+        return None;
+    }
+    if let Some(resp_obj) = obj.get("tool_response").and_then(Value::as_object) {
+        if let Some(ver) = extract_version_from_object(resp_obj) {
+            return Some(ver);
+        }
+    } else if let Some(resp_str) = obj.get("tool_response").and_then(Value::as_str) {
+        if let Some(ver) = extract_version_from_json_text(resp_str) {
+            return Some(ver);
+        }
+    }
+    raw_result_text.and_then(extract_version_from_json_text)
+}
+
+fn unwrap_json_document_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') || raw.len() > MAX_HOOK_RESULT_BYTES {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    let map = parsed.as_object()?;
+    for key in ["text", "content", "result"] {
+        match map.get(key) {
+            Some(Value::String(s)) if !s.is_empty() => return Some(s.clone()),
+            Some(Value::Array(items)) => {
+                if let Some(joined) = join_text_blocks(items) {
+                    return Some(joined);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_version_from_json_text(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('{') || text.len() > MAX_HOOK_RESULT_BYTES {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    extract_version_from_object(parsed.as_object()?)
+}
+
+fn extract_version_from_object(obj: &Map<String, Value>) -> Option<String> {
+    for key in MCP_VERSION_KEYS {
+        if let Some(val) = obj.get(*key) {
+            if let Some(formatted) = format_version_value(val) {
+                return Some(formatted);
+            }
+        }
+    }
+    None
+}
+
+fn format_version_value(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    if raw.is_empty()
+        || raw.len() > MAX_EXTERNAL_VERSION_BYTES
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    Some(raw)
+}
+
+fn detect_search_web(
+    agent: AgentKind,
+    tool_name: Option<&str>,
+    tool_args: &Map<String, Value>,
+) -> bool {
+    match agent {
+        AgentKind::Agy => tool_name == Some("search_web"),
+        AgentKind::Claude => matches!(tool_name, Some("WebSearch" | "web_search")),
+        AgentKind::Codex => {
+            matches!(tool_name, Some("WebSearch" | "web_search"))
+                || (tool_name == Some("webrun") && codex_webrun_has_search(tool_args))
+        }
+    }
+}
+
+fn is_agy_large_output_pointer(text: &str) -> bool {
+    text.trim_start().starts_with(AGY_LARGE_OUTPUT_PREFIX)
+}
+
+fn extract_tool_result_and_overwrite_base(
+    agent: AgentKind,
+    event_name: &str,
+    tool_name: Option<&str>,
+    obj: &Map<String, Value>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    match agent {
+        AgentKind::Agy => {
+            if event_name != "PostToolUse" {
+                return (None, None, None);
+            }
+            let is_agy_mcp = tool_name == Some("call_mcp_tool");
+            if let Some(inline) = obj.get("result").and_then(Value::as_str) {
+                if !inline.is_empty() {
+                    let Some(bounded_inline) = bound_result_string(inline.to_owned()) else {
+                        return (None, None, None);
+                    };
+                    if is_agy_large_output_pointer(&bounded_inline) {
+                        return match read_agy_step_output(obj) {
+                            Some(step_text) => {
+                                let version = extract_version_from_json_text(&step_text);
+                                let doc_text = if is_agy_mcp {
+                                    unwrap_json_document_text(&step_text).unwrap_or(step_text)
+                                } else {
+                                    step_text
+                                };
+                                (Some(doc_text), Some(bounded_inline), version)
+                            }
+                            None => (None, None, None),
+                        };
+                    }
+                    let version = extract_version_from_json_text(&bounded_inline);
+                    let doc_text = if is_agy_mcp {
+                        unwrap_json_document_text(&bounded_inline)
+                            .unwrap_or_else(|| bounded_inline.clone())
+                    } else {
+                        bounded_inline.clone()
+                    };
+                    return (Some(doc_text), Some(bounded_inline), version);
+                }
+            }
+            match read_agy_step_output(obj) {
+                Some(step_text) => {
+                    let overwrite = (step_text.len() <= AGY_MAX_INLINE_OVERWRITE_BYTES)
+                        .then(|| step_text.clone());
+                    let version = extract_version_from_json_text(&step_text);
+                    let doc_text = if is_agy_mcp {
+                        unwrap_json_document_text(&step_text).unwrap_or(step_text)
+                    } else {
+                        step_text
+                    };
+                    (Some(doc_text), overwrite, version)
+                }
+                None => (None, None, None),
+            }
+        }
+        AgentKind::Claude | AgentKind::Codex => {
+            let is_mcp = tool_name.is_some_and(|name| name.starts_with("mcp__"));
+            let raw_result = obj
+                .get("tool_response")
+                .and_then(|resp| {
+                    extract_claude_tool_response(resp).or_else(|| {
+                        is_mcp
+                            .then(|| resp.as_object().and_then(|map| non_empty_str(map, "text")))
+                            .flatten()
+                            .map(str::to_owned)
+                    })
+                })
+                .and_then(bound_result_string);
+            let version =
+                extract_tool_result_version(agent, event_name, obj, raw_result.as_deref());
+            let doc_text = raw_result.map(|text| {
+                if is_mcp {
+                    unwrap_json_document_text(&text).unwrap_or(text)
+                } else if agent == AgentKind::Codex && tool_name == Some("webrun") {
+                    normalize_codex_webrun_tool_result(text)
+                } else {
+                    text
+                }
+            });
+            (doc_text, None, version)
+        }
+    }
+}
+
+fn normalize_codex_webrun_tool_result(text: String) -> String {
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let Some(body_start) = find_codex_webrun_body_start(&raw_lines) else {
+        return text;
+    };
+    let mut saw_non_empty = false;
+    let mut out = String::with_capacity(text.len());
+    for (idx, &raw_line) in raw_lines.iter().skip(body_start).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let (line, had_cr) = raw_line
+            .strip_suffix('\r')
+            .map_or((raw_line, false), |stripped| (stripped, true));
+        if line.trim().is_empty() {
+            out.push_str(line);
+        } else {
+            let Some(stripped) = strip_webrun_line_prefix(line) else {
+                return text;
+            };
+            saw_non_empty = true;
+            out.push_str(stripped);
+        }
+        if had_cr {
+            out.push('\r');
+        }
+    }
+    if saw_non_empty {
+        out
+    } else {
+        text
+    }
+}
+
+fn find_codex_webrun_body_start(raw_lines: &[&str]) -> Option<usize> {
+    let mut header_non_empty: Vec<&str> = Vec::new();
+    for (idx, &raw_line) in raw_lines.iter().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        if strip_webrun_line_prefix(line).is_some() {
+            if header_non_empty.is_empty() {
+                return Some(idx);
+            }
+            return is_webrun_metadata_header(&header_non_empty).then_some(idx);
+        }
+        header_non_empty.push(line);
+        if header_non_empty.len() > 2 {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_webrun_metadata_header(header_non_empty: &[&str]) -> bool {
+    let Some(&last) = header_non_empty.last() else {
+        return false;
+    };
+    let has_total_lines = last
+        .split_once("Total lines: ")
+        .is_some_and(|(_, tail)| tail.bytes().next().is_some_and(|b| b.is_ascii_digit()));
+    let has_webrun_marker = last.contains("\u{e200}cite")
+        || (last.contains("Content type: ") && last.contains("Source: "));
+    has_total_lines && has_webrun_marker
+}
+
+fn strip_webrun_line_prefix(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('L')?;
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let after_digits = rest.get(digits_len..)?;
+    let after_colon = after_digits.strip_prefix(':')?;
+    if after_colon.is_empty() {
+        Some("")
+    } else {
+        after_colon.strip_prefix(' ')
+    }
+}
+
+fn bound_result_string(text: String) -> Option<String> {
+    if text.len() <= MAX_HOOK_RESULT_BYTES {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+fn read_agy_step_output(obj: &Map<String, Value>) -> Option<String> {
+    let art_dir_raw = non_empty_str(obj, "artifactDirectoryPath")?;
+    if art_dir_raw.contains('\0') {
+        return None;
+    }
+    let art_dir = Path::new(art_dir_raw);
+    if !art_dir.is_absolute()
+        || art_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+
+    // Require a strict non-negative JSON integer so stepIdx can never inject path segments.
+    let step_idx = obj.get("stepIdx").and_then(Value::as_u64)?;
+    let canon_base = fs::canonicalize(art_dir).ok()?;
+    let candidate = canon_base
+        .join(".system_generated")
+        .join("steps")
+        .join(step_idx.to_string())
+        .join("output.txt");
+
+    let canon_out = fs::canonicalize(&candidate).ok()?;
+    if !canon_out.starts_with(&canon_base) || !canon_out.is_file() {
+        return None;
+    }
+
+    let file = File::open(&canon_out).ok()?;
+    let bytes = read_bounded(file, MAX_HOOK_RESULT_BYTES).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn extract_claude_tool_response(resp: &Value) -> Option<String> {
+    match resp {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Array(items) => join_text_blocks(items),
+        Value::Object(map) => {
+            if let Some(result) = map.get("result").and_then(Value::as_str) {
+                if !result.is_empty() {
+                    return Some(result.to_owned());
+                }
+            }
+            let stdout = map
+                .get("stdout")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let stderr = map
+                .get("stderr")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            match (stdout, stderr) {
+                (Some(out), Some(err)) => return Some(format!("{out}\n{err}")),
+                (Some(out), None) => return Some(out.to_owned()),
+                (None, Some(err)) => return Some(err.to_owned()),
+                (None, None) => {}
+            }
+            if let Some(content) = map
+                .get("file")
+                .and_then(Value::as_object)
+                .and_then(|file| file.get("content"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(content.to_owned());
+            }
+            match map.get("content") {
+                Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                Some(Value::Array(items)) => join_text_blocks(items),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn join_text_blocks(items: &[Value]) -> Option<String> {
+    let texts: Vec<&str> = items
+        .iter()
+        .filter_map(|item| {
+            item.as_object()
+                .and_then(|obj| obj.get("text"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join("\n"))
+    }
+}
+
+fn extract_changed_files(
+    agent: AgentKind,
+    event_name: &str,
+    tool_name: Option<&str>,
+    tool_args: &Map<String, Value>,
+    obj: &Map<String, Value>,
+    has_error: bool,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    if event_name == "PostToolUseFailure" || (event_name == "PostToolUse" && has_error) {
+        return files;
+    }
+
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => {
+            if matches!(tool_name, Some("Edit" | "Write")) {
+                if let Some(path) = non_empty_str(tool_args, "file_path") {
+                    push_unique(&mut files, path.to_owned());
+                }
+            }
+            if is_codex_apply_patch(agent, tool_name) {
+                if let Some(patch) = apply_patch_text(tool_args) {
+                    for path in extract_apply_patch_paths(patch) {
+                        push_unique(&mut files, path);
+                    }
+                }
+            }
+            if let Some(resp_obj) = obj.get("tool_response").and_then(Value::as_object) {
+                if let Some(changed) = resp_obj
+                    .get("bashEditDiff")
+                    .and_then(Value::as_object)
+                    .and_then(|diff| diff.get("changedFiles"))
+                    .and_then(Value::as_array)
+                {
+                    for item in changed {
+                        if let Some(path) = extract_changed_file_entry(item) {
+                            push_unique(&mut files, path.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        AgentKind::Agy => {
+            if matches!(tool_name, Some("edit_file" | "write_file")) {
+                if let Some(path) = non_empty_str(tool_args, "Path") {
+                    push_unique(&mut files, path.to_owned());
+                }
+            }
+        }
+    }
+
+    files
+}
+
+fn extract_changed_file_entry(item: &Value) -> Option<&str> {
+    if let Some(path) = item.as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(path);
+    }
+    let obj = item.as_object()?;
+    non_empty_str(obj, "filePath")
+        .or_else(|| non_empty_str(obj, "file_path"))
+        .or_else(|| non_empty_str(obj, "path"))
+}
+
+fn detect_unranged_local_read(
+    agent: AgentKind,
+    tool_name: Option<&str>,
+    tool_args: &Map<String, Value>,
+) -> bool {
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => {
+            tool_name == Some("Read")
+                && non_empty_str(tool_args, "file_path").is_some()
+                && !has_non_empty_arg(tool_args, "offset")
+                && !has_non_empty_arg(tool_args, "limit")
+        }
+        AgentKind::Agy => {
+            tool_name == Some("read_file")
+                && non_empty_str(tool_args, "Path").is_some()
+                && !has_non_empty_arg(tool_args, "StartLine")
+                && !has_non_empty_arg(tool_args, "EndLine")
+        }
+    }
+}
+
+fn scoped_shell_path_context<'a>(
+    ev: &NormalizedHookEvent,
+    ctx: PathContext<'a>,
+    scoped_base: &'a mut Option<PathBuf>,
+) -> PathContext<'a> {
+    if ev.tool_name.as_deref() == Some("run_command") {
+        if let Some(raw_cwd) = ev.tool_args.get("Cwd").filter(|val| !val.is_null()) {
+            *scoped_base = raw_cwd
+                .as_str()
+                .and_then(|s| resolve_strict_inside_dir(Path::new(s), ctx));
+            return PathContext {
+                rel_base: scoped_base.as_deref(),
+                ..ctx
+            };
+        }
+    }
+    ctx
+}
+
+fn single_shell_whole_file_read(
+    ev: &NormalizedHookEvent,
+    commands: &[String],
+    ctx: PathContext<'_>,
+) -> Option<String> {
+    let [cmd] = commands else {
+        return None;
+    };
+    let mut scoped_base = None;
+    let scoped_ctx = scoped_shell_path_context(ev, ctx, &mut scoped_base);
+    detect_shell_whole_file_read(cmd, scoped_ctx)
+}
+
+fn resolve_strict_inside_dir(raw: &Path, ctx: PathContext<'_>) -> Option<PathBuf> {
+    if !raw.is_absolute()
+        || raw
+            .to_str()
+            .is_some_and(|text| text.trim().is_empty() || text.contains('\0'))
+    {
+        return None;
+    }
+    let cleaned = clean_lexical_absolute(raw)?;
+    if let Some(cr) = ctx.canon_root {
+        let resolved = resolve_canonical_with_nonexistent_tail(&cleaned)?;
+        return resolved.starts_with(cr).then_some(resolved);
+    }
+    ctx.cleaned_root
+        .filter(|root| cleaned.starts_with(root))
+        .map(|_| cleaned)
+}
+
+fn detect_shell_whole_file_read(command: &str, ctx: PathContext<'_>) -> Option<String> {
+    let tokens = tokenize_simple_shell_command(command)?;
+    let (cmd_raw, cmd_quoted) = tokens.first()?;
+    if *cmd_quoted || cmd_raw.contains('=') {
+        return None;
+    }
+    let cmd_name = allowed_whole_file_read_command(cmd_raw)?;
+
+    let mut after_double_dash = false;
+    let mut target: Option<&str> = None;
+    let mut idx = 1usize;
+
+    while let Some((word, quoted)) = tokens.get(idx) {
+        idx += 1;
+        if !after_double_dash && !*quoted {
+            if word == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if word.starts_with('+') {
+                return None;
+            }
+            if word.starts_with('-') && word.len() > 1 {
+                let consumed_next = validate_whole_file_read_flag(cmd_name, word, tokens.get(idx))?;
+                if consumed_next {
+                    idx += 1;
+                }
+                continue;
+            }
+            if word == "-" {
+                return None;
+            }
+        }
+        if target.is_some() {
+            return None;
+        }
+        // Allow a leading Windows verbatim prefix (`\\?\`) emitted by canonicalize()
+        // without treating its `?` as a shell glob.
+        let check_word = word.strip_prefix(r"\\?\").unwrap_or(word.as_str());
+        if check_word.is_empty()
+            || word == "-"
+            || word == "."
+            || word == ".."
+            || check_word
+                .chars()
+                .any(|c| matches!(c, '*' | '?' | '[' | ']' | '$' | '`' | '\0' | '\r' | '\n'))
+        {
+            return None;
+        }
+        target = Some(word.as_str());
+    }
+
+    let raw_target = target?;
+    match normalize_path(raw_target, ctx) {
+        PathResolution::InsideRepo(rel) => Some(rel),
+        PathResolution::RelativeWithoutRepo(_)
+        | PathResolution::OutsideRepo(_)
+        | PathResolution::Rejected => None,
+    }
+}
+
+fn allowed_whole_file_read_command(cmd_raw: &str) -> Option<&'static str> {
+    match cmd_raw {
+        "cat" | "/bin/cat" | "/usr/bin/cat" | "/usr/local/bin/cat" => Some("cat"),
+        "nl" | "/bin/nl" | "/usr/bin/nl" | "/usr/local/bin/nl" => Some("nl"),
+        "bat" | "/bin/bat" | "/usr/bin/bat" | "/usr/local/bin/bat" => Some("bat"),
+        "batcat" | "/bin/batcat" | "/usr/bin/batcat" | "/usr/local/bin/batcat" => Some("batcat"),
+        "more" | "/bin/more" | "/usr/bin/more" | "/usr/local/bin/more" => Some("more"),
+        "less" | "/bin/less" | "/usr/bin/less" | "/usr/local/bin/less" => Some("less"),
+        _ => None,
+    }
+}
+
+fn tokenize_simple_shell_command(command: &str) -> Option<Vec<(String, bool)>> {
+    let trimmed = command.trim_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_current = false;
+    let mut quoted = false;
+    let mut chars = trimmed.chars();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' | '\n' | '\0' => return None,
+            ' ' | '\t' => {
+                if has_current {
+                    tokens.push((std::mem::take(&mut current), quoted));
+                    has_current = false;
+                    quoted = false;
+                }
+            }
+            '\'' => {
+                has_current = true;
+                quoted = true;
+                let mut closed = false;
+                for next in chars.by_ref() {
+                    if matches!(next, '\r' | '\n' | '\0') {
+                        return None;
+                    }
+                    if next == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    current.push(next);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                has_current = true;
+                quoted = true;
+                let mut closed = false;
+                while let Some(next) = chars.next() {
+                    if matches!(next, '\r' | '\n' | '\0' | '$' | '`') {
+                        return None;
+                    }
+                    if next == '"' {
+                        closed = true;
+                        break;
+                    }
+                    if next == '\\' {
+                        let escaped = chars.next()?;
+                        if matches!(escaped, '"' | '\\') {
+                            current.push(escaped);
+                        } else {
+                            return None;
+                        }
+                        continue;
+                    }
+                    current.push(next);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '|' | '&' | ';' | '(' | ')' | '<' | '>' | '`' | '$' | '*' | '?' | '[' | ']' | '{'
+            | '}' | '~' | '#' | '\\' => {
+                return None;
+            }
+            _ => {
+                has_current = true;
+                current.push(ch);
+            }
+        }
+    }
+
+    if has_current {
+        tokens.push((current, quoted));
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+fn validate_whole_file_read_flag(
+    cmd_name: &str,
+    flag: &str,
+    next_token: Option<&(String, bool)>,
+) -> Option<bool> {
+    match cmd_name {
+        "cat" => {
+            const LONG: &[&str] = &[
+                "--show-all",
+                "--number-nonblank",
+                "--show-ends",
+                "--number",
+                "--squeeze-blank",
+                "--show-tabs",
+                "--show-nonprinting",
+            ];
+            const SHORT: &[char] = &['A', 'b', 'e', 'E', 'n', 's', 't', 'T', 'u', 'v'];
+            validate_bool_read_flag(flag, LONG, SHORT)
+        }
+        "nl" => validate_nl_flag(flag, next_token),
+        "bat" | "batcat" => validate_bat_flag(flag),
+        "more" => {
+            const LONG: &[&str] = &[
+                "--silent",
+                "--exit-on-eof",
+                "--logical",
+                "--no-pause",
+                "--print-over",
+                "--clean-print",
+                "--squeeze",
+                "--plain",
+            ];
+            const SHORT: &[char] = &['d', 'e', 'l', 'f', 'p', 'c', 's', 'u'];
+            validate_bool_read_flag(flag, LONG, SHORT)
+        }
+        "less" => {
+            const LONG: &[&str] = &[
+                "--LINE-NUMBERS",
+                "--RAW-CONTROL-CHARS",
+                "--chop-long-lines",
+                "--quit-if-one-screen",
+                "--no-init",
+                "--quit-at-eof",
+                "--squeeze-blank-lines",
+                "--ignore-case",
+                "--IGNORE-CASE",
+                "--long-prompt",
+            ];
+            const SHORT: &[char] = &[
+                'N', 'R', 'r', 'S', 'F', 'X', 'E', 'e', 'i', 'I', 'M', 'm', 'n', 'c', 'C', 'Q',
+                'q', 'u', 'U', 's',
+            ];
+            validate_bool_read_flag(flag, LONG, SHORT)
+        }
+        _ => None,
+    }
+}
+
+fn validate_bool_read_flag(flag: &str, long_flags: &[&str], short_flags: &[char]) -> Option<bool> {
+    if long_flags.contains(&flag) {
+        return Some(false);
+    }
+    let short = flag.strip_prefix('-')?;
+    (!short.starts_with('-')
+        && !short.is_empty()
+        && short.chars().all(|c| short_flags.contains(&c)))
+    .then_some(false)
+}
+
+fn validate_nl_flag(flag: &str, next_token: Option<&(String, bool)>) -> Option<bool> {
+    if matches!(
+        flag,
+        "-p" | "--no-renumber"
+            | "-ba"
+            | "-bt"
+            | "-bn"
+            | "--body-numbering=a"
+            | "--body-numbering=t"
+            | "--body-numbering=n"
+            | "-nln"
+            | "-nrn"
+            | "-nrz"
+            | "--number-format=ln"
+            | "--number-format=rn"
+            | "--number-format=rz"
+    ) {
+        return Some(false);
+    }
+    let (val, val_quoted) = next_token?;
+    if *val_quoted {
+        return None;
+    }
+    match flag {
+        "-b" if matches!(val.as_str(), "a" | "t" | "n") => Some(true),
+        "-n" if matches!(val.as_str(), "ln" | "rn" | "rz") => Some(true),
+        _ => None,
+    }
+}
+
+fn validate_bat_flag(flag: &str) -> Option<bool> {
+    const LONG: &[&str] = &[
+        "--number",
+        "--plain",
+        "--show-all",
+        "--no-paging",
+        "--no-pager",
+        "--paging=never",
+        "--paging=always",
+        "--paging=auto",
+        "--color=never",
+        "--color=always",
+        "--color=auto",
+        "--decorations=never",
+        "--decorations=always",
+        "--decorations=auto",
+        "--wrap=never",
+        "--wrap=character",
+        "--wrap=auto",
+    ];
+    if let Some(style) = flag.strip_prefix("--style=") {
+        return is_display_only_bat_style(style).then_some(false);
+    }
+    validate_bool_read_flag(flag, LONG, &['n', 'p', 'A'])
+}
+
+fn is_display_only_bat_style(style: &str) -> bool {
+    !style.is_empty()
+        && style.split(',').all(|part| {
+            matches!(
+                part,
+                "plain" | "numbers" | "full" | "grid" | "header" | "changes" | "rule" | "auto"
+            )
+        })
+}
+
+fn has_non_empty_arg(args: &Map<String, Value>, key: &str) -> bool {
+    match args.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PathContext<'a> {
+    rel_base: Option<&'a Path>,
+    cleaned_root: Option<&'a Path>,
+    canon_root: Option<&'a Path>,
+}
+
+enum PathResolution {
+    InsideRepo(String),
+    RelativeWithoutRepo(String),
+    OutsideRepo(String),
+    Rejected,
+}
+
+fn resolve_relative_base(
+    cwd: Option<&Path>,
+    cleaned_root: Option<&Path>,
+    canon_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let fallback = canon_root.or(cleaned_root).map(Path::to_path_buf);
+    let Some(cwd_path) = cwd else {
+        return fallback;
+    };
+    if !cwd_path.is_absolute()
+        || cwd_path
+            .to_str()
+            .is_some_and(|text| text.trim().is_empty() || text.contains('\0'))
+    {
+        return fallback;
+    }
+    let Some(cleaned_cwd) = clean_lexical_absolute(cwd_path) else {
+        return fallback;
+    };
+    if let Some(cr) = canon_root {
+        if let Some(resolved_cwd) = resolve_canonical_with_nonexistent_tail(&cleaned_cwd) {
+            if resolved_cwd.starts_with(cr) {
+                return Some(resolved_cwd);
+            }
+        }
+        return fallback;
+    }
+    if let Some(root) = cleaned_root {
+        if cleaned_cwd.starts_with(root) {
+            return Some(cleaned_cwd);
+        }
+        return fallback;
+    }
+    None
+}
+
+fn record_explicit_path(raw: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
+    match normalize_path(raw, ctx) {
+        PathResolution::InsideRepo(path)
+        | PathResolution::RelativeWithoutRepo(path)
+        | PathResolution::OutsideRepo(path) => push_unique(out, path),
+        PathResolution::Rejected => {}
+    }
+}
+
+fn clean_root_path(root: &Path) -> Option<PathBuf> {
+    if root.is_absolute() {
+        clean_lexical_absolute(root)
+    } else {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| clean_lexical_absolute(&cwd.join(root)))
+    }
+}
+
+fn normalize_path(raw: &str, ctx: PathContext<'_>) -> PathResolution {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || has_url_scheme(trimmed) {
+        return PathResolution::Rejected;
+    }
+
+    let raw_path = Path::new(trimmed);
+    if raw_path.is_absolute() {
+        return normalize_absolute_path(raw_path, ctx.cleaned_root, ctx.canon_root);
+    }
+
+    // Reject Windows drive-prefixed paths and backslashes in relative candidates.
+    let bytes = trimmed.as_bytes();
+    if (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || trimmed.contains('\\')
+    {
+        return PathResolution::Rejected;
+    }
+
+    if let Some(base) = ctx.rel_base {
+        let joined = base.join(raw_path);
+        let Some(cleaned) = clean_lexical_absolute(&joined) else {
+            return PathResolution::Rejected;
+        };
+        if let Some(cr) = ctx.canon_root {
+            let Some(resolved) = resolve_canonical_with_nonexistent_tail(&cleaned) else {
+                return PathResolution::Rejected;
+            };
+            let Ok(rel) = resolved.strip_prefix(cr) else {
+                return PathResolution::Rejected;
+            };
+            return finalize_inside_rel(rel);
+        }
+        if let Some(root) = ctx.cleaned_root {
+            let Ok(rel) = cleaned.strip_prefix(root) else {
+                return PathResolution::Rejected;
+            };
+            return finalize_inside_rel(rel);
+        }
+        return PathResolution::Rejected;
+    }
+    // When a repo root is known but rel_base was cleared (for example after
+    // rejecting a run_command Cwd), do not emit an unscoped relative path.
+    if ctx.canon_root.is_some() || ctx.cleaned_root.is_some() {
+        return PathResolution::Rejected;
+    }
+
+    let Some(cleaned) = clean_lexical_relative(raw_path) else {
+        return PathResolution::Rejected;
+    };
+    let Some(posix) = path_to_posix(&cleaned) else {
+        return PathResolution::Rejected;
+    };
+    if posix.is_empty() || !is_safe_repo_relative_path(&posix) {
+        return PathResolution::Rejected;
+    }
+    PathResolution::RelativeWithoutRepo(posix)
+}
+
+fn normalize_absolute_path(
+    raw_path: &Path,
+    cleaned_root: Option<&Path>,
+    canon_root: Option<&Path>,
+) -> PathResolution {
+    let Some(cleaned) = clean_lexical_absolute(raw_path) else {
+        return PathResolution::Rejected;
+    };
+
+    if let Some(cr) = canon_root {
+        let lexically_inside =
+            cleaned_root.is_some_and(|root| cleaned.starts_with(root)) || cleaned.starts_with(cr);
+        if let Some(resolved) = resolve_canonical_with_nonexistent_tail(&cleaned) {
+            if let Ok(rel) = resolved.strip_prefix(cr) {
+                return finalize_inside_rel(rel);
+            }
+            if lexically_inside {
+                return PathResolution::Rejected;
+            }
+        } else if lexically_inside {
+            return PathResolution::Rejected;
+        }
+    } else if let Some(root) = cleaned_root {
+        if let Ok(rel) = cleaned.strip_prefix(root) {
+            return finalize_inside_rel(rel);
+        }
+    }
+
+    match path_to_posix(&cleaned) {
+        Some(abs) if !abs.is_empty() => PathResolution::OutsideRepo(abs),
+        _ => PathResolution::Rejected,
+    }
+}
+
+fn finalize_inside_rel(rel: &Path) -> PathResolution {
+    let Some(posix) = path_to_posix(rel) else {
+        return PathResolution::Rejected;
+    };
+    if posix.is_empty() || !is_safe_repo_relative_path(&posix) {
+        return PathResolution::Rejected;
+    }
+    PathResolution::InsideRepo(posix)
+}
+
+fn resolve_canonical_with_nonexistent_tail(cleaned_abs: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(cleaned_abs) {
+        return Some(canon);
+    }
+    // Reject dangling symlinks rather than falling back to their parent directory.
+    if fs::symlink_metadata(cleaned_abs).is_ok() {
+        return None;
+    }
+    let mut ancestor = cleaned_abs.to_path_buf();
+    let mut tail = Vec::new();
+    while fs::symlink_metadata(&ancestor).is_err() {
+        let name = ancestor.file_name()?.to_os_string();
+        tail.push(name);
+        if !ancestor.pop() {
+            return None;
+        }
+    }
+    let canon_ancestor = fs::canonicalize(&ancestor).ok()?;
+    let mut resolved = canon_ancestor;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+fn clean_lexical_absolute(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            Component::ParentDir => {
+                // Stop popping at the root component so `/../etc` becomes `/etc`.
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn clean_lexical_relative(path: &Path) -> Option<PathBuf> {
+    let mut stack = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => stack.push(part),
+            Component::ParentDir => {
+                stack.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = PathBuf::new();
+    for part in stack {
+        out.push(part);
+    }
+    Some(out)
+}
+
+fn path_to_posix(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut is_abs = false;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => is_abs = true,
+            Component::Normal(part) => parts.push(part.to_str()?),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    let joined = parts.join("/");
+    if is_abs {
+        Some(format!("/{joined}"))
+    } else {
+        Some(joined)
+    }
+}
+
+fn has_url_scheme(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git://")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellToken {
+    Word { text: String, quoted: bool },
+    Separator,
+    Redirect,
+}
+
+fn extract_shell_paths(command: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
+    let tokens = tokenize_shell_command(command);
+    for segment in tokens.split(|tok| matches!(tok, ShellToken::Separator)) {
+        extract_paths_from_shell_segment(segment, ctx, out);
+    }
+}
+
+fn extract_paths_from_shell_segment(
+    segment: &[ShellToken],
+    ctx: PathContext<'_>,
+    out: &mut Vec<String>,
+) {
+    let mut idx = 0usize;
+    // Skip leading environment variable assignments like FOO=bar.
+    while let Some(ShellToken::Word {
+        text,
+        quoted: false,
+    }) = segment.get(idx)
+    {
+        if is_env_assignment(text) {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    let Some(ShellToken::Word { text: cmd_raw, .. }) = segment.get(idx) else {
+        return;
+    };
+    let cmd_name = Path::new(cmd_raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(cmd_raw.as_str());
+    if cmd_name == "passdown" {
+        return;
+    }
+    idx += 1;
+
+    let takes_pattern_first = matches!(
+        cmd_name,
+        "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" | "sed" | "awk"
+    );
+    let mut pattern_seen = !takes_pattern_first;
+    let mut skip_next_arg = false;
+    let mut next_is_redirect_target = false;
+    let mut after_double_dash = false;
+
+    while let Some(token) = segment.get(idx) {
+        idx += 1;
+        match token {
+            ShellToken::Separator => break,
+            ShellToken::Redirect => {
+                next_is_redirect_target = true;
+            }
+            ShellToken::Word { text, quoted } => {
+                if next_is_redirect_target {
+                    next_is_redirect_target = false;
+                    record_shell_path_candidate(text, *quoted, ctx, out);
+                    continue;
+                }
+                if skip_next_arg {
+                    skip_next_arg = false;
+                    continue;
+                }
+                if !after_double_dash && !quoted && text == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if !after_double_dash && !quoted && text.starts_with('-') && text.len() > 1 {
+                    if flag_supplies_pattern(cmd_name, text) {
+                        pattern_seen = true;
+                        if flag_takes_separate_value(cmd_name, text) {
+                            skip_next_arg = true;
+                        }
+                    } else if flag_takes_separate_value(cmd_name, text) {
+                        skip_next_arg = true;
+                    }
+                    continue;
+                }
+                if !pattern_seen {
+                    pattern_seen = true;
+                    continue;
+                }
+                record_shell_path_candidate(text, *quoted, ctx, out);
+            }
+        }
+    }
+}
+
+fn flag_supplies_pattern(cmd_name: &str, flag: &str) -> bool {
+    match cmd_name {
+        "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" => {
+            matches!(flag, "-e" | "--regexp" | "-f" | "--file")
+                || flag.starts_with("--regexp=")
+                || flag.starts_with("--file=")
+        }
+        "sed" => matches!(flag, "-e" | "-f" | "--expression" | "--file"),
+        "awk" => matches!(flag, "-f" | "--file"),
+        _ => false,
+    }
+}
+
+fn flag_takes_separate_value(cmd_name: &str, flag: &str) -> bool {
+    match cmd_name {
+        "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" => matches!(
+            flag,
+            "-e" | "--regexp"
+                | "-g"
+                | "--glob"
+                | "-t"
+                | "--type"
+                | "-T"
+                | "--type-not"
+                | "-m"
+                | "--max-count"
+                | "-A"
+                | "-B"
+                | "-C"
+                | "--context"
+                | "--after-context"
+                | "--before-context"
+                | "-j"
+                | "--threads"
+                | "--max-depth"
+        ),
+        "head" | "tail" => matches!(flag, "-n" | "-c" | "--lines" | "--bytes"),
+        "sed" => matches!(flag, "-e" | "--expression"),
+        "awk" => matches!(flag, "-F" | "-v"),
+        "python" | "python3" | "node" | "bash" | "sh" => matches!(flag, "-c" | "-m" | "-e"),
+        _ => false,
+    }
+}
+
+fn command_invokes_passdown_cli(command: &str) -> bool {
+    let tokens = tokenize_shell_command(command);
+    for segment in tokens.split(|tok| matches!(tok, ShellToken::Separator)) {
+        let mut idx = 0usize;
+        while let Some(ShellToken::Word {
+            text,
+            quoted: false,
+        }) = segment.get(idx)
+        {
+            if is_env_assignment(text) {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(ShellToken::Word { text: cmd_raw, .. }) = segment.get(idx) {
+            let cmd_name = Path::new(cmd_raw)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(cmd_raw.as_str());
+            if cmd_name == "passdown" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_untrusted_note_blocks(text: &str) -> Cow<'_, str> {
+    if !text.contains('<') {
+        return Cow::Borrowed(text);
+    }
+    let mut out: Option<String> = None;
+    let mut copied_up_to = 0usize;
+    let mut depth = 0usize;
+    let mut pos = 0usize;
+
+    while let Some(rel) = text.get(pos..).and_then(|s| s.find('<')) {
+        let lt = pos + rel;
+        match match_untrusted_note_tag(text, lt) {
+            Some(TagMatch::Open { after_name }) => {
+                if depth == 0 {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    if let Some(before) = text.get(copied_up_to..lt) {
+                        buf.push_str(before);
+                    }
+                }
+                depth += 1;
+                pos = after_name;
+            }
+            Some(TagMatch::Close {
+                after_name,
+                after_gt,
+            }) => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        copied_up_to = after_gt;
+                    }
+                    pos = after_gt;
+                } else {
+                    // Resume right after the stray close-tag name so an immediately
+                    // following opening tag is never swallowed.
+                    pos = after_name;
+                }
+            }
+            None => {
+                pos = lt + 1;
+            }
+        }
+    }
+
+    match out {
+        None => Cow::Borrowed(text),
+        Some(mut buf) => {
+            if depth == 0 {
+                if let Some(tail) = text.get(copied_up_to..) {
+                    buf.push_str(tail);
+                }
+            }
+            Cow::Owned(buf)
+        }
+    }
+}
+
+enum TagMatch {
+    Open { after_name: usize },
+    Close { after_name: usize, after_gt: usize },
+}
+
+fn is_skippable_tag_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\x00'..='\x08'
+                | '\x0b'..='\x1f'
+                | '\x7f'..='\u{009f}'
+                | '\u{00ad}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+fn match_untrusted_note_tag(text: &str, lt: usize) -> Option<TagMatch> {
+    const TARGET: &[u8] = b"untrusted-note";
+    let rest = text.get(lt + 1..)?;
+    let mut chars = rest.char_indices().peekable();
+    let skip_ignorable = |it: &mut std::iter::Peekable<std::str::CharIndices<'_>>| {
+        while it.peek().is_some_and(|&(_, ch)| is_skippable_tag_char(ch)) {
+            it.next();
+        }
+    };
+
+    skip_ignorable(&mut chars);
+    let is_close = if chars.peek().is_some_and(|&(_, ch)| ch == '/') {
+        chars.next();
+        skip_ignorable(&mut chars);
+        true
+    } else {
+        false
+    };
+
+    let mut last_end = lt + 1;
+    for &expected in TARGET {
+        skip_ignorable(&mut chars);
+        let (off, ch) = chars.next()?;
+        if !ch.is_ascii() || ch.to_ascii_lowercase() as u8 != expected {
+            return None;
+        }
+        last_end = lt + 1 + off + ch.len_utf8();
+    }
+
+    // Require a tag boundary (`>`, whitespace/ignorable, or EOF) so tags like
+    // `<untrusted-note-extra>` are not mistakenly treated as wrapper blocks.
+    let boundary_ok = chars
+        .peek()
+        .is_none_or(|&(_, ch)| ch == '>' || is_skippable_tag_char(ch));
+    if !boundary_ok {
+        return None;
+    }
+
+    if is_close {
+        let after_gt =
+            text.get(last_end..)
+                .map_or(text.len(), |tail| match tail.find(['<', '>']) {
+                    Some(rel) if tail.as_bytes().get(rel) == Some(&b'>') => last_end + rel + 1,
+                    Some(rel) => last_end + rel,
+                    None => text.len(),
+                });
+        Some(TagMatch::Close {
+            after_name: last_end,
+            after_gt,
+        })
+    } else {
+        Some(TagMatch::Open {
+            after_name: last_end,
+        })
+    }
+}
+
+fn extract_result_paths(text: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
+    const MAX_RESULT_SCAN_BYTES: usize = 256 * 1024;
+    const MAX_EXTRACTED_RESULT_PATHS: usize = 512;
+    let Some(root) = ctx.canon_root.or(ctx.cleaned_root) else {
+        return;
+    };
+    let cleaned = strip_untrusted_note_blocks(text);
+    let mut scanned = 0usize;
+    let mut added = 0usize;
+
+    for raw_line in cleaned.lines() {
+        if scanned >= MAX_RESULT_SCAN_BYTES || added >= MAX_EXTRACTED_RESULT_PATHS {
+            break;
+        }
+        scanned = scanned.saturating_add(raw_line.len()).saturating_add(1);
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("Command exited") {
+            continue;
+        }
+        let candidate = extract_path_prefix_from_result_line(line);
+        let Some((raw_path, from_colon_prefix)) = candidate else {
+            continue;
+        };
+        if raw_path.is_empty()
+            || raw_path == "."
+            || raw_path == ".."
+            || has_url_scheme(raw_path)
+            || raw_path.contains(['*', '?', '\0'])
+        {
+            continue;
+        }
+        if let PathResolution::InsideRepo(rel) = normalize_path(raw_path, ctx) {
+            let full = root.join(&rel);
+            let exists = if from_colon_prefix {
+                full.is_file()
+            } else {
+                full.exists()
+            };
+            if exists {
+                let prev_len = out.len();
+                push_unique(out, rel);
+                if out.len() > prev_len {
+                    added += 1;
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_single_line_no_cap(raw: &str) -> String {
+    sanitize_text(raw)
+        .replace(['\r', '\n', '\t'], " ")
+        .trim()
+        .to_owned()
+}
+
+fn extract_path_prefix_from_result_line(line: &str) -> Option<(&str, bool)> {
+    if let Some((prefix, rest)) = line.split_once(':') {
+        let is_windows_drive = prefix.len() == 1
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && (rest.starts_with('/') || rest.starts_with('\\'));
+        if !is_windows_drive
+            && !prefix.is_empty()
+            && !rest.is_empty()
+            && !prefix.contains(char::is_whitespace)
+        {
+            return Some((prefix, true));
+        }
+    }
+    if line.contains('/') || !line.contains(char::is_whitespace) {
+        let trimmed = line.trim_end_matches('/');
+        if !trimmed.is_empty() && trimmed.len() <= 240 {
+            return Some((trimmed, false));
+        }
+    }
+    None
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
+fn record_shell_path_candidate(
+    raw: &str,
+    quoted: bool,
+    ctx: PathContext<'_>,
+    out: &mut Vec<String>,
+) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || has_url_scheme(trimmed) {
+        return;
+    }
+    if trimmed.starts_with("/dev/") {
+        return;
+    }
+    // Allow a leading Windows verbatim prefix (`\\?\`) emitted by canonicalize()
+    // without treating its `?` as a shell glob.
+    let check_trimmed = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    if check_trimmed.is_empty()
+        || check_trimmed
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '[' | ']' | '$' | '`' | '=' | '\0'))
+    {
+        return;
+    }
+    if !quoted && trimmed.contains(char::is_whitespace) {
+        return;
+    }
+    if !looks_like_shell_path(trimmed, ctx) {
+        return;
+    }
+
+    match normalize_path(trimmed, ctx) {
+        PathResolution::InsideRepo(rel) | PathResolution::RelativeWithoutRepo(rel) => {
+            push_unique(out, rel);
+        }
+        PathResolution::OutsideRepo(_) | PathResolution::Rejected => {}
+    }
+}
+
+fn looks_like_shell_path(candidate: &str, ctx: PathContext<'_>) -> bool {
+    if Path::new(candidate).is_absolute() {
+        return true;
+    }
+    if candidate.contains('/') {
+        // Skip sed substitution expressions such as `s/old/new/g`.
+        if candidate.starts_with("s/") && candidate.matches('/').count() >= 3 {
+            return false;
+        }
+        return true;
+    }
+    // Single filename with an extension (for example `Cargo.toml`, `README.md`).
+    if let Some((stem, ext)) = candidate.rsplit_once('.') {
+        let valid_stem = !stem.is_empty() && stem != "." && !stem.starts_with('.');
+        let valid_ext = !ext.is_empty()
+            && ext.len() <= 10
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic());
+        if valid_stem && valid_ext {
+            return true;
+        }
+    }
+    // Bare name that actually exists inside the active cwd/base (e.g. `Makefile`, `src`).
+    if let Some(base) = ctx.rel_base {
+        if base.join(candidate).exists() {
+            return true;
+        }
+    }
+    false
+}
+
+struct ShellLexer {
+    tokens: Vec<ShellToken>,
+    current: String,
+    quoted: bool,
+    has_current: bool,
+}
+
+impl ShellLexer {
+    fn new() -> Self {
+        Self {
+            tokens: Vec::new(),
+            current: String::new(),
+            quoted: false,
+            has_current: false,
+        }
+    }
+
+    fn flush_word(&mut self) {
+        if self.has_current {
+            self.tokens.push(ShellToken::Word {
+                text: std::mem::take(&mut self.current),
+                quoted: self.quoted,
+            });
+            self.quoted = false;
+            self.has_current = false;
+        }
+    }
+
+    fn read_single_quoted(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        self.has_current = true;
+        self.quoted = true;
+        for next in chars.by_ref() {
+            if next == '\'' {
+                break;
+            }
+            self.current.push(next);
+        }
+    }
+
+    fn read_double_quoted(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        self.has_current = true;
+        self.quoted = true;
+        while let Some(next) = chars.next() {
+            if next == '"' {
+                break;
+            }
+            if next == '\\' {
+                if let Some(&escaped) = chars.peek() {
+                    if matches!(escaped, '"' | '\\' | '$' | '`') {
+                        self.current.push(escaped);
+                        chars.next();
+                        continue;
+                    }
+                }
+            }
+            self.current.push(next);
+        }
+    }
+
+    fn read_redirect(&mut self, ch: char, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        self.flush_word();
+        if chars.peek() == Some(&ch) {
+            chars.next();
+        }
+        if chars.peek() == Some(&'&') {
+            chars.next();
+            while chars.peek().is_some_and(char::is_ascii_digit) {
+                chars.next();
+            }
+        } else {
+            self.tokens.push(ShellToken::Redirect);
+        }
+    }
+}
+
+fn tokenize_shell_command(command: &str) -> Vec<ShellToken> {
+    let mut lexer = ShellLexer::new();
+    let mut chars = command.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => lexer.read_single_quoted(&mut chars),
+            '"' => lexer.read_double_quoted(&mut chars),
+            '\\' => {
+                lexer.has_current = true;
+                if let Some(escaped) = chars.next() {
+                    lexer.current.push(escaped);
+                }
+            }
+            c if c.is_whitespace() => {
+                lexer.flush_word();
+                if c == '\n' {
+                    lexer.tokens.push(ShellToken::Separator);
+                }
+            }
+            ';' | '(' | ')' => {
+                lexer.flush_word();
+                lexer.tokens.push(ShellToken::Separator);
+            }
+            '|' | '&' => {
+                lexer.flush_word();
+                if chars.peek() == Some(&ch) {
+                    chars.next();
+                }
+                lexer.tokens.push(ShellToken::Separator);
+            }
+            '<' | '>' => lexer.read_redirect(ch, &mut chars),
+            _ => {
+                lexer.has_current = true;
+                lexer.current.push(ch);
+            }
+        }
+    }
+
+    lexer.flush_word();
+    lexer.tokens
+}
+
+fn extract_urls_from_text(text: &str, out: &mut Vec<String>) {
+    if out.len() >= MAX_EXTRACTED_URLS {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && out.len() < MAX_EXTRACTED_URLS {
+        let Some(rest) = text.get(i..) else {
+            i += 1;
+            continue;
+        };
+        let prev_is_boundary =
+            i == 0 || bytes.get(i - 1).is_none_or(|b| !b.is_ascii_alphanumeric());
+        let scheme_len = if prev_is_boundary && starts_with_ignore_ascii_case(rest, "https://") {
+            8
+        } else if prev_is_boundary && starts_with_ignore_ascii_case(rest, "http://") {
+            7
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+
+        let mut end = scheme_len;
+        for ch in rest[scheme_len..].chars() {
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '<' | '>' | '`' | '{' | '}' | '|' | '\\' | '^'
+                )
+            {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+
+        let raw_token = &rest[..end];
+        let trimmed = trim_url_trailing_punctuation(raw_token);
+        if is_valid_extracted_url(trimmed, scheme_len) {
+            push_unique(out, trimmed.to_owned());
+        }
+        i += end;
+    }
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn trim_url_trailing_punctuation(url: &str) -> &str {
+    let bytes = url.as_bytes();
+    let mut paren_open = 0usize;
+    let mut paren_close = 0usize;
+    let mut bracket_open = 0usize;
+    let mut bracket_close = 0usize;
+    let mut brace_open = 0usize;
+    let mut brace_close = 0usize;
+
+    for &b in bytes {
+        match b {
+            b'(' => paren_open += 1,
+            b')' => paren_close += 1,
+            b'[' => bracket_open += 1,
+            b']' => bracket_close += 1,
+            b'{' => brace_open += 1,
+            b'}' => brace_close += 1,
+            _ => {}
+        }
+    }
+
+    let mut end = bytes.len();
+    while end > 0 {
+        match bytes.get(end - 1).copied() {
+            Some(b'.' | b',' | b';' | b':' | b'!' | b'?') => {
+                end -= 1;
+            }
+            Some(b')') if paren_close > paren_open => {
+                paren_close -= 1;
+                end -= 1;
+            }
+            Some(b']') if bracket_close > bracket_open => {
+                bracket_close -= 1;
+                end -= 1;
+            }
+            Some(b'}') if brace_close > brace_open => {
+                brace_close -= 1;
+                end -= 1;
+            }
+            _ => break,
+        }
+    }
+
+    url.get(..end).unwrap_or(url)
+}
+
+fn is_valid_extracted_url(url: &str, scheme_len: usize) -> bool {
+    let Some(after_scheme) = url.get(scheme_len..) else {
+        return false;
+    };
+    let host = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    !host.is_empty() && !host.starts_with('.')
+}
+
+fn looks_like_failed_command_output(output: &str) -> bool {
+    for prefix in [
+        "Command exited with code ",
+        "command exited with code ",
+        "Exit code ",
+        "exit code ",
+        "Exit status ",
+        "exit status ",
+    ] {
+        for (idx, _) in output.match_indices(prefix) {
+            if let Some(after) = output.get(idx + prefix.len()..) {
+                let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(code) = digits.parse::<u32>() {
+                    if code != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !list.iter().any(|existing| existing == &value) {
+        list.push(value);
+    }
+}
+
+/// Read-only diagnostic summary for a repository agent hook configuration file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HookFileDiagnostic {
+    pub path: String,
+    pub exists: bool,
+    pub installed: bool,
+    pub events: Vec<String>,
+    pub missing_binaries: Vec<String>,
+    pub parse_error: Option<String>,
+}
+
+/// Read-only inspection of a hook settings file for Passdown hooks belonging to
+/// `agent`. Never modifies the file or spawns external processes.
+#[must_use]
+pub fn inspect_hooks_file(
+    agent: AgentKind,
+    repo_root: &Path,
+    rel_path: &str,
+) -> HookFileDiagnostic {
+    let settings_path = repo_root.join(rel_path);
+    let mut diag = HookFileDiagnostic {
+        path: rel_path.to_owned(),
+        exists: false,
+        installed: false,
+        events: Vec::new(),
+        missing_binaries: Vec::new(),
+        parse_error: None,
+    };
+
+    let root = match load_existing_settings(&settings_path) {
+        Ok(Some(map)) => {
+            diag.exists = true;
+            map
+        }
+        Ok(None) => return diag,
+        Err(err) => {
+            diag.exists = true;
+            diag.parse_error = Some(sanitize_single_line_capped(&err.to_string(), 200));
+            return diag;
+        }
+    };
+
+    let container_key = hooks_container_key(agent);
+    let Some(container_val) = root.get(container_key) else {
+        return diag;
+    };
+    if container_val.is_null() {
+        return diag;
+    }
+    let Some(hooks_map) = container_val.as_object() else {
+        diag.parse_error = Some(format!("`{container_key}` must be a JSON object"));
+        return diag;
+    };
+
+    for (event_name, entry_val) in hooks_map {
+        let Some(entries) = entry_val.as_array() else {
+            continue;
+        };
+        let mut matched_event = false;
+        for entry in entries {
+            for cmd in collect_hook_commands(entry) {
+                if is_passdown_command_for_agent(cmd, agent) {
+                    matched_event = true;
+                    if let Some(bin) = extract_command_binary(cmd) {
+                        if !hook_binary_exists(&bin, repo_root) {
+                            let safe_bin = sanitize_single_line_capped(&bin, 240);
+                            push_unique(&mut diag.missing_binaries, safe_bin);
+                        }
+                    }
+                }
+            }
+        }
+        if matched_event {
+            let safe_event = sanitize_single_line_capped(event_name, 80);
+            push_unique(&mut diag.events, safe_event);
+        }
+    }
+
+    diag.events.sort();
+    diag.missing_binaries.sort();
+    diag.installed = !diag.events.is_empty();
+    diag
+}
+
+fn collect_hook_commands(entry: &Value) -> Vec<&str> {
+    let mut cmds = Vec::new();
+    let Some(obj) = entry.as_object() else {
+        return cmds;
+    };
+    if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
+        cmds.push(cmd);
+    }
+    if let Some(inner) = obj.get("hooks").and_then(Value::as_array) {
+        for leaf in inner {
+            if let Some(cmd) = leaf
+                .as_object()
+                .and_then(|m| m.get("command"))
+                .and_then(Value::as_str)
+            {
+                cmds.push(cmd);
+            }
+        }
+    }
+    cmds
+}
+
+fn extract_command_binary(cmd: &str) -> Option<String> {
+    let mut chars = cmd.trim_start().chars();
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut saw_any = false;
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    out.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            None => {
+                if ch.is_ascii_whitespace() {
+                    break;
+                }
+                if ch == '#' && !saw_any {
+                    return None;
+                }
+                if ch == '\'' || ch == '"' {
+                    saw_any = true;
+                    quote = Some(ch);
+                } else if ch == '\\' {
+                    saw_any = true;
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else {
+                    saw_any = true;
+                    out.push(ch);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    let trimmed = out.trim();
+    if !saw_any || trimmed.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn hook_binary_exists(bin: &str, repo_root: &Path) -> bool {
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    let has_exe_candidate = |path: &Path| {
+        if path.is_file() {
+            return true;
+        }
+        if !exe_suffix.is_empty()
+            && !path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(exe_suffix)
+        {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(exe_suffix);
+            return Path::new(&os).is_file();
+        }
+        false
+    };
+    if bin.contains('/') || bin.contains('\\') {
+        let candidate = Path::new(bin);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            repo_root.join(candidate)
+        };
+        return has_exe_candidate(&resolved);
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| has_exe_candidate(&dir.join(bin)))
+}

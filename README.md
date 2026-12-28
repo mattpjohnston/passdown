@@ -1,0 +1,71 @@
+# Passdown
+
+Passdown passes what one coding agent learns to the next. It is a standalone Rust CLI with no server, account, or extra model key.
+
+## Status
+
+Local storage, secret scanning, search, truth checking, hook wiring, layered team sharing, `pr-check`, offline syntax-aware guards, the stdio MCP server, and the static HTML hub are implemented.
+
+- Claude Code and Antigravity hook handlers are wired and covered by end-to-end tests.
+- Codex hook handlers emit fixed-sentence pointers to `passdown show <id>` without raw note bodies on `SessionStart` (handoff), `UserPromptSubmit`, `PreToolUse` (hold-once deny on a large file with a map note for an explicit `Read` tool or a conservative single-file `cat`/`nl`/`bat`/`batcat`/`more`/`less` shell read; `codex-cli 0.180.0` was not observed to expose a `Read` tool), and `PostToolUse` across `Bash`, `apply_patch`, `webrun`, and MCP tools (live probes on `codex-cli 0.180.0` in `scripts/hook-probes/results/latest.json` confirmed `PreToolUse` `additionalContext` with `permissionDecision: "allow"` is ignored and untrusted project hooks are skipped without `--dangerously-bypass-hook-trust`).
+
+## Commands
+
+- `passdown init [--repo <dir>] [--data-dir <dir>]` opts a git repository into Passdown without writing files inside the checkout.
+- `passdown keep --label <why|dont|how|map|handoff> --pin <kind>=<value> --source <kind>:<loc> [--source-version <loc>=<ver>] [--not-read <entry>]... [--replace-wrong] [--allow-personal] [options]` scans raw inputs for secrets and personal details before validating quotes against local sources, records optional source versions by longest prefix match (so values such as padded ETags with `=` parse cleanly), lets `map` notes record sibling files or sections intentionally not read via `--not-read`, rejects duplicate pins/sources and `handoff` notes without a `branch` pin, protects notes marked wrong unless `--replace-wrong` is passed, and saves a note atomically.
+- `passdown show <note-path-or-id> [options]` runs offline truth checks on a note file or project note ID and prints it in `framed`, `plain`, or `json` format.
+- `passdown search <query> [--limit <N>] [--format framed|plain|json] [--blind-review]` searches non-withdrawn notes and truth-checks each result.
+- `passdown wrong <id> [--reason <text>] [--allow-personal]` marks a single note as wrong so its answer stays hidden while sibling notes stay valid; `--reason` is scanned for secrets and personal details.
+- `passdown withdraw <id> [--reason <text>] [--allow-personal]` clears a note body and writes a permanent tombstone that `passdown keep` cannot revive; `--reason` is scanned for secrets and personal details.
+- `passdown review [--repo <dir>] [--data-dir <dir>] [--dismiss <id>] [--today <YYYY-MM-DD>] [--format plain|json]` lists shareable private active notes and stale or wrong notes needing attention, and persists dismissals in `project.toml`.
+- `passdown share <id> [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--allow-expired]` refuses expired notes unless `--allow-expired` is passed, scans all fields for secrets and personal details, prints an approval preview and SHA-256 digest, and writes team code/command notes atomically to `.passdown/notes/` (or external notes to `--external-repo/notes/`) only when `--confirm <digest>` matches.
+- `passdown handover --from <owner> (--to <new-owner> | --archive) [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--format plain|json]` scans all configured layers fail-closed, previews a digest-bound transfer or archive plan, and applies staged updates only when `--confirm <digest>` matches.
+- `passdown agents-index [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--write] [--check] [--format plain|json]` previews, checks, or atomically updates a bounded 10-entry delimited index of team-shared `how` notes in `AGENTS.md` (private notes and secret/personal-detail-flagged notes are excluded).
+- `passdown pr-check [--repo <dir>] [--data-dir <dir>] [--notes-dir <dir>] [--diff <path>|-] [--changed-file <path>]... [--today <YYYY-MM-DD>] [--warn-only] [--format plain|json]` parses unified diffs offline, truth-checks affected notes across private and shared layers, and exits `1` on broken, stale, wrong, or corrupt notes unless `--warn-only` is set.
+- `passdown guard <add|test|check|promote|record|list> [options]` manages and runs offline syntax-aware code guards backed by notes: `add` drafts a guard passing its admission gate, `test` validates a guard by `<id-or-path>` against its fixtures, `check` scans a unified diff (with optional `--record-stats` telemetry for non-ambiguous matches), `promote` upgrades a guard to blocking mode once thresholds are met, `record` logs accepted or false-positive outcomes, and `list` prints guards and counters.
+- `passdown status [--format plain|json]` reports initialization state, layered note counts, corrupt note files, event log counts, and read-only hook diagnostics for `.claude/settings.json`, `.agents/hooks.json`, and `.codex/hooks.json`.
+- `passdown setup-hooks --agent <claude|agy|codex> --settings <path> [--bin <path>] [--data-dir <dir>] [--timeout <secs>] [--uninstall]` installs or removes Passdown hook entries in an agent settings file while keeping unrelated keys and other hooks intact; `--data-dir` pins a shell-quoted data directory on each installed hook command.
+- `passdown hook <claude|agy|codex> <event>` handles hook payloads on stdin and always fails open on errors.
+- `passdown inspect-hook [--max-bytes <N>]` validates a raw hook JSON payload against size, UTF-8, and duplicate-key rules.
+- `passdown mcp [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]` runs the stdio JSON-RPC 2.0 MCP server across layered stores. It exposes `passdown_show`, `passdown_search`, `passdown_status`, `passdown_keep`, `passdown_wrong`, and `passdown_withdraw` with a 1 MiB input limit and a 16 KiB tool reply cap.
+- `passdown open [--repo <dir>] [--data-dir <dir>] [--output <path>] [--today <YYYY-MM-DD>] [--no-open]` writes a self-contained static HTML hub (default `<state-dir>/hub.html`, mode `0600` on Unix) containing layered notes, secret-redacted metadata, and aggregate event counts. It never launches a browser or makes network requests; `--no-open` is accepted for compatibility.
+
+## Agent skill
+
+[integrations/skill/SKILL.md](integrations/skill/SKILL.md) documents stdio MCP setup, tool and CLI equivalents, untrusted-note handling, and secret-scanning rules for MCP-capable agents.
+
+## Privacy and opt-in
+
+- Passdown does nothing on a repository until you run `passdown init`. Hooks stay silent on repositories that have not opted in.
+- Passdown never writes inside a git checkout until you approve `passdown share --confirm <digest>`, approve `passdown handover --confirm <digest>` (whose `--archive` mode permanently clears matched shared note bodies in place), or run `passdown agents-index --write` (which updates only the delimited `how`-note index block in `AGENTS.md`). Private notes and state live under `PASSDOWN_DATA_DIR`, `XDG_DATA_HOME/passdown`, or the platform data directory, keyed by a project ID shared across linked git worktrees of the same repository.
+- Passdown makes no network requests and never spawns `git` or other external commands.
+- `passdown keep` scans every field before saving. Detected secrets always block saving without echoing the raw secret. Detected personal details (email addresses and user home directory paths) block saving unless you pass `--allow-personal` for private notes.
+
+## Safety framing
+
+- Offline truth checks verify quotes and SHA-256 hashes before showing a note body. Stale, expired, or wrong notes drop to pointers only.
+- Output strips ANSI escapes, control characters, bidirectional overrides, and hidden Unicode characters, and wraps answers in `<untrusted-note>` tags marked as historical evidence rather than instructions.
+- `passdown hook` fails open on bad arguments, malformed JSON, duplicate keys, oversized stdin, invalid UTF-8, unsupported host environments, or corrupt state files so an agent session is never blocked.
+
+## Checks
+
+Run all repository checks:
+
+```bash
+./scripts/check
+```
+
+Or through the project check runner:
+
+```bash
+./scripts/project-check --plan
+./scripts/project-check --run
+```
+
+## Hook probes
+
+See [scripts/hook-probes/README.md](scripts/hook-probes/README.md) to run live or dry-run hook capability probes in throwaway workspaces.
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE).

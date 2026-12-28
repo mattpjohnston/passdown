@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# The default only prints a plan. Run it in a trusted checkout, never across a fleet.
+set -euo pipefail
+mode=${1:---plan}
+variant=${2-}
+if [[ $# -gt 2 || ( $mode != --plan && $mode != --run ) ||
+      ( $# == 2 && $variant != --fast && $variant != --probe ) ]]; then
+  echo "Usage: project-check [--plan|--run] [--fast|--probe]" >&2
+  exit 2
+fi
+# Keep timing independent of the toolchains under test. Bash 3 has whole seconds.
+read_clock() {
+  if [[ ${EPOCHREALTIME:-} =~ ^([0-9]{1,12})[.,]([0-9]{3}) ]]; then
+    clock_ms=$((10#${BASH_REMATCH[1]}${BASH_REMATCH[2]}))
+  else
+    clock_ms=$((SECONDS * 1000))
+  fi
+}
+step_num=0 passed=0 probe_dir=
+finish() {
+  local rc=$1 status=pass elapsed
+  if [[ -n $probe_dir ]] && ! rm -rf -- "$probe_dir"; then
+    if (( rc == 0 )); then rc=1; fi
+  fi
+  if (( rc != 0 )); then status=fail; fi
+  read_clock
+  elapsed=$((clock_ms - run_start))
+  if (( elapsed < 0 )); then elapsed=0; fi
+  printf '[project-check] summary %s exit=%d passed=%d failed=%d elapsed=%dms\n' "$status" "$rc" "$passed" "$((step_num - passed))" "$elapsed" >&2 || :
+  exit "$rc"
+}
+if [[ $mode == --run ]]; then
+  read_clock
+  run_start=$clock_ms
+  trap 'finish "$?"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+fi
+if [[ $variant == --probe ]]; then
+  zone=America/Los_Angeles
+  echo "Full check with a fresh temporary directory and TZ=$zone." >&2
+  if [[ $mode == --run ]]; then
+    # Keep cleanup independent of later directory changes in mixed projects.
+    parent=${TMPDIR:-/tmp}
+    if [[ $parent != /* ]]; then parent="$PWD/$parent"; fi
+    probe_dir=$(mktemp -d "$parent/project check.XXXXXXXX")
+    export TMPDIR="$probe_dir" TMP="$probe_dir" TEMP="$probe_dir" TZ="$zone"
+  fi
+fi
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+step() {
+  printf '%q ' "$@"
+  printf '\n'
+  [[ $mode == --run ]] || return 0
+  step_num=$((step_num + 1))
+  local start elapsed rc=0 status=pass
+  read_clock
+  start=$clock_ms
+  "$@" || rc=$?
+  read_clock
+  elapsed=$((clock_ms - start))
+  if (( elapsed < 0 )); then elapsed=0; fi
+  if (( rc == 0 )); then passed=$((passed + 1)); else status=fail; fi
+  printf '[project-check] step %d %s %s exit=%d elapsed=%dms\n' "$step_num" "$1" "$status" "$rc" "$elapsed" >&2 || :
+  return "$rc"
+}
+missing() {
+  echo 'No complete check found. Define scripts/check and run it in CI.' >&2
+  exit 1
+}
+
+# A local subset must never stand in for the full check.
+entries=(scripts/check scripts/verify scripts/check.sh)
+if [[ -f scripts/test-fast ]]; then entries+=(scripts/test); fi
+if [[ $variant == --fast ]]; then
+  if [[ -e scripts/test-fast || -L scripts/test-fast ]]; then
+    echo 'Local subset only. Run the full check before merging.' >&2
+    entries=(scripts/test-fast)
+  else
+    echo 'No scripts/test-fast found. Using the full check.' >&2
+  fi
+fi
+for entry in "${entries[@]}"; do
+  if [[ -L $entry && ! -e $entry ]]; then
+    echo "$entry is a broken symlink." >&2; exit 1
+  elif [[ $entry == scripts/test-fast && ! -f $entry ]]; then
+    echo "$entry must be a regular file." >&2; exit 1
+  elif [[ -f $entry && ! -x $entry ]]; then
+    echo "$entry exists but is not executable. Run chmod +x $entry." >&2; exit 1
+  elif [[ -x $entry && -f $entry ]]; then
+    step "./$entry"
+    exit 0
+  fi
+done
+
+web() {
+  local pm script
+  if [[ -f pnpm-lock.yaml ]]; then pm=pnpm
+  elif [[ -f package-lock.json ]]; then pm=npm
+  else missing; fi
+  if jq -e '.scripts.verify' package.json >/dev/null; then
+    step "$pm" run verify
+  elif jq -e '.scripts.check and .scripts.test' package.json >/dev/null; then
+    step "$pm" run check
+    step "$pm" run test
+  else
+    jq -e '.scripts.typecheck and .scripts.lint and .scripts.test' package.json >/dev/null || missing
+    for script in format:check build typecheck lint test; do
+      if jq -e --arg s "$script" '.scripts[$s]' package.json >/dev/null; then
+        step "$pm" run "$script"
+      fi
+    done
+  fi
+}
+
+if [[ -f scripts/test-lint-test-layout.mjs ]]; then
+  step node --test scripts/test-lint-test-layout.mjs
+  if [[ -f scripts/test-update-tools.mjs ]]; then step node --test scripts/test-update-tools.mjs; fi
+elif [[ -f Cargo.toml && -f Cargo.lock ]]; then
+  if [[ -f .cargo/config.toml ]] && grep -q '^xtask *=' .cargo/config.toml; then
+    step cargo xtask check
+  else
+    step cargo fmt --check
+    step cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings
+    step cargo deny check
+    step cargo test --locked --workspace
+  fi
+elif [[ -f pyproject.toml && -f uv.lock ]]; then
+  step uv run --locked ruff format --check .
+  step uv run --locked ruff check .
+  step uv run --locked ty check
+  step uv run --locked pytest
+  if [[ -f web/package.json ]]; then echo 'cd web'; cd web; web; cd "$root"; fi
+elif [[ -f package.json ]]; then
+  web
+elif [[ -f go.mod ]]; then
+  step go vet ./...
+  step go test -mod=readonly ./...
+elif [[ -d Formula || -d Casks ]]; then
+  shopt -s nullglob
+  files=(Formula/*.rb Casks/*.rb)
+  [[ ${#files[@]} -gt 0 ]] || missing
+  for file in "${files[@]}"; do step ruby -c "$file"; done
+elif [[ -f CMakeLists.txt ]]; then
+  step cmake -S . -B build
+  step cmake --build build
+  step ctest --test-dir build --output-on-failure --no-tests=error
+else
+  missing
+fi

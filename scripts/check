@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+bash -n scripts/check
+bash -n scripts/check_no_network.sh packaging/install.sh
+
+cargo fmt --check
+cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings
+cargo deny check
+cargo test --locked --workspace
+bash scripts/check_no_network.sh
+
+python3 -m py_compile scripts/check_pr_blast_radius.py scripts/test_check_pr_blast_radius.py
+python3 -m unittest discover -s scripts -p 'test_*.py'
+python3 -m py_compile scripts/hook-probes/*.py
+python3 -m unittest discover -s scripts/hook-probes -p 'test_*.py'

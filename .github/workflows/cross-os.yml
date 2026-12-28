@@ -1,0 +1,214 @@
+name: Cross-OS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - ".github/workflows/cross-os.yml"
+      - ".github/workflows/release.yml"
+      - "packaging/**"
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-os-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  verify:
+    name: Verify on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-deny
+        if: runner.os == 'Linux'
+
+      - name: Run full repository checks (Linux)
+        if: runner.os == 'Linux'
+        env:
+          PASSDOWN_REQUIRE_NETNS: "1"
+        run: ./scripts/check
+
+      - name: Check installer dry-run (Linux)
+        if: runner.os == 'Linux'
+        run: sh packaging/install.sh --dry-run
+
+      - name: Clippy and tests (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings
+          cargo test --locked --workspace --no-fail-fast
+
+      - name: Run self-test JSON check (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(target/debug/passdown self-test --format json)"
+          SELF_TEST_JSON="$out" python3 - <<'PY'
+          import json, os
+          data = json.loads(os.environ["SELF_TEST_JSON"])
+          assert data.get("passed") is True, data
+          assert data.get("failed_count") == 0, data
+          assert data.get("isolated") is True, data
+          assert data.get("temp_dir_cleaned") is True, data
+          passed_count = data.get("passed_count")
+          total = len(data.get("checks", []))
+          print(f"self-test ok: {passed_count}/{total}")
+          PY
+
+      - name: Check installer dry-run (macOS)
+        if: runner.os == 'macOS'
+        run: sh packaging/install.sh --dry-run
+
+      - name: Clippy and tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with $LASTEXITCODE" }
+          cargo test --locked --workspace --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed with $LASTEXITCODE" }
+
+      - name: Run self-test JSON check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $raw = & target\debug\passdown.exe self-test --format json
+          if ($LASTEXITCODE -ne 0) { throw "self-test exited with $LASTEXITCODE" }
+          $data = ($raw -join "`n") | ConvertFrom-Json
+          if ($data.passed -ne $true -or $data.failed_count -ne 0 -or $data.isolated -ne $true -or $data.temp_dir_cleaned -ne $true) {
+            throw "Unexpected self-test report: $($raw -join "`n")"
+          }
+          Write-Output "self-test ok: $($data.passed_count)/$($data.checks.Count)"
+
+      - name: Check installer dry-run (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/install.ps1 -DryRun
+          if ($LASTEXITCODE -ne 0) { throw "powershell.exe install.ps1 -DryRun failed with $LASTEXITCODE" }
+
+      - name: Check installer dry-run (PowerShell 7)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pwsh -NoProfile -File packaging/install.ps1 -DryRun
+          if ($LASTEXITCODE -ne 0) { throw "pwsh install.ps1 -DryRun failed with $LASTEXITCODE" }
+
+      - name: Verify installer SHA-256, extraction, and atomic install (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Confirm install.ps1 enforces https:// before testing local archive handling on a temp copy.
+          $httpFailed = $false
+          try {
+            & packaging/install.ps1 -BaseUrl "http://example.invalid" -DryRun
+          }
+          catch {
+            $httpFailed = $true
+          }
+          if (-not $httpFailed) { throw "install.ps1 must reject non-https:// URLs" }
+
+          $work = Join-Path $env:RUNNER_TEMP ("passdown-ps-harness-" + [System.Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          try {
+            $stage = Join-Path $work "stage"
+            $repoDir = Join-Path $work "repo"
+            $destDir = Join-Path $work "bin"
+            $ver = "0.1.0-test"
+            $target = "x86_64-pc-windows-msvc"
+            $archive = "passdown-v$ver-$target.zip"
+            New-Item -ItemType Directory -Path $stage, $repoDir -Force | Out-Null
+            Copy-Item -Path "target\debug\passdown.exe" -Destination (Join-Path $stage "passdown.exe") -Force
+            $archivePath = Join-Path $repoDir $archive
+            Compress-Archive -Path (Join-Path $stage "passdown.exe") -DestinationPath $archivePath -Force
+            $digest = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumPath = Join-Path $repoDir "$archive.sha256"
+            [System.IO.File]::WriteAllText($checksumPath, "$digest  $archive`n", [System.Text.UTF8Encoding]::new($false))
+
+            $scriptText = Get-Content -Path "packaging/install.ps1" -Raw
+            $archiveDl = 'Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing'
+            $checksumDl = 'Invoke-WebRequest -Uri $checksumUrl -OutFile $checksumPath -UseBasicParsing'
+            if (-not $scriptText.Contains($archiveDl) -or -not $scriptText.Contains($checksumDl)) {
+              throw "Expected Invoke-WebRequest lines not found in packaging/install.ps1"
+            }
+            $harnessText = $scriptText.Replace(
+              $archiveDl,
+              ('Copy-Item -LiteralPath ''{0}'' -Destination $archivePath -Force' -f $archivePath.Replace("'", "''"))
+            ).Replace(
+              $checksumDl,
+              ('Copy-Item -LiteralPath ''{0}'' -Destination $checksumPath -Force' -f $checksumPath.Replace("'", "''"))
+            )
+            $harnessPath = Join-Path $work "install-harness.ps1"
+            [System.IO.File]::WriteAllText($harnessPath, $harnessText, [System.Text.UTF8Encoding]::new($false))
+
+            # Positive path: valid zip + valid SHA-256 installs cleanly.
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File $harnessPath -Version $ver -InstallDir $destDir
+            if ($LASTEXITCODE -ne 0) { throw "Harness install failed with $LASTEXITCODE" }
+            $installed = Join-Path $destDir "passdown.exe"
+            if (-not (Test-Path -Path $installed)) { throw "Installed binary missing at $installed" }
+            & $installed self-test --format plain
+            if ($LASTEXITCODE -ne 0) { throw "Installed binary self-test failed with $LASTEXITCODE" }
+
+            # Re-install over existing binary to verify atomic replacement semantics.
+            pwsh -NoProfile -File $harnessPath -Version $ver -InstallDir $destDir
+            if ($LASTEXITCODE -ne 0) { throw "Harness reinstall under pwsh failed with $LASTEXITCODE" }
+
+            # Negative path 1: tampered SHA-256 digest must fail closed and leave no binary installed.
+            $badDest = Join-Path $work "bin-bad"
+            $badDigest = ("0" * 64)
+            [System.IO.File]::WriteAllText($checksumPath, "$badDigest  $archive`n", [System.Text.UTF8Encoding]::new($false))
+            $badDigestOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $harnessPath -Version $ver -InstallDir $badDest 2>&1) -join "`n"
+            $badDigestRc = $LASTEXITCODE
+            if ($badDigestRc -eq 0) { throw "Harness should have failed on SHA-256 digest mismatch" }
+            if ($badDigestOut -notmatch "SHA-256 verification failed") {
+              throw "Expected SHA-256 verification failure on bad digest, got: $badDigestOut"
+            }
+            if (Test-Path -Path (Join-Path $badDest "passdown.exe")) { throw "Tampered binary must not be installed" }
+
+            # Negative path 2: tampered archive bytes with original valid digest must fail closed.
+            [System.IO.File]::WriteAllText($checksumPath, "$digest  $archive`n", [System.Text.UTF8Encoding]::new($false))
+            $bytes = [System.IO.File]::ReadAllBytes($archivePath)
+            $bytes[0] = $bytes[0] -bxor 0xFF
+            [System.IO.File]::WriteAllBytes($archivePath, $bytes)
+            $badZipDest = Join-Path $work "bin-bad-zip"
+            $badZipOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $harnessPath -Version $ver -InstallDir $badZipDest 2>&1) -join "`n"
+            $badZipRc = $LASTEXITCODE
+            if ($badZipRc -eq 0) { throw "Harness should have failed on tampered archive" }
+            if ($badZipOut -notmatch "SHA-256 verification failed") {
+              throw "Expected SHA-256 verification failure on tampered archive, got: $badZipOut"
+            }
+            if (Test-Path -Path (Join-Path $badZipDest "passdown.exe")) { throw "Tampered archive binary must not be installed" }
+          }
+          finally {
+            if (Test-Path -Path $work) { Remove-Item -Path $work -Recurse -Force }
+          }
+          exit 0

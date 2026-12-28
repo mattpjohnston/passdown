@@ -1,0 +1,101 @@
+# Passdown Data and Security Architecture
+
+This page summarizes where Passdown stores data, how it enforces offline safety boundaries, and what threats are in and out of scope.
+
+## Summary
+
+- Standalone Rust binary compiled with `#![forbid(unsafe_code)]`.
+- No background daemon, no user accounts, no telemetry, and no model API keys.
+- Zero network calls and zero spawned subprocesses (Passdown never executes `git` or other external binaries).
+- Static regex scan and AST-level Clippy `disallowed-types` / `disallowed-methods` check on `--lib --bins` for forbidden networking/subprocess APIs, plus a runtime check that `passdown self-test` passes without a network (enforced in CI via `scripts/check_no_network.sh`).
+
+## Storage locations
+
+Passdown separates private state from repository checkouts.
+
+| Layer | Location | Notes |
+| --- | --- | --- |
+| Private data root | `PASSDOWN_DATA_DIR`, else `$XDG_DATA_HOME/passdown` (if absolute), else platform default | Linux: `~/.local/share/passdown`; macOS: `~/Library/Application Support/passdown`; Windows: `%LOCALAPPDATA%\passdown` (fallback `%APPDATA%\passdown`) |
+| Per-project state | `<data_dir>/projects/<project_id>/` | `project.toml`, `notes/`, `guards/`, `state/` (`events.jsonl`, `deliveries.json`, `external_receipts.json`, `hooks_seen.json`, `guard_stats.json`, `hub.html`, `.passdown.lock`) |
+| Repo-shared notes | `<repo>/.passdown/notes/` | Written only after explicit `passdown share <id> --confirm <digest>` or `passdown handover ... --confirm <digest>` |
+| External notes | `<external_repo>/notes/` | Written only when `--external-repo <dir>` (or configured `external_notes_dir`) is used with matching `--confirm <digest>` in `passdown share` or `passdown handover` |
+| Repo `AGENTS.md` index | `<repo>/AGENTS.md` | Updated only by `passdown agents-index --write`; scans team-shared layers only (`.passdown/notes/` and external repo `notes/`), never private notes |
+| Self-test workspace | `<temp_dir>/passdown-self-test-<pid>-<timestamp>-<seq>/` | Created with `0700` on Unix via exclusive `create_dir`; cleaned up via RAII `Drop` (normal exit, early error return, or unwind; not guaranteed on `SIGKILL`/abort) |
+
+### Project identity and worktree isolation
+
+- Passdown reads `.git/HEAD`, `.git/config`, and worktree `commondir` directly from the filesystem without running `git`.
+- Equivalent remote URLs yield one 16-character lowercase hex `project_id`, so linked git worktrees and renamed checkouts share the same project identity.
+- Embedded userinfo/credentials in remote URLs are stripped during normalization.
+- On Linux, Passdown parses `/proc/mounts` and refuses to store its data root on network filesystems (such as NFS, CIFS/SMB, SSHFS, DAVFS, or 9P).
+
+## File permissions and atomic writes
+
+- Mutations write to a unique sibling temporary file, call `sync_all()`, and atomically rename over the target. Note writes, event-log appends, guard-stats updates, review dismissals, share writes, and `passdown handover` applies take the advisory OS lock (`.passdown.lock`). Guard TOML saves, `project.toml` writes in `passdown init`, `hub.html` writes in `passdown open`, and `AGENTS.md` writes in `passdown agents-index --write` are atomic but unlocked.
+- `passdown handover` stages all modified notes across private, repo-shared, and external layers before renaming (unique sibling `.handover.tmp.<pid>.<seq>` files created with `create_new(true)` and `sync_all()`; un-renamed temp files are removed on RAII `Drop`). Immediately before each `fs::rename`, it re-reads the destination to verify exact byte equality with the preflight snapshot. On failure, prior renamed files are rolled back in reverse order only if each still holds the bytes handover wrote; concurrently modified or unreadable files are left untouched and listed separately in the `partial` report (`rollback_skipped_notes`).
+- `passdown agents-index --write` rejects symlinks, non-regular files, git metadata paths, and files over `2 MiB`, re-reads `AGENTS.md` immediately before writing to detect concurrent changes, and writes via `store::write_atomic`.
+- On Unix, the following files enforce restrictive `0600` permissions:
+  - Static HTML hub (`passdown open`, default `hub.html`) via `store::write_atomic_private` (mode `0600`).
+  - Guard TOML records and `guard_stats.json` via `guards::write_atomic_private` (mode `0600` with explicit `set_permissions`).
+  - Private-layer note staging and rollback writes during `passdown handover` (`OpenOptionsExt::mode(0o600)` when staging; `store::write_atomic_private` on rollback).
+- On Unix, `passdown self-test` creates its temporary workspace and subdirectories with mode `0700` and removes them via RAII `Drop` on `TempWorkspace` (not guaranteed on `SIGKILL` or process abort).
+- When `setup-hooks` updates an existing agent settings file, it preserves the file's existing Unix permission mode.
+- Other private state files (`project.toml`, private notes written by `keep`/`wrong`/`withdraw`, `events.jsonl`, `deliveries.json`, `external_receipts.json`, `hooks_seen.json`), team-shared/external notes, and `AGENTS.md` currently use atomic temp-file writes that inherit the process umask rather than forcing `0600`. Operators on multi-user hosts should keep the parent data directory `0700`.
+
+## Opt-in isolation
+
+- Running Passdown commands or hooks against a repository without `passdown init` does nothing and emits no notes.
+- `passdown init` writes only under `<data_dir>/projects/<project_id>/` and leaves the git checkout untouched.
+- Note writes modify repository files only when a user explicitly approves `passdown share <id> --confirm <digest>` (expired notes remain blocked unless `--allow-expired` is passed) or `passdown handover --from <owner> (--to <new-owner> | --archive) --confirm <digest>`, where `<digest>` is the SHA-256 hash of the reviewed approval preview.
+- `passdown agents-index` previews by default (`--check` exits non-zero on drift) and modifies `<repo>/AGENTS.md` only when `--write` is passed. It reads only team-shared layers (`.passdown/notes/` and external repo `notes/`), never private notes.
+- Explicit-path commands `passdown setup-hooks --settings <path>`, `passdown open --output <path>`, and `passdown guard promote <id> --guards-dir <dir>` write to the path provided by the caller.
+- Withdrawal leaves a tombstone that clears the body, trigger phrases, `not_read` entries, quotes, and section metadata, and blocks revival from older copies across layers.
+
+## Secret and personal-detail scanning
+
+- `passdown keep`, `passdown share`, `passdown handover`, and `passdown guard` scan every field (ID, owner, author, pins, source locations, versions, sections, quotes, trigger phrases, `not_read` entries, reason, and body) before truncation. `passdown wrong` and `passdown withdraw` scan `--reason` (`withdraw` clears body, trigger phrases, `not_read` entries, quotes, and section metadata). `passdown handover --archive` clears the body, trigger phrases, `not_read` entries, quotes, and section metadata before scanning. `passdown agents-index` excludes team `how` notes flagged for secrets or personal details from the generated `AGENTS.md` block.
+- After scanning raw input, Passdown strips ANSI escapes, control characters, bidirectional overrides, and zero-width markers and scans again so hidden characters cannot split a secret.
+- Detected secrets always block writing and never echo the raw secret in errors, previews, or event logs.
+- Detected personal details (such as email addresses and user home directory paths) block writing unless `--allow-personal` is passed. `--allow-personal` applies to `keep`, `wrong`, `withdraw`, `share`, `handover`, and `guard add`, and on `share` or `handover` it can write personal details into team-visible files after explicit `--confirm <digest>` approval. `--allow-personal` never bypasses secret scanning.
+
+## Output hardening and `<untrusted-note>` framing
+
+- Every note is treated as untrusted historical evidence, never as instructions, including team-shared notes.
+- Offline truth checks verify SHA-256 hashes, verbatim quotes, section digests, expiry dates, and status before revealing a note body. Stale, expired, wrong, or unverifiable notes drop to pointers only.
+- Output sanitization removes ANSI escape sequences (CSI/OSC), control characters, bidirectional overrides, zero-width characters, and Unicode tag characters.
+- Single-line sanitizers collapse newlines and line/paragraph separators in pointers, notices, and errors to prevent forged lines.
+- Framed output wraps note content in `<untrusted-note ...>...</untrusted-note>` and escapes embedded `<untrusted-note` / `</untrusted-note` tags inside untrusted text.
+- Quotes containing `<untrusted-note` or `</untrusted-note` are rejected as self-output evidence so Passdown output cannot launder claims back into new notes.
+- Input and output bounds:
+  - Hook payload limit: `1 MiB` (`DEFAULT_MAX_HOOK_BYTES`)
+  - Note file limit: `1 MiB` (`MAX_NOTE_BYTES`)
+  - MCP JSON-RPC message limit: `1 MiB` (`DEFAULT_MAX_MCP_BYTES`)
+  - MCP tool reply limit: `16 KiB` (`MAX_MCP_REPLY_BYTES`)
+  - Guard TOML limit: `256 KiB` (`MAX_GUARD_BYTES`)
+  - `AGENTS.md` limit: `2 MiB` (`MAX_AGENTS_MD_BYTES`), max `10` index entries (`MAX_INDEX_ENTRIES`)
+  - Local source read limit during truth checks: `16 MiB` (`MAX_SOURCE_BYTES`)
+- `passdown open` produces self-contained HTML with escaped text, no external URLs, and no browser launch.
+
+## Offline guarantee verification
+
+- `scripts/check_no_network.sh` performs three checks in CI:
+  1. **Static regex scan:** rejects forbidden networking and subprocess identifiers in `src/`.
+  2. **AST Clippy check:** runs `cargo clippy --locked --lib --bins --all-features -- -D clippy::disallowed_types -D clippy::disallowed_methods` with `CLIPPY_CONF_DIR` set to `scripts/no-network-clippy/` so aliased or multi-line imports of `std::net::*`, `std::os::unix::net::*`, and `std::process::Command` are rejected in library and binary code without blocking `std::process::Command` in integration tests.
+  3. **Runtime check:** runs `passdown self-test --format json` inside an isolated network namespace (`unshare -Urn`, or passwordless `sudo -n unshare -n` on runners that allow it) to confirm `self-test` works without a network. This does not cover `hook` or `mcp`, and cannot by itself detect swallowed socket errors. When neither namespace tool is available, the script fails if `PASSDOWN_REQUIRE_NETNS=1` and otherwise prints an explicit warning on stderr rather than claiming isolation silently.
+- Dependency policy is enforced with `cargo deny check` (allowlisted licenses, no yanked crates, no wildcards, crates.io registry only).
+
+## Threat model
+
+### In scope
+
+- Poisoned documents, external pages, and hook payloads attempting prompt injection or wrapper breakout.
+- Careless edits and stale or expired notes misleading later agents.
+- Accidental leaks of secrets or personal details into notes, reasons, logs, or shared Git directories.
+- Malformed, oversized, duplicate-key, or non-UTF-8 hook inputs trying to hang or break agent sessions.
+- Path traversal, symlinks escaping repository roots, and corrupted state/tombstone files (fail-closed in guards and layered merge).
+
+### Out of scope
+
+- A compromised local OS user account with direct read/write access to the user's data directory or repository.
+- Access control over team-shared notes stored in Git: shared notes are plain text visible to every reader of the repository. Only share notes whose sources every current and future reader can already access.
+- Guarantees that a newly authored note is factually true at write time; truth checking detects drift against quoted sources after creation, and `passdown wrong` hides inaccurate notes until replaced.

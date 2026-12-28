@@ -1,0 +1,5 @@
+# CI passes: cargo clippy --all-targets --all-features -- -D warnings -W clippy::pedantic
+# Silence a pedantic lint only with a reason on the line, and prefer fixing the cause.
+# Offline disallowed-types/disallowed-methods rules live in
+# scripts/no-network-clippy/clippy.toml (run via CLIPPY_CONF_DIR on --lib --bins
+# in scripts/check_no_network.sh) so integration tests can spawn `passdown`.

@@ -1,0 +1,279 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # Manual dispatches build and upload artifacts only; releases publish strictly on v* tag pushes.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  prepare:
+    name: Resolve and validate release version
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Determine version and validate tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_PATH: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          cargo_ver="$(python3 -c '
+          import pathlib, tomllib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          print(data["package"]["version"])
+          ')"
+          if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_PATH" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            version="${tag#v}"
+            if [[ "$version" != "$cargo_ver" ]]; then
+              echo "error: tag $tag (version $version) does not match Cargo.toml version $cargo_ver" >&2
+              exit 1
+            fi
+          else
+            version="$cargo_ver"
+            tag="v${version}"
+          fi
+          if [[ -z "$version" || "$version" =~ [^A-Za-z0-9._-] ]]; then
+            echo "error: invalid release version: $version" >&2
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=$version tag=$tag"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_name: passdown
+            run_self_test: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_name: passdown
+            run_self_test: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+            bin_name: passdown
+            run_self_test: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive_ext: tar.gz
+            bin_name: passdown
+            run_self_test: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+            bin_name: passdown.exe
+            run_self_test: true
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive_ext: zip
+            bin_name: passdown.exe
+            run_self_test: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET"
+        shell: bash
+
+      - name: Run self-test (Unix)
+        if: matrix.run_self_test && runner.os != 'Windows'
+        env:
+          BIN_PATH: target/${{ matrix.target }}/release/${{ matrix.bin_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$("$BIN_PATH" self-test --format json)"
+          SELF_TEST_JSON="$out" python3 - <<'PY'
+          import json, os
+          data = json.loads(os.environ["SELF_TEST_JSON"])
+          assert data.get("passed") is True, data
+          assert data.get("failed_count") == 0, data
+          assert data.get("isolated") is True, data
+          assert data.get("temp_dir_cleaned") is True, data
+          passed_count = data.get("passed_count")
+          total = len(data.get("checks", []))
+          print(f"self-test ok: {passed_count}/{total}")
+          PY
+
+      - name: Run self-test (Windows)
+        if: matrix.run_self_test && runner.os == 'Windows'
+        env:
+          BIN_PATH: target\${{ matrix.target }}\release\${{ matrix.bin_name }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $raw = & $env:BIN_PATH self-test --format json
+          if ($LASTEXITCODE -ne 0) { throw "self-test exited with $LASTEXITCODE" }
+          $data = ($raw -join "`n") | ConvertFrom-Json
+          if ($data.passed -ne $true -or $data.failed_count -ne 0 -or $data.isolated -ne $true -or $data.temp_dir_cleaned -ne $true) {
+            throw "Unexpected self-test report: $($raw -join "`n")"
+          }
+          Write-Output "self-test ok: $($data.passed_count)/$($data.checks.Count)"
+
+      - name: Package archive and SHA-256 (Unix)
+        if: runner.os != 'Windows'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="passdown-v${VERSION}-${TARGET}.tar.gz"
+          stage="target/release-stage-${TARGET}"
+          rm -rf -- "$stage" dist
+          mkdir -p -- "$stage" dist
+          cp -- "target/${TARGET}/release/${BIN_NAME}" "${stage}/${BIN_NAME}"
+          chmod 0755 "${stage}/${BIN_NAME}"
+          cp -- LICENSE README.md "${stage}/"
+          tar -czf "dist/${archive}" -C "$stage" "$BIN_NAME" LICENSE README.md
+          if command -v sha256sum >/dev/null 2>&1; then
+            digest="$(sha256sum "dist/${archive}" | awk '{ print tolower($1) }')"
+          else
+            digest="$(shasum -a 256 "dist/${archive}" | awk '{ print tolower($1) }')"
+          fi
+          printf '%s  %s\n' "$digest" "$archive" > "dist/${archive}.sha256"
+          (cd dist && (sha256sum -c "${archive}.sha256" || shasum -a 256 -c "${archive}.sha256"))
+
+      - name: Package archive and SHA-256 (Windows)
+        if: runner.os == 'Windows'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = "passdown-v$($env:VERSION)-$($env:TARGET).zip"
+          $stage = Join-Path "target" "release-stage-$($env:TARGET)"
+          if (Test-Path -Path $stage) { Remove-Item -Path $stage -Recurse -Force }
+          if (Test-Path -Path "dist") { Remove-Item -Path "dist" -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          Copy-Item -Path (Join-Path "target\$($env:TARGET)\release" $env:BIN_NAME) -Destination (Join-Path $stage $env:BIN_NAME) -Force
+          Copy-Item -Path "LICENSE" -Destination (Join-Path $stage "LICENSE") -Force
+          Copy-Item -Path "README.md" -Destination (Join-Path $stage "README.md") -Force
+          $archivePath = Join-Path "dist" $archive
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archivePath -Force
+          $digest = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumPath = Join-Path "dist" "$archive.sha256"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) $checksumPath), "$digest  $archive`n", [System.Text.UTF8Encoding]::new($false))
+          $checkDigest = ((Get-Content -Path $checksumPath -TotalCount 1).Trim() -split '\s+')[0].ToLowerInvariant()
+          if ($checkDigest -ne $digest) { throw "Checksum self-verification failed for $archive" }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  check:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Run repository checks
+        env:
+          PASSDOWN_REQUIRE_NETNS: "1"
+        run: ./scripts/check
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, check, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify artifact count and SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          archives=(passdown-v*.tar.gz passdown-v*.zip)
+          checksums=(passdown-v*.sha256)
+          if [[ "${#archives[@]}" -ne 6 || "${#checksums[@]}" -ne 6 ]]; then
+            echo "error: expected 6 archives and 6 checksums, got ${#archives[@]} archives and ${#checksums[@]} checksums" >&2
+            ls -la
+            exit 1
+          fi
+          for f in "${checksums[@]}"; do
+            sha256sum -c "$f"
+          done
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_args=("$TAG" --repo "$REPO" --verify-tag --generate-notes)
+          if [[ "$VERSION" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
+          gh release create "${release_args[@]}" dist/*

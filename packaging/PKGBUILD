@@ -1,0 +1,43 @@
+# Maintainer: Passdown Maintainers
+# Placeholder PKGBUILD template for the Passdown 0.1 release (Arch Linux / Omarchy).
+# Replace the placeholder source tarball URL and sha256sums before publishing 0.1.
+
+pkgname=passdown
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Pass what one coding agent learns to the next'
+arch=('x86_64' 'aarch64')
+url='https://github.com/mattpjohnston/passdown'
+license=('Apache-2.0')
+depends=('gcc-libs')
+makedepends=('cargo')
+# Placeholder URL and checksum (64 zeros fail closed until replaced) for the 0.1 tagged release.
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  cargo test --locked --workspace
+  ./target/release/passdown self-test --format plain
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 target/release/passdown "${pkgdir}/usr/bin/passdown"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 integrations/skill/SKILL.md "${pkgdir}/usr/share/doc/${pkgname}/SKILL.md"
+  install -Dm644 docs/INSTALL-AGENTS.md "${pkgdir}/usr/share/doc/${pkgname}/INSTALL-AGENTS.md"
+  install -Dm644 docs/DATA-SECURITY.md "${pkgdir}/usr/share/doc/${pkgname}/DATA-SECURITY.md"
+  install -Dm644 docs/AGENT-SUPPORT.md "${pkgdir}/usr/share/doc/${pkgname}/AGENT-SUPPORT.md"
+}
