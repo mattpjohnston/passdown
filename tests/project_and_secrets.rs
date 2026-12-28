@@ -1971,7 +1971,10 @@ fn check_new_scanner_benign_controls() {
     assert!(scan_text("body", &nested_secret)
         .iter()
         .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret));
+    check_memo_reuse_nested_secret_controls();
+}
 
+fn check_memo_reuse_nested_secret_controls() {
     // Nested unclosed/closed calls with trailing placeholder must not suppress inner secret.
     let inner = ["MockValue", "9876"].concat();
     for sample in [
@@ -2002,4 +2005,21 @@ fn check_new_scanner_benign_controls() {
             .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret),
         "missed budget-adjacent secret in {budget_repro:?}: {budget_hits:?}"
     );
+
+    // Internal `}` inside unclosed call/object must not allow outer memo reuse to hide secret.
+    let leaked = ["hunter2", "Real99"].concat();
+    for sample in [
+        format!("password=f(password={leaked}}}::x"),
+        format!("password=f(password={leaked}}}-example"),
+        format!("password=f({{password={leaked}}}::x"),
+        format!("password=f({{password:{leaked}}}.example"),
+    ] {
+        let hits = scan_text("body", &sample);
+        assert!(
+            hits.iter()
+                .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret),
+            "missed inner secret before `}}` in {sample:?}: {hits:?}"
+        );
+        assert_no_raw_secret_leaked(&hits, &[&leaked]);
+    }
 }

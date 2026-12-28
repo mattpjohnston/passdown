@@ -1163,9 +1163,15 @@ fn prev_token_allows_jsx(prev: Option<&Token>) -> bool {
     }
 }
 
-fn skip_generic_string_literal(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+fn skip_generic_string_literal(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    limit: usize,
+) -> Option<usize> {
     let mut i = start + 1;
-    while let Some(&b) = bytes.get(i) {
+    while i < limit {
+        let &b = bytes.get(i)?;
         if b == b'\n' || b == b'\r' {
             return None;
         }
@@ -1190,21 +1196,21 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
     if !first.is_ascii_uppercase() {
         return false;
     }
+    let limit = lt_pos
+        .saturating_add(TS_GENERIC_ARROW_MAX_BYTES)
+        .min(bytes.len());
     let (mut angle_depth, mut brace_depth) = (1usize, 0usize);
     let mut has_ts_syntax = false;
     let mut i = lt_pos + 1;
-    while let Some(&b) = bytes.get(i) {
-        if i.saturating_sub(lt_pos) > TS_GENERIC_ARROW_MAX_BYTES {
+    while i < limit {
+        let Some(&b) = bytes.get(i) else {
             return false;
-        }
-        if b == b'`' || (brace_depth == 0 && b == b';') {
-            return false;
-        }
-        if brace_depth == 0 && matches!(b, b'\n' | b'\r') {
+        };
+        if b == b'`' || (brace_depth == 0 && matches!(b, b';' | b'\n' | b'\r')) {
             return false;
         }
         if matches!(b, b'"' | b'\'') {
-            let Some(next) = skip_generic_string_literal(bytes, i, b) else {
+            let Some(next) = skip_generic_string_literal(bytes, i, b, limit) else {
                 return false;
             };
             i = next;
@@ -1231,7 +1237,9 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
                 angle_depth = angle_depth.saturating_sub(1);
                 if angle_depth == 0 {
                     let mut after = i + 1;
-                    while matches!(bytes.get(after), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                    while after < limit
+                        && matches!(bytes.get(after), Some(b' ' | b'\t' | b'\n' | b'\r'))
+                    {
                         after += 1;
                     }
                     if bytes.get(after) != Some(&b'(') {
@@ -1242,19 +1250,19 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
                     }
                     let mut p_depth = 0usize;
                     let mut j = after;
-                    while let Some(&pb) = bytes.get(j) {
-                        if matches!(pb, b'\n' | b'\r')
-                            || j.saturating_sub(lt_pos) > TS_GENERIC_ARROW_MAX_BYTES
-                        {
+                    while j < limit {
+                        let Some(&pb) = bytes.get(j) else {
                             break;
-                        }
+                        };
                         if pb == b'(' {
                             p_depth += 1;
                         } else if pb == b')' {
                             p_depth = p_depth.saturating_sub(1);
                             if p_depth == 0 {
                                 let mut tail = j + 1;
-                                while matches!(bytes.get(tail), Some(b' ' | b'\t')) {
+                                while tail < limit
+                                    && matches!(bytes.get(tail), Some(b' ' | b'\t' | b'\n' | b'\r'))
+                                {
                                     tail += 1;
                                 }
                                 return bytes.get(tail..tail + 2) == Some(b"=>")

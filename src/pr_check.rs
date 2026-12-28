@@ -478,17 +478,22 @@ impl DiffParserCtx {
         }
     }
 
+    fn reject_unmatched_minus(&self) -> Result<(), PrCheckError> {
+        if self.state.kind != SectionKind::Combined && self.state.pending_minus_raw.is_some() {
+            return Err(PrCheckError::MalformedDiff(
+                "unexpected --- header without matching +++ header".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn finalize_section(&mut self) -> Result<(), PrCheckError> {
         if self.in_hunk() {
             return Err(PrCheckError::MalformedDiff(
                 "truncated diff hunk: unexpected end of section".to_owned(),
             ));
         }
-        if self.state.kind != SectionKind::Combined && self.state.pending_minus_raw.is_some() {
-            return Err(PrCheckError::MalformedDiff(
-                "unexpected --- header without matching +++ header".to_owned(),
-            ));
-        }
+        self.reject_unmatched_minus()?;
         ensure_ambiguous_resolved(self.state.pending_ambiguous.as_ref())?;
         self.flush_hunk();
         self.resolve_pending_git_header()?;
@@ -657,29 +662,27 @@ impl DiffParserCtx {
         if self.state.phase == SectionPhase::AfterPlus || self.state.saw_any_hunk {
             self.finalize_section()?;
             self.state.reset(SectionKind::Plain);
-        } else if self
-            .state
-            .pending_git
-            .as_ref()
-            .is_some_and(|p| p.raw.is_some())
-        {
-            self.resolve_pending_git_header()?;
-            if self.state.rename_from.is_some() && !self.matches_rename_from(&decoded) {
-                self.finalize_section()?;
-                self.state.reset(SectionKind::Plain);
-            }
-        } else if self.state.rename_to.is_some() {
-            if !self.matches_rename_from(&decoded) {
-                self.finalize_section()?;
-                self.state.reset(SectionKind::Plain);
-            }
         } else {
-            if self.state.kind != SectionKind::Combined && self.state.pending_minus_raw.is_some() {
-                return Err(PrCheckError::MalformedDiff(
-                    "unexpected --- header without matching +++ header".to_owned(),
-                ));
+            self.reject_unmatched_minus()?;
+            if self
+                .state
+                .pending_git
+                .as_ref()
+                .is_some_and(|p| p.raw.is_some())
+            {
+                self.resolve_pending_git_header()?;
+                if self.state.rename_from.is_some() && !self.matches_rename_from(&decoded) {
+                    self.finalize_section()?;
+                    self.state.reset(SectionKind::Plain);
+                }
+            } else if self.state.rename_to.is_some() {
+                if !self.matches_rename_from(&decoded) {
+                    self.finalize_section()?;
+                    self.state.reset(SectionKind::Plain);
+                }
+            } else {
+                self.flush_pending_minus()?;
             }
-            self.flush_pending_minus()?;
         }
         self.state.pending_minus_raw = Some(decoded);
         Ok(())
@@ -753,6 +756,7 @@ impl DiffParserCtx {
     }
 
     fn handle_binary_files_summary(&mut self, rest: &str) -> Result<(), PrCheckError> {
+        self.reject_unmatched_minus()?;
         self.flush_hunk();
         self.resolve_pending_git_header()?;
         if self.state.git_dest.explicit().is_some() && !binary_rest_matches_pair(rest, &self.state)
@@ -774,6 +778,7 @@ impl DiffParserCtx {
     }
 
     fn handle_bare_binary_differ(&mut self) -> Result<(), PrCheckError> {
+        self.reject_unmatched_minus()?;
         self.flush_hunk();
         self.resolve_pending_git_header()?;
         if self.mode == DiffParseMode::GuardInspection {
@@ -797,6 +802,7 @@ impl DiffParserCtx {
     }
 
     fn handle_git_binary_patch(&mut self) -> Result<(), PrCheckError> {
+        self.reject_unmatched_minus()?;
         self.flush_hunk();
         self.resolve_pending_git_header()?;
         self.state.phase = SectionPhase::InBinaryPatch;
@@ -819,6 +825,11 @@ impl DiffParserCtx {
 
     fn handle_hunk_header_line(&mut self, line: &str) -> Result<bool, PrCheckError> {
         if let Some((parent_counts, new_count)) = parse_combined_hunk_header(line) {
+            if self.state.combined_path.is_none() && self.state.phase != SectionPhase::AfterPlus {
+                return Err(PrCheckError::MalformedDiff(
+                    "missing file header before combined diff hunk".to_owned(),
+                ));
+            }
             self.resolve_pending_git_header()?;
             self.flush_pending_minus()?;
             ensure_ambiguous_resolved(self.state.pending_ambiguous.as_ref())?;
@@ -839,6 +850,11 @@ impl DiffParserCtx {
             if self.state.pending_minus_raw.is_some() {
                 return Err(PrCheckError::MalformedDiff(
                     "missing +++ header before diff hunk".to_owned(),
+                ));
+            }
+            if self.state.phase != SectionPhase::AfterPlus {
+                return Err(PrCheckError::MalformedDiff(
+                    "missing file header before diff hunk".to_owned(),
                 ));
             }
             self.resolve_pending_git_header()?;

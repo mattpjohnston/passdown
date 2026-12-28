@@ -3561,6 +3561,11 @@ fn tsx_generic_arrows_and_js_keyword_quotes_stay_accurate() -> Result<(), Box<dy
             "const label = <Label data-extends=\"a\">(eval(x))</Label>;",
             false,
         ),
+        (
+            "src/l.tsx",
+            "const f = <T = string>(\n  x: T\n) => eval(x);",
+            true,
+        ),
     ] {
         let lines: Vec<&str> = added.lines().collect();
         let diff = single_file_diff(path, &[], &lines);

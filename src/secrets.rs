@@ -960,6 +960,13 @@ fn scan_key_value_secrets(field: &str, text: &str, hits: &mut Vec<(usize, Findin
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnquotedScanEnd {
+    Normal,
+    BudgetParen,
+    BudgetQuote,
+}
+
 #[derive(Default)]
 struct UnquotedSpanMemo {
     span_start: usize,
@@ -968,6 +975,8 @@ struct UnquotedSpanMemo {
     last_digit: Option<usize>,
     last_dcolon: Option<usize>,
     last_delim: Option<usize>,
+    last_internal_close_brace: Option<usize>,
+    truncated_by_budget: bool,
     last_placeholder_start: Option<usize>,
     mask_tail_start: usize,
     same_tail_start: usize,
@@ -982,16 +991,26 @@ impl UnquotedSpanMemo {
         if bytes.get(start) == Some(&b'#') {
             return false;
         }
+        // When the outer scan stopped at `(` or `)` past `CALL_SCAN_MAX_BYTES`,
+        // only reuse for starts that are also more than `CALL_SCAN_MAX_BYTES` away.
+        if self.truncated_by_budget && self.span_end.saturating_sub(start) <= CALL_SCAN_MAX_BYTES {
+            return false;
+        }
+        // Any `}` before the span's own terminator (including inside unclosed parens
+        // for mode 0) can end a fresh scan earlier than the outer span.
+        if self.last_internal_close_brace.is_some_and(|p| p >= start) {
+            return false;
+        }
         // Any delimiter or paren at or after `start` can terminate or reshape the
-        // rescan from `start` differently from the outer span. `}` is isolated by
-        // indexing one memo slot per `brace_mode` (0 = plain, 1 = `${`, 2 = `{{`).
+        // rescan from `start` differently from the outer span.
         self.last_delim.is_none_or(|p| p < start)
     }
 
-    fn record(&mut self, start: usize, end: usize, text: &str) {
+    fn record(&mut self, start: usize, end: usize, text: &str, mode: u8, truncated: bool) {
         let bytes = text.as_bytes();
         self.span_start = start;
         self.span_end = end;
+        self.truncated_by_budget = truncated;
         let mut trimmed_end = end;
         while trimmed_end > start
             && bytes
@@ -1002,6 +1021,15 @@ impl UnquotedSpanMemo {
         }
         self.trimmed_end = trimmed_end;
         let span = bytes.get(start..end).unwrap_or(&[]);
+        let internal_end = match mode {
+            1 if span.ends_with(b"}") => span.len().saturating_sub(1),
+            2 if span.ends_with(b"}}") => span.len().saturating_sub(2),
+            _ => span.len(),
+        };
+        self.last_internal_close_brace = span
+            .get(..internal_end)
+            .and_then(|s| s.iter().rposition(|&b| b == b'}'))
+            .map(|p| start + p);
         self.last_digit = span.iter().rposition(u8::is_ascii_digit).map(|p| start + p);
         self.last_dcolon = span.windows(2).rposition(|w| w == b"::").map(|p| start + p);
         self.last_delim = span
@@ -2518,7 +2546,8 @@ fn extract_assignment_value<'a>(
         return None;
     }
 
-    let mode_idx = usize::from(brace_mode_at(bytes, start));
+    let mode = brace_mode_at(bytes, start);
+    let mode_idx = usize::from(mode);
     if let Some(slot) = memo.unquoted_memos.get(mode_idx) {
         if slot.can_reuse(start, bytes) {
             let end = slot.span_end;
@@ -2528,13 +2557,19 @@ fn extract_assignment_value<'a>(
             return Some((text.get(start..end)?, false, end));
         }
     }
-    let (end, truncated_by_budget) = scan_unquoted_assignment_end(bytes, start);
+    let (end, scan_end) = scan_unquoted_assignment_end(bytes, start);
     if end == start {
         return None;
     }
-    if !truncated_by_budget {
+    if scan_end != UnquotedScanEnd::BudgetQuote {
         if let Some(slot) = memo.unquoted_memos.get_mut(mode_idx) {
-            slot.record(start, end, text);
+            slot.record(
+                start,
+                end,
+                text,
+                mode,
+                scan_end == UnquotedScanEnd::BudgetParen,
+            );
         }
     }
     let value = text.get(start..end)?;
@@ -2543,11 +2578,11 @@ fn extract_assignment_value<'a>(
 
 const CALL_SCAN_MAX_BYTES: usize = 160;
 
-fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> (usize, bool) {
+fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> (usize, UnquotedScanEnd) {
     let mut end = start;
     let mut paren_depth = 0usize;
     let mut in_inner_quote: Option<u8> = None;
-    let mut truncated_by_budget = false;
+    let mut scan_end = UnquotedScanEnd::Normal;
     let brace_mode = brace_mode_at(bytes, start);
     while let Some(&b) = bytes.get(end) {
         if let Some(q) = in_inner_quote {
@@ -2555,7 +2590,7 @@ fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> (usize, bool) {
                 break;
             }
             if end.saturating_sub(start) > CALL_SCAN_MAX_BYTES {
-                truncated_by_budget = true;
+                scan_end = UnquotedScanEnd::BudgetQuote;
                 break;
             }
             if b == b'\\' {
@@ -2575,7 +2610,7 @@ fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> (usize, bool) {
             continue;
         }
         if !within_call_budget && matches!(b, b'(' | b')') {
-            truncated_by_budget = true;
+            scan_end = UnquotedScanEnd::BudgetParen;
             break;
         }
         if within_call_budget && b == b'(' {
@@ -2611,7 +2646,7 @@ fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> (usize, bool) {
         }
         end += 1;
     }
-    (end, truncated_by_budget)
+    (end, scan_end)
 }
 
 fn consume_call_subscripts(bytes: &[u8], start: usize, mut pos: usize) -> usize {

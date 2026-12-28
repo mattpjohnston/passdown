@@ -244,12 +244,20 @@ fn secrets_scan_is_linear_on_repeated_token_and_raw_strings() {
     let braced_dollar = format!("{}xxx}}", "password=${".repeat(16_000));
     let braced_double = format!("{}xxx}}}}", "password={{".repeat(16_000));
     let braced_alternating = format!("{}xxx}}", "password=${password=".repeat(8_000));
+    let trailing_call_chain = format!("{}xxx()", "password=".repeat(4_096));
+    let trailing_open_paren = format!("{}(", "password=xxx&".repeat(4_000));
+    let trailing_close_paren = format!("{})", "password=xxx&".repeat(4_000));
+    let braced_open_paren = format!("{}xxx(", "password=${".repeat(4_000));
     for (label, sample) in [
         ("balanced_single", &balanced_single),
         ("balanced_repeated", &balanced_repeated),
         ("braced_dollar", &braced_dollar),
         ("braced_double", &braced_double),
         ("braced_alternating", &braced_alternating),
+        ("trailing_call_chain", &trailing_call_chain),
+        ("trailing_open_paren", &trailing_open_paren),
+        ("trailing_close_paren", &trailing_close_paren),
+        ("braced_open_paren", &braced_open_paren),
     ] {
         let t0 = Instant::now();
         let _ = scan_text("body", sample);
