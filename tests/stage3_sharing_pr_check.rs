@@ -2496,6 +2496,11 @@ copy to src/docs w/new.rs
         "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n@@ -5,1 +5,1 @@\n-x\n+y\n",
         "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n@@ -5,1 +5,1 @@\n-x\n",
         "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n stray\n",
+        "--- a/f\n+++ b/f\n@@ -1 +1\n-old\n+new\n",
+        "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n+++ extra\n",
+        "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n--- extra\n",
+        "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n--- extra\n--- second\n",
+        "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n-- \n+extra\n",
     ] {
         let err = parse_unified_diff(malformed)
             .err()
@@ -2505,6 +2510,10 @@ copy to src/docs w/new.rs
             "expected MalformedDiff for {malformed:?}, got {err:?}"
         );
     }
+    assert_eq!(
+        parse_unified_diff("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n-- \n2.47.0\n")?,
+        vec!["f"]
+    );
     Ok(())
 }
 

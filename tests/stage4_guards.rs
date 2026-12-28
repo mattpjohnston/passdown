@@ -3535,6 +3535,16 @@ fn tsx_generic_arrows_and_js_keyword_quotes_stay_accurate() -> Result<(), Box<dy
         ),
         ("src/d.tsx", "const g = () => { return'eval(x)'; };", false),
         ("src/e.tsx", "<p>Don't {eval(x)} can't</p>", true),
+        (
+            "src/f.tsx",
+            "const label = <Label title=\"a,b\">(eval(x))</Label>;",
+            false,
+        ),
+        (
+            "src/g.tsx",
+            "const label = <Label title=\"a extends b\">(eval(x))</Label>;",
+            false,
+        ),
     ] {
         let lines: Vec<&str> = added.lines().collect();
         let diff = single_file_diff(path, &[], &lines);

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -1189,6 +1189,7 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
         return false;
     }
     let (mut angle_depth, mut brace_depth) = (1usize, 0usize);
+    let mut has_ts_syntax = false;
     let mut i = lt_pos + 1;
     while let Some(&b) = bytes.get(i) {
         if matches!(b, b'\n' | b'\r' | b'`' | b';') {
@@ -1200,6 +1201,19 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
             };
             i = next;
             continue;
+        }
+        if brace_depth == 0
+            && (b == b','
+                || (b == b'e'
+                    && bytes.get(i..i + 7) == Some(b"extends")
+                    && bytes
+                        .get(i - 1)
+                        .is_none_or(|&prev| !(prev.is_ascii_alphanumeric() || prev == b'_'))
+                    && bytes
+                        .get(i + 7)
+                        .is_none_or(|&next| !(next.is_ascii_alphanumeric() || next == b'_'))))
+        {
+            has_ts_syntax = true;
         }
         match b {
             b'{' => brace_depth += 1,
@@ -1215,9 +1229,6 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
                     if bytes.get(after) != Some(&b'(') {
                         return false;
                     }
-                    let slice = bytes.get(lt_pos + 1..i).unwrap_or(&[]);
-                    let has_ts_syntax =
-                        slice.windows(7).any(|w| w == b"extends") || slice.contains(&b',');
                     if has_ts_syntax {
                         return true;
                     }
@@ -2667,16 +2678,13 @@ fn evaluate_guard(
                         hunk_findings.push(finding);
                     }
                 }
+                let mut seen_hunk: BTreeSet<(usize, &'static str)> = BTreeSet::new();
                 for finding in hunk_findings {
+                    seen_hunk.insert((finding.line, finding.match_kind));
                     findings.push(finding);
                 }
                 for finding in moved {
-                    let dup = findings.iter().any(|existing| {
-                        existing.path == finding.path
-                            && existing.line == finding.line
-                            && existing.match_kind == finding.match_kind
-                    });
-                    if !dup {
+                    if seen_hunk.insert((finding.line, finding.match_kind)) {
                         findings.push(finding);
                     }
                 }

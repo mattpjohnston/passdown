@@ -484,6 +484,11 @@ impl DiffParserCtx {
                 "truncated diff hunk: unexpected end of section".to_owned(),
             ));
         }
+        if self.state.kind == SectionKind::Plain && self.state.pending_minus_raw.is_some() {
+            return Err(PrCheckError::MalformedDiff(
+                "unexpected --- header without matching +++ header".to_owned(),
+            ));
+        }
         ensure_ambiguous_resolved(self.state.pending_ambiguous.as_ref())?;
         self.flush_hunk();
         self.resolve_pending_git_header()?;
@@ -669,6 +674,11 @@ impl DiffParserCtx {
                 self.state.reset(SectionKind::Plain);
             }
         } else {
+            if self.state.kind != SectionKind::Combined && self.state.pending_minus_raw.is_some() {
+                return Err(PrCheckError::MalformedDiff(
+                    "unexpected --- header without matching +++ header".to_owned(),
+                ));
+            }
             self.flush_pending_minus()?;
         }
         self.state.pending_minus_raw = Some(decoded);
@@ -676,6 +686,11 @@ impl DiffParserCtx {
     }
 
     fn handle_plus_header(&mut self, rest: &str) -> Result<(), PrCheckError> {
+        if self.state.pending_minus_raw.is_none() && self.state.saw_any_hunk {
+            return Err(PrCheckError::MalformedDiff(
+                "unexpected +++ header without preceding --- header".to_owned(),
+            ));
+        }
         self.flush_hunk();
         self.resolve_pending_git_header()?;
         let raw_target = rest.split('\t').next().unwrap_or(rest).trim();
@@ -855,6 +870,11 @@ impl DiffParserCtx {
         if self.handle_hunk_header_line(line)? {
             return Ok(());
         }
+        if line.starts_with("@@") {
+            return Err(PrCheckError::MalformedDiff(
+                "malformed hunk header".to_owned(),
+            ));
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             return self.handle_diff_git(rest);
         }
@@ -898,7 +918,10 @@ impl DiffParserCtx {
         if line == "GIT binary patch" {
             return self.handle_git_binary_patch();
         }
+        // Allow git format-patch's `-- ` signature delimiter without clearing `saw_any_hunk`,
+        // so stray hunk lines after `-- ` remain rejected.
         if self.state.saw_any_hunk
+            && line != "-- "
             && (line.starts_with('+')
                 || line.starts_with('-')
                 || line.starts_with(' ')

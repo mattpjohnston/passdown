@@ -223,6 +223,20 @@ fn secrets_scan_is_linear_on_repeated_token_and_raw_strings() {
         );
     }
 
+    // Quoted placeholder chain must stay linear (trailing quote must not bust memo reuse).
+    let quoted_chain = format!("\"{}xxx\"", "password=".repeat(2_048));
+    let t0 = Instant::now();
+    let quoted_hits = scan_text("body", &quoted_chain);
+    let quoted_dt = t0.elapsed();
+    assert!(
+        quoted_hits.is_empty(),
+        "expected quoted placeholder chain to be clean: {quoted_hits:?}"
+    );
+    assert!(
+        quoted_dt <= std::time::Duration::from_secs(2),
+        "quadratic blowup on quoted_chain: {quoted_dt:?}"
+    );
+
     // Balanced nested `a(` + placeholder + `)` must also stay linear (no O(n^2) close-paren rescan).
     let balanced_single = format!("password={}xxx{}", "a(".repeat(4_000), ")".repeat(4_000));
     let balanced_repeated = format!("{}xxx{}", "password=a(".repeat(4_000), ")".repeat(4_000));

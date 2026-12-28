@@ -981,11 +981,7 @@ fn in_span(span: (usize, usize), pos: usize) -> bool {
 }
 
 fn is_unquoted_reuse_breaker(b: u8) -> bool {
-    b.is_ascii_whitespace()
-        || matches!(
-            b,
-            b',' | b';' | b')' | b']' | b'}' | b'(' | b'"' | b'\'' | b'#'
-        )
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'}' | b'(')
 }
 
 fn brace_mode_at(bytes: &[u8], start: usize) -> u8 {
@@ -997,12 +993,16 @@ fn brace_mode_at(bytes: &[u8], start: usize) -> u8 {
 }
 
 impl KvScanMemo {
-    fn can_reuse_unquoted(&self, start: usize) -> bool {
+    fn can_reuse_unquoted(&self, start: usize, bytes: &[u8]) -> bool {
         if start < self.unquoted_span_start || start >= self.unquoted_span_end {
             return false;
         }
-        // Any delimiter, quote, paren, brace closer, or `#` at or after `start`
-        // can terminate or reshape the rescan from `start` differently from the outer span.
+        // `#` only terminates an unquoted span when it appears at `start`.
+        if bytes.get(start) == Some(&b'#') {
+            return false;
+        }
+        // Any delimiter, paren, or brace closer at or after `start` can terminate
+        // or reshape the rescan from `start` differently from the outer span.
         self.unquoted_last_delim.is_none_or(|p| p < start)
     }
 
@@ -2507,7 +2507,7 @@ fn extract_assignment_value<'a>(
         return None;
     }
 
-    if memo.can_reuse_unquoted(start) {
+    if memo.can_reuse_unquoted(start, bytes) {
         let end = memo.unquoted_span_end;
         if end == start {
             return None;
