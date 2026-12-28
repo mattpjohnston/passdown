@@ -1,0 +1,1044 @@
+use super::{
+    current_unix_secs, current_utc_date, io_err, log_event_best_effort, next_arg_inline,
+    next_checked_arg_inline, parse_date_arg, parse_plain_json_format, read_text_file_bounded,
+    reject_inline_value, require_project, resolve_data_root, resolve_repo_dir, split_flag_inline,
+    store_err, usage_err, write_stdout, CliError, CliResult, Parsed, StatusFormat,
+};
+use crate::print_subcommand_help;
+use passdown::handover::{
+    render_agents_index_plain, render_handover_plain, run_agents_index as exec_agents_index,
+    run_handover as exec_handover, AgentsIndexMode, AgentsIndexOutcome, AgentsIndexRequest,
+    HandoverAction, HandoverError, HandoverOutcome, HandoverRequest,
+};
+use passdown::note::{CalendarDate, NoteId};
+use passdown::pr_check::{
+    evaluate_pr_check, parse_unified_diff, render_pr_check_json, render_pr_check_plain,
+    validate_changed_path, MAX_DIFF_BYTES,
+};
+use passdown::project::{discover_repo, load_project};
+use passdown::read_bounded;
+use passdown::sanitize::{sanitize_single_line_capped, sanitize_text};
+use passdown::share::{
+    build_review_report, dismiss_review_note, execute_share, prepare_share, ReviewReport,
+    ShareOutcome, ShareRequest,
+};
+use passdown::store::{
+    extra_notes_dirs, load_extra_notes_dir, EventEntry, EventKind, EventLog, NoteStore, StoreError,
+};
+use serde_json::json;
+use std::fmt::Write as _;
+use std::io::{self};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+// ---------------------------------------------------------------------------
+// 7. passdown review / passdown share / passdown pr-check
+// ---------------------------------------------------------------------------
+
+struct ReviewArgs {
+    repo: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    dismiss: Option<NoteId>,
+    today: Option<CalendarDate>,
+    format: StatusFormat,
+}
+
+pub(crate) fn run_review(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(parsed) = parse_review_args(args)? else {
+        return print_subcommand_help("review");
+    };
+    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
+    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
+    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
+
+    if let Some(dismiss_id) = &parsed.dismiss {
+        let store = NoteStore::new(paths.notes_dir.clone(), paths.state_dir.clone());
+        let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
+        let exists = store
+            .load_by_id_layered(dismiss_id, &extra_dirs)
+            .map_err(|e| store_err(&e))?
+            .is_some();
+        if !exists {
+            return Err(usage_err(
+                StoreError::NoteNotFound(dismiss_id.as_str().to_owned()).to_string(),
+            ));
+        }
+        let (already_dismissed, updated_ids) =
+            dismiss_review_note(&paths, dismiss_id).map_err(|err| usage_err(err.to_string()))?;
+        return match parsed.format {
+            StatusFormat::Json => {
+                let payload = json!({
+                    "dismissed": dismiss_id.as_str(),
+                    "already_dismissed": already_dismissed,
+                    "dismissed_review_ids": updated_ids,
+                });
+                write_stdout(&format!("{payload}\n"))
+            }
+            StatusFormat::Plain => {
+                let msg = if already_dismissed {
+                    format!("Note {dismiss_id} was already dismissed from review.\n")
+                } else {
+                    format!("Dismissed note {dismiss_id} from review.\n")
+                };
+                write_stdout(&msg)
+            }
+        };
+    }
+
+    let today = match parsed.today {
+        Some(date) => date,
+        None => current_utc_date()?,
+    };
+    let store = NoteStore::new(paths.notes_dir, paths.state_dir);
+    let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
+    let load_report = store
+        .load_all_layered(&extra_dirs)
+        .map_err(|err| (ExitCode::from(1), err.to_string()))?;
+    let already_shared_ids = store
+        .active_team_note_ids(&extra_dirs)
+        .map_err(|err| (ExitCode::from(1), err.to_string()))?;
+    let report = build_review_report(
+        &load_report.notes,
+        &load_report.corrupt,
+        &cfg.dismissed_review_ids,
+        &already_shared_ids,
+        &repo.worktree_root,
+        today,
+    );
+
+    match parsed.format {
+        StatusFormat::Json => {
+            let output = serde_json::to_string(&report).map_err(|err| {
+                (
+                    ExitCode::from(1),
+                    format!("failed to serialize review report: {err}"),
+                )
+            })?;
+            write_stdout(&format!("{output}\n"))
+        }
+        StatusFormat::Plain => write_stdout(&render_plain_review(&report)),
+    }
+}
+
+fn render_plain_review(report: &ReviewReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Shareable private notes: {}", report.shareable.len());
+    for item in &report.shareable {
+        let _ = writeln!(
+            out,
+            "- {} ({}, {}, target={})",
+            item.id,
+            item.label,
+            item.evidence,
+            item.target_kind.as_str()
+        );
+        if !item.pointers.is_empty() {
+            let _ = writeln!(out, "  Where to look: {}", item.pointers.join(", "));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "Notes needing attention: {}",
+        report.needs_attention.len()
+    );
+    for item in &report.needs_attention {
+        let _ = writeln!(out, "- {} ({}) [{}]", item.id, item.label, item.verdict);
+        for reason in &item.reasons {
+            let _ = writeln!(out, "  Reason: {reason}");
+        }
+    }
+    if report.dismissed_count > 0 {
+        let _ = writeln!(out, "Dismissed from review: {}", report.dismissed_count);
+    }
+    if report.corrupt_count > 0 {
+        let _ = writeln!(out, "Corrupt note files: {}", report.corrupt_count);
+        for item in &report.corrupt_files {
+            let _ = writeln!(out, "- {}: {}", item.file_name, item.error);
+        }
+        out.push_str("Run `passdown status` for details.\n");
+    }
+    out
+}
+
+fn parse_review_args(args: &[String]) -> CliResult<Parsed<ReviewArgs>> {
+    let mut parsed = ReviewArgs {
+        repo: None,
+        data_dir: None,
+        dismiss: None,
+        today: None,
+        format: StatusFormat::Plain,
+    };
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let (flag, inline) = split_flag_inline(arg);
+        match flag {
+            "--help" | "-h" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Parsed::Help);
+            }
+            "--repo" => {
+                parsed.repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args, &mut i, inline, "--repo", false,
+                )?));
+            }
+            "--data-dir" => {
+                parsed.data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--data-dir",
+                    false,
+                )?));
+            }
+            "--dismiss" => {
+                let raw = next_checked_arg_inline(args, &mut i, inline, "--dismiss", false)?;
+                parsed.dismiss =
+                    Some(NoteId::parse(raw).map_err(|err| usage_err(err.to_string()))?);
+            }
+            "--today" => {
+                parsed.today = Some(parse_date_arg(next_checked_arg_inline(
+                    args, &mut i, inline, "--today", false,
+                )?)?);
+            }
+            "--format" => {
+                parsed.format = parse_plain_json_format(
+                    next_checked_arg_inline(args, &mut i, inline, "--format", false)?,
+                    "review",
+                )?;
+            }
+            other => {
+                return Err(usage_err(format!(
+                    "unknown argument {other:?} for `passdown review`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(Parsed::Value(parsed))
+}
+
+struct ShareArgs {
+    id: Option<NoteId>,
+    repo: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    external_repo: Option<PathBuf>,
+    confirm: Option<String>,
+    dry_run: bool,
+    allow_personal: bool,
+    allow_expired: bool,
+}
+
+pub(crate) fn run_share(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(parsed) = parse_share_args(args)? else {
+        return print_subcommand_help("share");
+    };
+    let id = parsed
+        .id
+        .ok_or_else(|| usage_err("usage: passdown share <id> [options]"))?;
+    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
+    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
+    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let today = current_utc_date()?;
+
+    let store = NoteStore::new(paths.notes_dir.clone(), paths.state_dir.clone());
+    let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
+    let note = store
+        .load_by_id_layered(&id, &extra_dirs)
+        .map_err(|e| store_err(&e))?
+        .ok_or_else(|| usage_err(StoreError::NoteNotFound(id.as_str().to_owned()).to_string()))?;
+
+    let plan = prepare_share(&ShareRequest {
+        note: &note,
+        repo_root: &repo.worktree_root,
+        external_repo_arg: parsed.external_repo.as_deref(),
+        configured_external_dir: cfg.external_notes_dir.as_deref(),
+        allow_personal: parsed.allow_personal,
+        today,
+        allow_expired: parsed.allow_expired,
+    })
+    .map_err(|e| share_err(&e))?;
+
+    let outcome = execute_share(
+        plan,
+        &repo.worktree_root,
+        &paths.state_dir,
+        parsed.confirm.as_deref(),
+        parsed.dry_run,
+    )
+    .map_err(|e| share_err(&e))?;
+
+    match outcome {
+        ShareOutcome::Preview(plan) => {
+            let mut out = String::new();
+            let _ = writeln!(out, "Status: preview (nothing written)");
+            let _ = writeln!(out, "ID: {}", plan.note.header.id);
+            let _ = writeln!(
+                out,
+                "Owner: {}",
+                sanitize_single_line_capped(&plan.note.header.owner, 120)
+            );
+            let _ = writeln!(out, "Sharing: team");
+            let _ = writeln!(out, "Target: {}", plan.target_kind.as_str());
+            let _ = writeln!(out, "Destination: {}", plan.destination.display());
+            if let Some(prev_sha) = &plan.replaced_content_sha256 {
+                let _ = writeln!(
+                    out,
+                    "Action: overwrite existing team note (previous sha256: {prev_sha})"
+                );
+            }
+            let _ = writeln!(out, "Digest: {}", plan.digest);
+            if let Some(exp) = plan.note.header.expires {
+                if exp < today {
+                    let _ = writeln!(out, "Warning: sharing expired note (expired on {exp})");
+                }
+            }
+            for warn in &plan.personal_detail_warnings {
+                let _ = writeln!(out, "Warning: personal detail allowed: {warn}");
+            }
+            let _ = writeln!(
+                out,
+                "To approve and write, re-run with: --confirm {}",
+                plan.digest
+            );
+            out.push_str("\n---\n");
+            out.push_str(&sanitize_text(&plan.serialized_content));
+            write_stdout(&out)
+        }
+        ShareOutcome::Shared(plan) => {
+            let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
+            log_event_best_effort(
+                &event_log,
+                EventEntry {
+                    timestamp_unix: current_unix_secs(),
+                    kind: EventKind::Saved,
+                    note_id: Some(plan.note.header.id.as_str().to_owned()),
+                    agent: None,
+                    event: Some("share".to_owned()),
+                    detail: format!("shared {} note to team", plan.target_kind.as_str()),
+                },
+            );
+            let mut out = String::new();
+            let _ = writeln!(out, "Status: shared");
+            let _ = writeln!(out, "ID: {}", plan.note.header.id);
+            let _ = writeln!(out, "Target: {}", plan.target_kind.as_str());
+            let _ = writeln!(out, "Destination: {}", plan.destination.display());
+            if let Some(prev_sha) = &plan.replaced_content_sha256 {
+                let _ = writeln!(
+                    out,
+                    "Action: overwrite existing team note (previous sha256: {prev_sha})"
+                );
+            }
+            let _ = writeln!(out, "Digest: {}", plan.digest);
+            write_stdout(&out)
+        }
+    }
+}
+
+fn share_err(err: &passdown::share::ShareError) -> CliError {
+    match err {
+        passdown::share::ShareError::Destination(msg)
+            if msg.contains("require --external-repo")
+                || msg.contains("only valid for external notes") =>
+        {
+            usage_err(err.to_string())
+        }
+        passdown::share::ShareError::Store(_)
+        | passdown::share::ShareError::Destination(_)
+        | passdown::share::ShareError::Project(_) => io_err(err.to_string()),
+        _ => usage_err(err.to_string()),
+    }
+}
+
+fn parse_share_args(args: &[String]) -> CliResult<Parsed<ShareArgs>> {
+    let mut parsed = ShareArgs {
+        id: None,
+        repo: None,
+        data_dir: None,
+        external_repo: None,
+        confirm: None,
+        dry_run: false,
+        allow_personal: false,
+        allow_expired: false,
+    };
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+    while let Some(arg) = args.get(i) {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if after_double_dash {
+            if parsed.id.is_some() {
+                return Err(usage_err("usage: passdown share <id> [options]"));
+            }
+            parsed.id = Some(NoteId::parse(arg).map_err(|err| usage_err(err.to_string()))?);
+        } else {
+            let (flag, inline) = split_flag_inline(arg);
+            match flag {
+                "--help" | "-h" => {
+                    reject_inline_value(flag, inline)?;
+                    return Ok(Parsed::Help);
+                }
+                "--repo" => {
+                    parsed.repo = Some(PathBuf::from(next_checked_arg_inline(
+                        args, &mut i, inline, "--repo", false,
+                    )?));
+                }
+                "--data-dir" => {
+                    parsed.data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                        args,
+                        &mut i,
+                        inline,
+                        "--data-dir",
+                        false,
+                    )?));
+                }
+                "--external-repo" => {
+                    parsed.external_repo = Some(PathBuf::from(next_checked_arg_inline(
+                        args,
+                        &mut i,
+                        inline,
+                        "--external-repo",
+                        false,
+                    )?));
+                }
+                "--confirm" => {
+                    parsed.confirm =
+                        Some(next_arg_inline(args, &mut i, inline, "--confirm")?.to_owned());
+                }
+                "--dry-run" => {
+                    reject_inline_value(flag, inline)?;
+                    parsed.dry_run = true;
+                }
+                "--allow-personal" => {
+                    reject_inline_value(flag, inline)?;
+                    parsed.allow_personal = true;
+                }
+                "--allow-expired" => {
+                    reject_inline_value(flag, inline)?;
+                    parsed.allow_expired = true;
+                }
+                other if other.starts_with('-') => {
+                    return Err(usage_err(format!(
+                        "unknown option {other:?} for `passdown share`"
+                    )));
+                }
+                other => {
+                    if parsed.id.is_some() {
+                        return Err(usage_err("usage: passdown share <id> [options]"));
+                    }
+                    parsed.id =
+                        Some(NoteId::parse(other).map_err(|err| usage_err(err.to_string()))?);
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(Parsed::Value(parsed))
+}
+
+struct PrCheckArgs {
+    repo: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    notes_dir: Option<PathBuf>,
+    diff: Option<String>,
+    changed_files: Vec<String>,
+    today: Option<CalendarDate>,
+    warn_only: bool,
+    format: StatusFormat,
+}
+
+pub(crate) fn run_pr_check(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(parsed) = parse_pr_check_args(args)? else {
+        return print_subcommand_help("pr-check");
+    };
+    if parsed.diff.is_none() && parsed.changed_files.is_empty() {
+        return Err(usage_err(
+            "provide --diff <path>|- or at least one --changed-file <path>",
+        ));
+    }
+
+    let mut changed_files = Vec::new();
+    if let Some(diff_src) = &parsed.diff {
+        let diff_text = if diff_src == "-" {
+            let bytes = read_bounded(io::stdin().lock(), MAX_DIFF_BYTES)
+                .map_err(|err| usage_err(format!("failed to read diff from stdin: {err}")))?;
+            String::from_utf8(bytes).map_err(|_| usage_err("diff on stdin is not valid UTF-8"))?
+        } else {
+            read_text_file_bounded(Path::new(diff_src), MAX_DIFF_BYTES, "diff file")?
+        };
+        let parsed_paths =
+            parse_unified_diff(&diff_text).map_err(|err| usage_err(err.to_string()))?;
+        changed_files.extend(parsed_paths);
+    }
+    for raw_path in &parsed.changed_files {
+        let clean = validate_changed_path(raw_path).map_err(|err| usage_err(err.to_string()))?;
+        changed_files.push(clean);
+    }
+
+    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
+    let today = match parsed.today {
+        Some(date) => date,
+        None => current_utc_date()?,
+    };
+
+    let (load_report, eval_repo_root) = load_pr_check_notes(&parsed, &repo_dir)?;
+    let report = evaluate_pr_check(
+        &load_report.notes,
+        &load_report.corrupt,
+        changed_files,
+        Some(&eval_repo_root),
+        today,
+        parsed.warn_only,
+    );
+
+    match parsed.format {
+        StatusFormat::Json => {
+            let json_out = render_pr_check_json(&report).map_err(|err| {
+                (
+                    ExitCode::from(1),
+                    format!("failed to serialize pr-check report: {err}"),
+                )
+            })?;
+            write_stdout(&format!("{json_out}\n"))?;
+        }
+        StatusFormat::Plain => {
+            write_stdout(&render_pr_check_plain(&report))?;
+        }
+    }
+
+    if report.should_fail() {
+        return Err((
+            ExitCode::from(1),
+            format!(
+                "{} affected note(s) broken or stale; {} corrupt note file(s)",
+                report.broken_count, report.corrupt_count
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn load_pr_check_notes(
+    parsed: &PrCheckArgs,
+    repo_dir: &Path,
+) -> CliResult<(passdown::store::LoadReport, PathBuf)> {
+    let eval_root = discover_repo(repo_dir)
+        .map_err(|err| usage_err(err.to_string()))?
+        .map_or_else(|| repo_dir.to_path_buf(), |info| info.worktree_root);
+
+    if let Some(notes_dir) = &parsed.notes_dir {
+        if !notes_dir.is_dir() {
+            return Err(usage_err(format!(
+                "--notes-dir does not exist or is not a directory: {}",
+                notes_dir.display()
+            )));
+        }
+        if parsed.data_dir.is_none() {
+            let report = load_extra_notes_dir(notes_dir)
+                .map_err(|err| (ExitCode::from(1), err.to_string()))?;
+            return Ok((report, eval_root));
+        }
+        let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
+        if let Some((repo, cfg, paths)) =
+            load_project(&eval_root, &data_dir).map_err(|err| usage_err(err.to_string()))?
+        {
+            let store = NoteStore::new(paths.notes_dir, paths.state_dir);
+            let mut extra_dirs =
+                extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
+            extra_dirs.push(notes_dir.clone());
+            let report = store
+                .load_all_layered(&extra_dirs)
+                .map_err(|err| (ExitCode::from(1), err.to_string()))?;
+            return Ok((report, repo.worktree_root));
+        }
+        let report =
+            load_extra_notes_dir(notes_dir).map_err(|err| (ExitCode::from(1), err.to_string()))?;
+        return Ok((report, eval_root));
+    }
+
+    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
+    let (repo, cfg, paths) = require_project(&eval_root, &data_dir)?;
+    let store = NoteStore::new(paths.notes_dir, paths.state_dir);
+    let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
+    let report = store
+        .load_all_layered(&extra_dirs)
+        .map_err(|err| (ExitCode::from(1), err.to_string()))?;
+    Ok((report, repo.worktree_root))
+}
+
+fn parse_pr_check_args(args: &[String]) -> CliResult<Parsed<PrCheckArgs>> {
+    let mut parsed = PrCheckArgs {
+        repo: None,
+        data_dir: None,
+        notes_dir: None,
+        diff: None,
+        changed_files: Vec::new(),
+        today: None,
+        warn_only: false,
+        format: StatusFormat::Plain,
+    };
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let (flag, inline) = split_flag_inline(arg);
+        match flag {
+            "--help" | "-h" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Parsed::Help);
+            }
+            "--repo" => {
+                parsed.repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args, &mut i, inline, "--repo", false,
+                )?));
+            }
+            "--data-dir" => {
+                parsed.data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--data-dir",
+                    false,
+                )?));
+            }
+            "--notes-dir" => {
+                parsed.notes_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--notes-dir",
+                    false,
+                )?));
+            }
+            "--diff" => {
+                parsed.diff =
+                    Some(next_checked_arg_inline(args, &mut i, inline, "--diff", true)?.to_owned());
+            }
+            "--changed-file" => parsed.changed_files.push(
+                next_checked_arg_inline(args, &mut i, inline, "--changed-file", false)?.to_owned(),
+            ),
+            "--today" => {
+                parsed.today = Some(parse_date_arg(next_checked_arg_inline(
+                    args, &mut i, inline, "--today", false,
+                )?)?);
+            }
+            "--warn-only" => {
+                reject_inline_value(flag, inline)?;
+                parsed.warn_only = true;
+            }
+            "--format" => {
+                parsed.format = parse_plain_json_format(
+                    next_checked_arg_inline(args, &mut i, inline, "--format", false)?,
+                    "pr-check",
+                )?;
+            }
+            other => {
+                return Err(usage_err(format!(
+                    "unknown argument {other:?} for `passdown pr-check`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(Parsed::Value(parsed))
+}
+
+// ---------------------------------------------------------------------------
+// 12b. passdown handover & passdown agents-index
+// ---------------------------------------------------------------------------
+
+struct HandoverCliArgs {
+    from: Option<String>,
+    to: Option<String>,
+    archive: bool,
+    repo: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    external_repo: Option<PathBuf>,
+    confirm: Option<String>,
+    dry_run: bool,
+    allow_personal: bool,
+    format: StatusFormat,
+}
+
+pub(crate) fn run_handover(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(parsed) = parse_handover_args(args)? else {
+        return print_subcommand_help("handover");
+    };
+    let from = parsed
+        .from
+        .ok_or_else(|| usage_err("missing required --from <owner>"))?;
+    let action = match (parsed.to, parsed.archive) {
+        (Some(new_owner), false) => HandoverAction::Transfer { new_owner },
+        (None, true) => HandoverAction::Archive,
+        (Some(_), true) => return Err(usage_err("cannot pass both --to and --archive")),
+        (None, false) => {
+            return Err(usage_err("specify either --to <new-owner> or --archive"));
+        }
+    };
+    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
+    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
+    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
+
+    let req = HandoverRequest {
+        paths: &paths,
+        repo_root: &repo.worktree_root,
+        configured_external_dir: cfg.external_notes_dir.as_deref(),
+        external_repo_arg: parsed.external_repo.as_deref(),
+        from_owner: &from,
+        action,
+        confirm: parsed.confirm.as_deref(),
+        dry_run: parsed.dry_run,
+        allow_personal: parsed.allow_personal,
+    };
+    let outcome = exec_handover(&req).map_err(|err| handover_cli_err(&err))?;
+    let (report, exit_err) = match outcome {
+        HandoverOutcome::Complete(r) => (r, None),
+        HandoverOutcome::Incomplete(r) => {
+            let count = r.corrupt_files.len();
+            (
+                r,
+                Some((
+                    ExitCode::from(1),
+                    format!(
+                        "handover inventory incomplete: {count} corrupt file(s); nothing was changed"
+                    ),
+                )),
+            )
+        }
+        HandoverOutcome::Partial(r) => {
+            let msg = format_partial_handover_stderr(&r);
+            (r, Some((ExitCode::from(1), msg)))
+        }
+    };
+    let logged_items = handover_logged_items(&report);
+    if !logged_items.is_empty() {
+        let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
+        for item in logged_items {
+            let kind = if report.action == "archive" {
+                EventKind::Withdrawn
+            } else {
+                EventKind::Saved
+            };
+            log_event_best_effort(
+                &event_log,
+                EventEntry {
+                    timestamp_unix: current_unix_secs(),
+                    kind,
+                    note_id: Some(item.id.clone()),
+                    agent: None,
+                    event: Some("handover".to_owned()),
+                    detail: format!("handover {}", report.action),
+                },
+            );
+        }
+    }
+    match parsed.format {
+        StatusFormat::Plain => write_stdout(&render_handover_plain(&report))?,
+        StatusFormat::Json => {
+            let text = serde_json::to_string(&report)
+                .map_err(|err| (ExitCode::from(1), format!("json error: {err}")))?;
+            write_stdout(&format!("{text}\n"))?;
+        }
+    }
+    if let Some(err) = exit_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn handover_logged_items(
+    report: &passdown::handover::HandoverReport,
+) -> Vec<&passdown::handover::HandoverItem> {
+    match report.status.as_str() {
+        "applied" => report.notes.iter().collect(),
+        "partial" => report.written_notes.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn format_partial_handover_stderr(report: &passdown::handover::HandoverReport) -> String {
+    let written = report.written_notes.len();
+    let skipped = report.rollback_skipped_notes.len();
+    let unwritten = report.unwritten_notes.len();
+    if skipped > 0 {
+        format!(
+            "handover partially applied: {written} written, {skipped} rollback skipped, {unwritten} unwritten"
+        )
+    } else {
+        format!("handover partially applied: {written} written, {unwritten} unwritten")
+    }
+}
+
+fn handover_cli_err(err: &HandoverError) -> CliError {
+    match err {
+        HandoverError::Usage(_)
+        | HandoverError::SecretBlocked(_)
+        | HandoverError::PersonalDetailBlocked(_) => usage_err(err.to_string()),
+        HandoverError::DigestMismatch { .. }
+        | HandoverError::UnsafePath(_)
+        | HandoverError::MalformedMarkers(_)
+        | HandoverError::Store(_) => io_err(err.to_string()),
+    }
+}
+
+fn parse_handover_args(args: &[String]) -> CliResult<Parsed<HandoverCliArgs>> {
+    let mut parsed = HandoverCliArgs {
+        from: None,
+        to: None,
+        archive: false,
+        repo: None,
+        data_dir: None,
+        external_repo: None,
+        confirm: None,
+        dry_run: false,
+        allow_personal: false,
+        format: StatusFormat::Plain,
+    };
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let (flag, inline) = split_flag_inline(arg);
+        match flag {
+            "--help" | "-h" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Parsed::Help);
+            }
+            "--from" => {
+                parsed.from = Some(
+                    next_checked_arg_inline(args, &mut i, inline, "--from", false)?.to_owned(),
+                );
+            }
+            "--to" => {
+                parsed.to =
+                    Some(next_checked_arg_inline(args, &mut i, inline, "--to", false)?.to_owned());
+            }
+            "--archive" => {
+                reject_inline_value(flag, inline)?;
+                parsed.archive = true;
+            }
+            "--repo" => {
+                parsed.repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args, &mut i, inline, "--repo", false,
+                )?));
+            }
+            "--data-dir" => {
+                parsed.data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--data-dir",
+                    false,
+                )?));
+            }
+            "--external-repo" => {
+                parsed.external_repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--external-repo",
+                    false,
+                )?));
+            }
+            "--confirm" => {
+                parsed.confirm =
+                    Some(next_arg_inline(args, &mut i, inline, "--confirm")?.to_owned());
+            }
+            "--dry-run" => {
+                reject_inline_value(flag, inline)?;
+                parsed.dry_run = true;
+            }
+            "--allow-personal" => {
+                reject_inline_value(flag, inline)?;
+                parsed.allow_personal = true;
+            }
+            "--format" => {
+                parsed.format = parse_plain_json_format(
+                    next_checked_arg_inline(args, &mut i, inline, "--format", false)?,
+                    "handover",
+                )?;
+            }
+            other => {
+                return Err(usage_err(format!(
+                    "unknown argument {other:?} for `passdown handover`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(Parsed::Value(parsed))
+}
+
+struct AgentsIndexCliArgs {
+    repo: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    external_repo: Option<PathBuf>,
+    write: bool,
+    check: bool,
+    format: StatusFormat,
+}
+
+pub(crate) fn run_agents_index(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(parsed) = parse_agents_index_args(args)? else {
+        return print_subcommand_help("agents-index");
+    };
+    let mode = match (parsed.write, parsed.check) {
+        (true, true) => return Err(usage_err("cannot pass both --write and --check")),
+        (true, false) => AgentsIndexMode::Write,
+        (false, true) => AgentsIndexMode::Check,
+        (false, false) => AgentsIndexMode::Preview,
+    };
+    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
+    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
+    let (repo, cfg, _paths) = require_project(&repo_dir, &data_dir)?;
+
+    let req = AgentsIndexRequest {
+        repo_root: &repo.worktree_root,
+        configured_external_dir: cfg.external_notes_dir.as_deref(),
+        external_repo_arg: parsed.external_repo.as_deref(),
+        mode,
+    };
+    let outcome = exec_agents_index(&req).map_err(|err| handover_cli_err(&err))?;
+    let (report, exit_err) = match outcome {
+        AgentsIndexOutcome::Ok(r) => (r, None),
+        AgentsIndexOutcome::Drift(r) => (
+            r,
+            Some((
+                ExitCode::from(1),
+                "AGENTS.md how index is out of date".to_owned(),
+            )),
+        ),
+        AgentsIndexOutcome::Incomplete(r) => {
+            let count = r.corrupt_files.len();
+            (
+                r,
+                Some((
+                    ExitCode::from(1),
+                    format!("cannot build agents index: {count} corrupt file(s)"),
+                )),
+            )
+        }
+    };
+    match parsed.format {
+        StatusFormat::Plain => write_stdout(&render_agents_index_plain(&report))?,
+        StatusFormat::Json => {
+            let text = serde_json::to_string(&report)
+                .map_err(|err| (ExitCode::from(1), format!("json error: {err}")))?;
+            write_stdout(&format!("{text}\n"))?;
+        }
+    }
+    if let Some(err) = exit_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn parse_agents_index_args(args: &[String]) -> CliResult<Parsed<AgentsIndexCliArgs>> {
+    let mut parsed = AgentsIndexCliArgs {
+        repo: None,
+        data_dir: None,
+        external_repo: None,
+        write: false,
+        check: false,
+        format: StatusFormat::Plain,
+    };
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let (flag, inline) = split_flag_inline(arg);
+        match flag {
+            "--help" | "-h" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Parsed::Help);
+            }
+            "--repo" => {
+                parsed.repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args, &mut i, inline, "--repo", false,
+                )?));
+            }
+            "--data-dir" => {
+                parsed.data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--data-dir",
+                    false,
+                )?));
+            }
+            "--external-repo" => {
+                parsed.external_repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--external-repo",
+                    false,
+                )?));
+            }
+            "--write" => {
+                reject_inline_value(flag, inline)?;
+                parsed.write = true;
+            }
+            "--check" => {
+                reject_inline_value(flag, inline)?;
+                parsed.check = true;
+            }
+            "--format" => {
+                parsed.format = parse_plain_json_format(
+                    next_checked_arg_inline(args, &mut i, inline, "--format", false)?,
+                    "agents-index",
+                )?;
+            }
+            other => {
+                return Err(usage_err(format!(
+                    "unknown argument {other:?} for `passdown agents-index`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(Parsed::Value(parsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use passdown::handover::{HandoverItem, HandoverReport, NoteLayer};
+
+    #[test]
+    fn partial_handover_excludes_rollback_skipped_from_events_and_stderr_written() {
+        let mk = |layer: NoteLayer, id: &str| HandoverItem {
+            layer,
+            id: id.to_owned(),
+            label: "why".to_owned(),
+            status: "active".to_owned(),
+            relative_path: format!("notes/{id}.md"),
+            file_sha256: "deadbeef01234567".to_owned(),
+            new_status: "active".to_owned(),
+        };
+        let skipped = mk(NoteLayer::Private, "n0");
+        let written = mk(NoteLayer::Repo, "n1");
+        let unwritten = mk(NoteLayer::External, "n2");
+        let report = HandoverReport {
+            status: "partial".to_owned(),
+            action: "transfer".to_owned(),
+            from: "alice".to_owned(),
+            to: Some("bob".to_owned()),
+            layers_scanned: vec![NoteLayer::Private, NoteLayer::Repo, NoteLayer::External],
+            matched_count: 3,
+            updated_count: 1,
+            digest: Some("abcd".to_owned()),
+            notes: vec![skipped.clone(), written.clone(), unwritten.clone()],
+            corrupt_files: Vec::new(),
+            written_notes: vec![written],
+            rollback_skipped_notes: vec![skipped],
+            unwritten_notes: vec![unwritten],
+            partial_error: Some("partial".to_owned()),
+        };
+        assert_eq!(
+            format_partial_handover_stderr(&report),
+            "handover partially applied: 1 written, 1 rollback skipped, 1 unwritten"
+        );
+        let logged: Vec<&str> = handover_logged_items(&report)
+            .into_iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(logged, vec!["n1"]);
+    }
+}
