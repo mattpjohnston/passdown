@@ -18,7 +18,7 @@ use passdown::project::{
     load_project, normalize_remote_url, normalize_remote_url_with_base, parse_mounts_is_network,
     project_paths, resolve_data_dir_with_env, ProjectError,
 };
-use passdown::secrets::{scan_note, scan_text, Severity};
+use passdown::secrets::{sanitize_or_redact_secret, scan_note, scan_text, Severity};
 use passdown::section::sha256_normalized;
 
 fn collect_tree(root: &Path) -> Result<BTreeSet<PathBuf>, Box<dyn Error>> {
@@ -1761,5 +1761,265 @@ fn scan_text_catches_obfuscated_tokens_and_generic_annotated_defaults() {
             findings.is_empty(),
             "unexpected false positive on {benign:?}: {findings:?}"
         );
+    }
+}
+
+#[test]
+fn scan_text_catches_cli_flags_non_bearer_auth_and_new_token_gaps() {
+    let pw = ["hunter2", "Hunter2"].concat();
+    let api_val = ["TokVal", "998877"].concat();
+    let cli_sec = ["CliSec", "998877"].concat();
+    let tok_val = ["tok", "1234567890"].concat();
+
+    // P1 #3: CLI flags (both `=` and space-separated).
+    for (sample, secret) in [
+        (format!("mysql --password={pw}"), pw.as_str()),
+        (format!("cli --api-key={api_val}"), api_val.as_str()),
+        (format!("cli --client-secret={cli_sec}"), cli_sec.as_str()),
+        (format!("cli --token={tok_val}"), tok_val.as_str()),
+        (format!("mysql --password {pw} -h db.test"), pw.as_str()),
+        (format!("cli --api-key {api_val}"), api_val.as_str()),
+        (format!("cli --client-secret {cli_sec}"), cli_sec.as_str()),
+        (format!("cli --token {tok_val}"), tok_val.as_str()),
+        ("cli --password \"-Secret1234\"".to_owned(), "-Secret1234"),
+    ] {
+        let findings = scan_text("body", &sample);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret),
+            "missed CLI flag secret in {sample:?}: {findings:?}"
+        );
+        assert_no_raw_secret_leaked(&findings, &[secret]);
+    }
+
+    // P2 #8: Authorization Basic and token headers.
+    check_auth_headers_and_scanner_gaps();
+}
+
+fn check_auth_headers_and_scanner_gaps() {
+    let basic_val = ["dXNlcjpodW50ZXIy", "OTk="].concat();
+    let auth_tok = ["my_live_token_", "1234"].concat();
+    for (sample, rule, secret) in [
+        (
+            format!("Authorization: Basic {basic_val}"),
+            "basic_auth",
+            basic_val.as_str(),
+        ),
+        (
+            format!("Authorization: token {auth_tok}"),
+            "auth_token",
+            auth_tok.as_str(),
+        ),
+        (
+            format!("\"Authorization\": \"Basic {basic_val}\""),
+            "basic_auth",
+            basic_val.as_str(),
+        ),
+    ] {
+        let findings = scan_text("body", &sample);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == rule && f.severity == Severity::Secret),
+            "missed {rule} in {sample:?}: {findings:?}"
+        );
+        assert_no_raw_secret_leaked(&findings, &[secret]);
+    }
+
+    // P3 #18: new prefixes and tightened $, (, example, and # heuristics.
+    check_scanner_gaps();
+    check_new_scanner_benign_controls();
+}
+
+fn check_scanner_gaps() {
+    let glpat = ["glpat-", "A1b2C3d4E5f6G7h8I9j0"].concat();
+    let npm_tok = ["npm_", "A1b2C3d4E5f6G7h8I9j0K1"].concat();
+    let hf_tok = ["hf_", "A1b2C3d4E5f6G7h8I9j0K1"].concat();
+    let xapp_tok = ["xapp-", "1-A1b2C3-9876543210"].concat();
+    for (sample, rule, secret) in [
+        (glpat.clone(), "gitlab_token", glpat.as_str()),
+        (npm_tok.clone(), "npm_token", npm_tok.as_str()),
+        (hf_tok.clone(), "huggingface_token", hf_tok.as_str()),
+        (xapp_tok.clone(), "slack_token", xapp_tok.as_str()),
+        (
+            "password=$uperSecret1".to_owned(),
+            "key_value_secret",
+            "$uperSecret1",
+        ),
+        (
+            "password=$Str0ng!Pass".to_owned(),
+            "key_value_secret",
+            "$Str0ng!Pass",
+        ),
+        (
+            "password=$2b$12$abcdefghijklmnopqrstuv".to_owned(),
+            "key_value_secret",
+            "$2b$12$abcdefghijklmnopqrstuv",
+        ),
+        (
+            "password=my(secret)123".to_owned(),
+            "key_value_secret",
+            "my(secret)123",
+        ),
+        (
+            "password=abc(def123".to_owned(),
+            "key_value_secret",
+            "abc(def123",
+        ),
+        (
+            "password=p@ss(word)".to_owned(),
+            "key_value_secret",
+            "p@ss(word)",
+        ),
+        (
+            "password=mypass(1234)".to_owned(),
+            "key_value_secret",
+            "mypass(1234)",
+        ),
+        (
+            "password=exampleP@ss99!".to_owned(),
+            "key_value_secret",
+            "exampleP@ss99!",
+        ),
+        (
+            "password=MyRealExample99".to_owned(),
+            "key_value_secret",
+            "MyRealExample99",
+        ),
+        (
+            "password=hunter#2SecretPass".to_owned(),
+            "key_value_secret",
+            "hunter#2SecretPass",
+        ),
+        (
+            "password=ab#cd123456".to_owned(),
+            "key_value_secret",
+            "ab#cd123456",
+        ),
+    ] {
+        let findings = scan_text("body", &sample);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == rule && f.severity == Severity::Secret),
+            "missed {rule} in {sample:?}: {findings:?}"
+        );
+        assert_no_raw_secret_leaked(&findings, &[secret]);
+    }
+}
+
+fn check_new_scanner_benign_controls() {
+    for benign in [
+        "mysql --password $DB_PASS",
+        "cli --api-key ${API_KEY}",
+        "cli --client-secret <client-secret>",
+        "cli --token changeme123",
+        "cli --token --verbose",
+        "mysql --password -h db.test",
+        "pass --password environment variable when connecting",
+        "Authorization: Basic $BASIC_AUTH",
+        "Authorization: Basic <base64>",
+        "Authorization: token $API_TOKEN",
+        "Authorization: token <token>",
+        "Authorization: tokenize abcdefghij",
+        "glpat-xxxxxxxxxxxxxxxxxxxx",
+        "npm_xxxxxxxxxxxxxxxxxxxx",
+        "hf_xxxxxxxxxxxxxxxxxxxx",
+        "xapp-xxxxxxxxxxxxxxxxxxxx",
+        "password=# comment only",
+        "password=example_password",
+        "password=example_token_value",
+        "password=$API_TOKEN",
+        "password=${DB_PASSWORD}",
+        "password=load_key()",
+        "password=os.getenv(\"DB_PASSWORD\", None)",
+        "password=os.getenv(\"DB_PASSWORD\", default=None)",
+        "password = get_secret(\"db/password\", timeout=30)",
+        "password = get_secret(name=\"db/password\")",
+        "password = get_secret(\"db\")[\"password\"]",
+        "password = getpass.getpass(prompt=\"Password: \")",
+        "const password = getSecret({ name: \"db\" });",
+        "password = hash(password + salt)",
+        "password = input(\"Enter password: \")",
+        "api_key = os.getenv(\"API_KEY\", \"\")",
+        "password = get_secret(\"db\", \"prod\")",
+        "ACCESS_TOKEN=$(gcloud auth print-access-token)",
+        "cli --password \"$(pass show database)\"",
+        "cli --password=\"$(pass show database)\"",
+        "password=$db_password",
+        "password=$dbpassword",
+        "Authorization: Bearer $access_token",
+        "Authorization: Basic authentication is disabled.",
+        "Authorization: token expiration is handled elsewhere.",
+        "Authorization: token required for every call",
+        "Use --password interactively.",
+        "Never pass --password directly; use the keychain",
+        "Install xapp-status-applet.",
+        "apt install xapp-symbolic-icons",
+    ] {
+        let findings = scan_text("body", benign);
+        assert!(
+            findings.is_empty(),
+            "unexpected false positive on {benign:?}: {findings:?}"
+        );
+    }
+    let nested_secret = format!(
+        "secret=Foo::bar(password={})::baz",
+        ["hunter2", "Real99"].concat()
+    );
+    assert!(scan_text("body", &nested_secret)
+        .iter()
+        .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret));
+    check_memo_reuse_nested_secret_controls();
+}
+
+fn check_memo_reuse_nested_secret_controls() {
+    // Nested unclosed/closed calls with trailing placeholder must not suppress inner secret.
+    let inner = ["MockValue", "9876"].concat();
+    for sample in [
+        format!("password=load(password={inner}, other=xxx,\n)"),
+        format!("password=load(password={inner}, other=xxx)"),
+        format!("password=load(password={inner} other=xxx"),
+    ] {
+        let findings = scan_text("body", &sample);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret),
+            "missed nested secret in {sample:?}: {findings:?}"
+        );
+        assert_no_raw_secret_leaked(&findings, &[&inner]);
+        assert_eq!(
+            sanitize_or_redact_secret("body", &sample, 200, "[redacted]"),
+            "[redacted]"
+        );
+    }
+
+    // Budget-truncated outer scan must not hide a later `mypass(1234)` via memo reuse.
+    let budget_repro = format!("x?password=xxx{}&password=mypass(1234)", "a".repeat(155));
+    let budget_hits = scan_text("body", &budget_repro);
+    assert!(
+        budget_hits
+            .iter()
+            .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret),
+        "missed budget-adjacent secret in {budget_repro:?}: {budget_hits:?}"
+    );
+
+    // Internal `}` inside unclosed call/object must not allow outer memo reuse to hide secret.
+    let leaked = ["hunter2", "Real99"].concat();
+    for sample in [
+        format!("password=f(password={leaked}}}::x"),
+        format!("password=f(password={leaked}}}-example"),
+        format!("password=f({{password={leaked}}}::x"),
+        format!("password=f({{password:{leaked}}}.example"),
+    ] {
+        let hits = scan_text("body", &sample);
+        assert!(
+            hits.iter()
+                .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret),
+            "missed inner secret before `}}` in {sample:?}: {hits:?}"
+        );
+        assert_no_raw_secret_leaked(&hits, &[&leaked]);
     }
 }

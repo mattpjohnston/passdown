@@ -190,6 +190,7 @@ fn scan_all_rules(clean_field: &str, text: &str, hits: &mut Vec<(usize, Finding)
     scan_pem_private_keys(clean_field, text, hits);
     scan_aws_access_keys(clean_field, text, hits);
     scan_github_tokens(clean_field, text, hits);
+    scan_extra_prefixed_tokens(clean_field, text, hits);
     scan_api_keys(clean_field, text, hits);
     scan_slack_tokens(clean_field, text, hits);
     scan_google_api_keys(clean_field, text, hits);
@@ -355,42 +356,56 @@ fn scan_aws_access_keys(field: &str, text: &str, hits: &mut Vec<(usize, Finding)
     }
 }
 
-fn scan_github_tokens(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>) {
-    let bytes = text.as_bytes();
-    let specs: &[(&str, usize, bool)] = &[
-        ("github_pat_", 20, true),
-        ("ghp_", 20, false),
-        ("gho_", 20, false),
-        ("ghu_", 20, false),
-        ("ghs_", 20, false),
-        ("ghr_", 20, false),
-    ];
+struct TokenPrefixSpec {
+    prefix: &'static str,
+    rule: &'static str,
+    min_len: usize,
+    allow_underscore: bool,
+    allow_hyphen: bool,
+    hyphen_boundary_before: bool,
+}
 
-    for &(prefix, min_len, allow_underscore) in specs {
+fn scan_prefixed_token_specs(
+    field: &str,
+    text: &str,
+    specs: &[TokenPrefixSpec],
+    hits: &mut Vec<(usize, Finding)>,
+) {
+    let bytes = text.as_bytes();
+    for spec in specs {
         let mut search_from = 0usize;
-        while let Some(rel) = text.get(search_from..).and_then(|s| s.find(prefix)) {
+        while let Some(rel) = text.get(search_from..).and_then(|s| s.find(spec.prefix)) {
             let start = search_from + rel;
-            let body_start = start + prefix.len();
-            if is_ident_boundary_before(bytes, start) {
+            let body_start = start + spec.prefix.len();
+            let before_ok = if spec.hyphen_boundary_before {
+                is_hyphen_token_boundary_before(bytes, start)
+            } else {
+                is_ident_boundary_before(bytes, start)
+            };
+            if before_ok {
                 let mut end = body_start;
                 while let Some(&b) = bytes.get(end) {
-                    if b.is_ascii_alphanumeric() || (allow_underscore && b == b'_') {
+                    if b.is_ascii_alphanumeric()
+                        || (spec.allow_underscore && b == b'_')
+                        || (spec.allow_hyphen && b == b'-')
+                    {
                         end += 1;
                     } else {
                         break;
                     }
                 }
-                let body_len = end.saturating_sub(body_start);
-                if body_len >= min_len && is_ident_boundary_after(bytes, end) {
+                if end.saturating_sub(body_start) >= spec.min_len
+                    && is_ident_boundary_after(bytes, end)
+                {
                     if let Some(body) = text.get(body_start..end) {
                         if !is_prefixed_token_placeholder(body) {
                             push_finding(
                                 hits,
                                 start,
                                 field,
-                                "github_token",
+                                spec.rule,
                                 Severity::Secret,
-                                format!("{prefix}[redacted]"),
+                                format!("{}[redacted]", spec.prefix),
                             );
                         }
                     }
@@ -399,6 +414,90 @@ fn scan_github_tokens(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>)
             search_from = body_start;
         }
     }
+}
+
+fn scan_github_tokens(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>) {
+    const SPECS: &[TokenPrefixSpec] = &[
+        TokenPrefixSpec {
+            prefix: "github_pat_",
+            rule: "github_token",
+            min_len: 20,
+            allow_underscore: true,
+            allow_hyphen: false,
+            hyphen_boundary_before: false,
+        },
+        TokenPrefixSpec {
+            prefix: "ghp_",
+            rule: "github_token",
+            min_len: 20,
+            allow_underscore: false,
+            allow_hyphen: false,
+            hyphen_boundary_before: false,
+        },
+        TokenPrefixSpec {
+            prefix: "gho_",
+            rule: "github_token",
+            min_len: 20,
+            allow_underscore: false,
+            allow_hyphen: false,
+            hyphen_boundary_before: false,
+        },
+        TokenPrefixSpec {
+            prefix: "ghu_",
+            rule: "github_token",
+            min_len: 20,
+            allow_underscore: false,
+            allow_hyphen: false,
+            hyphen_boundary_before: false,
+        },
+        TokenPrefixSpec {
+            prefix: "ghs_",
+            rule: "github_token",
+            min_len: 20,
+            allow_underscore: false,
+            allow_hyphen: false,
+            hyphen_boundary_before: false,
+        },
+        TokenPrefixSpec {
+            prefix: "ghr_",
+            rule: "github_token",
+            min_len: 20,
+            allow_underscore: false,
+            allow_hyphen: false,
+            hyphen_boundary_before: false,
+        },
+    ];
+    scan_prefixed_token_specs(field, text, SPECS, hits);
+}
+
+fn scan_extra_prefixed_tokens(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>) {
+    const SPECS: &[TokenPrefixSpec] = &[
+        TokenPrefixSpec {
+            prefix: "glpat-",
+            rule: "gitlab_token",
+            min_len: 20,
+            allow_underscore: true,
+            allow_hyphen: true,
+            hyphen_boundary_before: true,
+        },
+        TokenPrefixSpec {
+            prefix: "npm_",
+            rule: "npm_token",
+            min_len: 20,
+            allow_underscore: false,
+            allow_hyphen: false,
+            hyphen_boundary_before: false,
+        },
+        TokenPrefixSpec {
+            prefix: "hf_",
+            rule: "huggingface_token",
+            min_len: 20,
+            allow_underscore: false,
+            allow_hyphen: false,
+            hyphen_boundary_before: false,
+        },
+    ];
+    scan_prefixed_token_specs(field, text, SPECS, hits);
 }
 
 fn scan_api_keys(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>) {
@@ -454,7 +553,7 @@ fn scan_api_keys(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>) {
 
 fn scan_slack_tokens(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>) {
     let bytes = text.as_bytes();
-    let prefixes = ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"];
+    let prefixes = ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "xapp-"];
 
     for prefix in prefixes {
         let mut search_from = 0usize;
@@ -472,7 +571,13 @@ fn scan_slack_tokens(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>) 
                 }
                 if end.saturating_sub(body_start) >= 10 {
                     if let Some(body) = text.get(body_start..end) {
-                        if !is_prefixed_token_placeholder(body) {
+                        let slack_shape_ok = prefix != "xapp-"
+                            || body.split_once('-').is_some_and(|(ver, rest)| {
+                                !ver.is_empty()
+                                    && ver.bytes().all(|b| b.is_ascii_digit())
+                                    && rest.len() >= 8
+                            });
+                        if slack_shape_ok && !is_prefixed_token_placeholder(body) {
                             push_finding(
                                 hits,
                                 start,
@@ -603,25 +708,37 @@ fn scan_bearer_tokens(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>)
             i = skip_hspace(bytes, i + 1);
         }
 
-        if !lower.get(i..).is_some_and(|s| s.starts_with("bearer")) {
+        let schemes: &[(&str, &str, &str)] = &[
+            ("bearer", "bearer_token", "Authorization: Bearer [redacted]"),
+            ("basic", "basic_auth", "Authorization: Basic [redacted]"),
+            ("token", "auth_token", "Authorization: token [redacted]"),
+        ];
+        let matched = schemes
+            .iter()
+            .find(|&&(scheme, _, _)| lower.get(i..).is_some_and(|s| s.starts_with(scheme)));
+        let Some(&(scheme, rule, preview)) = matched else {
             continue;
-        }
-        let bearer_end = i + "bearer".len();
-        let tok_start = skip_hspace(bytes, bearer_end);
-        if tok_start == bearer_end {
+        };
+        let scheme_end = i + scheme.len();
+        let tok_start = skip_hspace(bytes, scheme_end);
+        if tok_start == scheme_end {
             continue;
         }
 
         let tok_end = scan_token_value_end(bytes, tok_start);
+        let scheme_quoted =
+            tok_start > 0 && matches!(bytes.get(i.saturating_sub(1)), Some(b'"' | b'\''));
         if let Some(token) = text.get(tok_start..tok_end) {
-            if token.len() >= 8 && !is_placeholder(token) {
+            let prose =
+                !scheme_quoted && scheme != "bearer" && looks_like_cli_prose(bytes, token, tok_end);
+            if token.len() >= 8 && !prose && !is_placeholder(token) {
                 push_finding(
                     hits,
                     start,
                     field,
-                    "bearer_token",
+                    rule,
                     Severity::Secret,
-                    "Authorization: Bearer [redacted]".to_owned(),
+                    preview.to_owned(),
                 );
             }
         }
@@ -712,6 +829,48 @@ fn scan_url_credentials(field: &str, text: &str, hits: &mut Vec<(usize, Finding)
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KvSep {
+    Eq,
+    Colon,
+    CliSpace,
+}
+
+fn is_cli_long_flag_at(bytes: &[u8], idx: usize) -> bool {
+    idx >= 2
+        && bytes.get(idx - 2..idx) == Some(b"--")
+        && (idx == 2
+            || bytes
+                .get(idx - 3)
+                .is_none_or(|p| !(p.is_ascii_alphanumeric() || *p == b'_' || *p == b'-')))
+}
+
+fn resolve_kv_separator(
+    bytes: &[u8],
+    key_start: usize,
+    key_end: usize,
+    is_cli_long_flag: bool,
+) -> Option<(KvSep, bool, usize)> {
+    if let Some((sep, key_quoted, after_sep)) = parse_key_separator(bytes, key_start, key_end) {
+        let kv_sep = if sep == b'=' { KvSep::Eq } else { KvSep::Colon };
+        return Some((kv_sep, key_quoted, after_sep));
+    }
+    if is_cli_long_flag
+        && bytes
+            .get(key_end)
+            .is_some_and(|next| matches!(*next, b' ' | b'\t'))
+    {
+        let next_tok = skip_hspace(bytes, key_end);
+        if !matches!(
+            bytes.get(next_tok),
+            None | Some(b'\n' | b'\r' | b'-' | b'#')
+        ) {
+            return Some((KvSep::CliSpace, false, next_tok));
+        }
+    }
+    None
+}
+
 fn scan_key_value_secrets(field: &str, text: &str, hits: &mut Vec<(usize, Finding)>) {
     let bytes = text.as_bytes();
     let mut memo = KvScanMemo::default();
@@ -725,7 +884,9 @@ fn scan_key_value_secrets(field: &str, text: &str, hits: &mut Vec<(usize, Findin
             i += 1;
             continue;
         }
+        let is_cli_long_flag = is_cli_long_flag_at(bytes, i);
         if i > 0
+            && !is_cli_long_flag
             && bytes
                 .get(i - 1)
                 .is_some_and(|prev| prev.is_ascii_alphanumeric() || *prev == b'_' || *prev == b'-')
@@ -759,8 +920,8 @@ fn scan_key_value_secrets(field: &str, text: &str, hits: &mut Vec<(usize, Findin
         let Some(key_kind) = classify_secret_key(&normalized_key) else {
             continue;
         };
-
-        let Some((sep, key_quoted, after_sep)) = parse_key_separator(bytes, key_start, key_end)
+        let Some((sep, key_quoted, after_sep)) =
+            resolve_kv_separator(bytes, key_start, key_end, is_cli_long_flag)
         else {
             continue;
         };
@@ -776,17 +937,18 @@ fn scan_key_value_secrets(field: &str, text: &str, hits: &mut Vec<(usize, Findin
         };
         // For typed declarations (`key: Type = <rhs>`), evaluate the RHS directly
         // so short/non-generic types and `GenericToken` rules never mask the literal.
-        if sep == b':' && !key_quoted {
+        if sep == KvSep::Colon && !key_quoted {
             if let Some(rhs_start) = find_typed_assignment_rhs(bytes, orig_val_start) {
                 let eval_start = unwrap_literal_wrapper_rhs(bytes, rhs_start).unwrap_or(rhs_start);
-                if let Some(next_i) = evaluate_kv_candidate(&ctx, b'=', eval_start, &mut memo, hits)
+                if let Some(next_i) =
+                    evaluate_kv_candidate(&ctx, KvSep::Eq, eval_start, &mut memo, hits)
                 {
                     i = next_i;
                 }
                 continue;
             }
         }
-        let wrapped = if sep == b'=' {
+        let wrapped = if sep == KvSep::Eq {
             resolve_wrapped_literal_rhs(bytes, orig_val_start)
         } else {
             orig_val_start
@@ -798,39 +960,171 @@ fn scan_key_value_secrets(field: &str, text: &str, hits: &mut Vec<(usize, Findin
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnquotedScanEnd {
+    Normal,
+    BudgetParen,
+    BudgetQuote,
+}
+
+#[derive(Default)]
+struct UnquotedSpanMemo {
+    span_start: usize,
+    span_end: usize,
+    trimmed_end: usize,
+    last_digit: Option<usize>,
+    last_dcolon: Option<usize>,
+    last_delim: Option<usize>,
+    last_internal_close_brace: Option<usize>,
+    truncated_by_budget: bool,
+    last_placeholder_start: Option<usize>,
+    mask_tail_start: usize,
+    same_tail_start: usize,
+}
+
+impl UnquotedSpanMemo {
+    fn can_reuse(&self, start: usize, bytes: &[u8]) -> bool {
+        if start < self.span_start || start >= self.span_end {
+            return false;
+        }
+        // `#` only terminates an unquoted span when it appears at `start`.
+        if bytes.get(start) == Some(&b'#') {
+            return false;
+        }
+        // When the outer scan stopped at `(` or `)` past `CALL_SCAN_MAX_BYTES`,
+        // only reuse for starts that are also more than `CALL_SCAN_MAX_BYTES` away.
+        if self.truncated_by_budget && self.span_end.saturating_sub(start) <= CALL_SCAN_MAX_BYTES {
+            return false;
+        }
+        // Any `}` before the span's own terminator (including inside unclosed parens
+        // for mode 0) can end a fresh scan earlier than the outer span.
+        if self.last_internal_close_brace.is_some_and(|p| p >= start) {
+            return false;
+        }
+        // Any delimiter or paren at or after `start` can terminate or reshape the
+        // rescan from `start` differently from the outer span.
+        self.last_delim.is_none_or(|p| p < start)
+    }
+
+    fn record(&mut self, start: usize, end: usize, text: &str, mode: u8, truncated: bool) {
+        let bytes = text.as_bytes();
+        self.span_start = start;
+        self.span_end = end;
+        self.truncated_by_budget = truncated;
+        let mut trimmed_end = end;
+        while trimmed_end > start
+            && bytes
+                .get(trimmed_end - 1)
+                .is_some_and(|b| matches!(*b, b'"' | b'\'' | b'`'))
+        {
+            trimmed_end -= 1;
+        }
+        self.trimmed_end = trimmed_end;
+        let span = bytes.get(start..end).unwrap_or(&[]);
+        let internal_end = match mode {
+            1 if span.ends_with(b"}") => span.len().saturating_sub(1),
+            2 if span.ends_with(b"}}") => span.len().saturating_sub(2),
+            _ => span.len(),
+        };
+        self.last_internal_close_brace = span
+            .get(..internal_end)
+            .and_then(|s| s.iter().rposition(|&b| b == b'}'))
+            .map(|p| start + p);
+        self.last_digit = span.iter().rposition(u8::is_ascii_digit).map(|p| start + p);
+        self.last_dcolon = span.windows(2).rposition(|w| w == b"::").map(|p| start + p);
+        self.last_delim = span
+            .iter()
+            .rposition(|&b| is_unquoted_reuse_breaker(b))
+            .map(|p| start + p);
+
+        let trimmed_slice = text.get(start..trimmed_end).unwrap_or("");
+        self.last_placeholder_start =
+            last_placeholder_needle_start(trimmed_slice).map(|rel| start + rel);
+        let mut mask_tail = trimmed_end;
+        let mut same_tail = trimmed_end;
+        let last_char = trimmed_slice.chars().next_back();
+        let mut still_mask = true;
+        let mut still_same = true;
+        for (rel, ch) in trimmed_slice.char_indices().rev() {
+            if still_mask && is_mask_char(ch) {
+                mask_tail = start + rel;
+            } else {
+                still_mask = false;
+            }
+            if still_same && Some(ch) == last_char {
+                same_tail = start + rel;
+            } else {
+                still_same = false;
+            }
+            if !still_mask && !still_same {
+                break;
+            }
+        }
+        self.mask_tail_start = mask_tail;
+        self.same_tail_start = same_tail;
+    }
+
+    fn has_dcolon(&self, start: usize) -> bool {
+        self.last_dcolon.is_some_and(|p| p >= start)
+    }
+
+    fn has_digit(&self, start: usize) -> bool {
+        self.last_digit.is_some_and(|p| p >= start)
+    }
+
+    fn is_placeholder(&self, raw: &str, lit_start: usize, bytes: &[u8]) -> bool {
+        let mut trimmed_start = lit_start;
+        while trimmed_start < self.trimmed_end
+            && bytes
+                .get(trimmed_start)
+                .is_some_and(|b| matches!(*b, b'"' | b'\'' | b'`'))
+        {
+            trimmed_start += 1;
+        }
+        if trimmed_start >= self.trimmed_end {
+            return true;
+        }
+        let Some(trimmed) = raw.get(
+            trimmed_start.saturating_sub(lit_start)..self.trimmed_end.saturating_sub(lit_start),
+        ) else {
+            return is_placeholder(raw);
+        };
+        if is_bracketed_or_env_placeholder(trimmed) {
+            return true;
+        }
+        if self.mask_tail_start <= trimmed_start
+            || self.same_tail_start <= trimmed_start
+            || self
+                .last_placeholder_start
+                .is_some_and(|p| p >= trimmed_start)
+        {
+            return true;
+        }
+        is_exact_placeholder_word(trimmed)
+    }
+}
+
 #[derive(Default)]
 struct KvScanMemo {
     unclosed_raw_span: [(usize, usize); 5],
     unclosed_single_span: [(usize, usize); 3],
     unclosed_triple_span: [(usize, usize); 2],
-    unquoted_span_start: usize,
-    unquoted_span_end: usize,
-    unquoted_last_digit: Option<usize>,
-    unquoted_last_paren: Option<usize>,
-    unquoted_last_dcolon: Option<usize>,
+    unquoted_memos: [UnquotedSpanMemo; 3],
 }
 
 fn in_span(span: (usize, usize), pos: usize) -> bool {
     pos >= span.0 && pos < span.1
 }
 
-impl KvScanMemo {
-    fn record_unquoted(&mut self, start: usize, end: usize, bytes: &[u8]) {
-        self.unquoted_span_start = start;
-        self.unquoted_span_end = end;
-        let span = bytes.get(start..end).unwrap_or(&[]);
-        self.unquoted_last_digit = span.iter().rposition(u8::is_ascii_digit).map(|p| start + p);
-        self.unquoted_last_paren = span.iter().rposition(|&b| b == b'(').map(|p| start + p);
-        self.unquoted_last_dcolon = span.windows(2).rposition(|w| w == b"::").map(|p| start + p);
-    }
+fn is_unquoted_reuse_breaker(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'(')
+}
 
-    fn unquoted_has_code_marker(&self, start: usize) -> bool {
-        self.unquoted_last_paren.is_some_and(|p| p >= start)
-            || self.unquoted_last_dcolon.is_some_and(|p| p >= start)
-    }
-
-    fn unquoted_has_digit(&self, start: usize) -> bool {
-        self.unquoted_last_digit.is_some_and(|p| p >= start)
+fn brace_mode_at(bytes: &[u8], start: usize) -> u8 {
+    match bytes.get(start..start + 2) {
+        Some(b"${") => 1,
+        Some(b"{{") => 2,
+        _ => 0,
     }
 }
 
@@ -846,7 +1140,7 @@ struct KvMatch<'a> {
 
 fn evaluate_kv_candidate(
     ctx: &KvMatch<'_>,
-    sep: u8,
+    sep: KvSep,
     val_start: usize,
     memo: &mut KvScanMemo,
     hits: &mut Vec<(usize, Finding)>,
@@ -854,9 +1148,13 @@ fn evaluate_kv_candidate(
     let (lit_start, raw_hashes, raw_prefix) = parse_literal_prefix(ctx.text.as_bytes(), val_start);
     let (value, is_quoted, next_cursor) =
         extract_assignment_value(ctx.text, lit_start, raw_hashes, raw_prefix, memo)?;
-    let used_unquoted_memo = !is_quoted
-        && lit_start >= memo.unquoted_span_start
-        && next_cursor == memo.unquoted_span_end;
+    let mode_idx = usize::from(brace_mode_at(ctx.text.as_bytes(), lit_start));
+    let used_unquoted_mode = (!is_quoted
+        && memo
+            .unquoted_memos
+            .get(mode_idx)
+            .is_some_and(|slot| lit_start >= slot.span_start && next_cursor == slot.span_end))
+    .then_some(mode_idx);
     let candidate = KvCandidate {
         key_kind: ctx.key_kind,
         sep,
@@ -867,7 +1165,7 @@ fn evaluate_kv_candidate(
         lit_start,
         value,
         next_cursor,
-        used_unquoted_memo,
+        used_unquoted_mode,
     };
     if is_ignored_secret_value(&candidate, memo) {
         return None;
@@ -1305,7 +1603,7 @@ fn is_type_prefix_token(tok: &[u8]) -> bool {
 
 struct KvCandidate<'a> {
     key_kind: SecretKeyKind,
-    sep: u8,
+    sep: KvSep,
     key_quoted: bool,
     is_quoted: bool,
     text: &'a str,
@@ -1313,41 +1611,54 @@ struct KvCandidate<'a> {
     lit_start: usize,
     value: &'a str,
     next_cursor: usize,
-    used_unquoted_memo: bool,
+    used_unquoted_mode: Option<usize>,
 }
 
 fn is_ignored_secret_value(candidate: &KvCandidate<'_>, memo: &KvScanMemo) -> bool {
     if candidate.value.len() < 8 {
         return true;
     }
-    let is_colon_unquoted = candidate.sep == b':' && !candidate.key_quoted && !candidate.is_quoted;
+    let unquoted_slot = candidate
+        .used_unquoted_mode
+        .and_then(|idx| memo.unquoted_memos.get(idx));
+    let is_colon_unquoted =
+        candidate.sep == KvSep::Colon && !candidate.key_quoted && !candidate.is_quoted;
     let in_rejected_bracket_type =
         is_colon_unquoted && has_bracket_type_prefix(candidate.text, candidate.val_start);
     if candidate.key_kind == SecretKeyKind::GenericToken
         && !candidate.is_quoted
         && !in_rejected_bracket_type
     {
-        let has_digit = if candidate.used_unquoted_memo {
-            memo.unquoted_has_digit(candidate.lit_start)
-        } else {
-            candidate.value.bytes().any(|b| b.is_ascii_digit())
+        let has_digit = match unquoted_slot {
+            Some(slot) => slot.has_digit(candidate.lit_start),
+            None => candidate.value.bytes().any(|b| b.is_ascii_digit()),
         };
         if !has_digit {
             return true;
         }
     }
     if !candidate.is_quoted {
-        let has_code_expr = if candidate.used_unquoted_memo {
-            memo.unquoted_has_code_marker(candidate.lit_start)
-                || starts_like_code_expression(candidate.value)
-        } else {
-            looks_like_code_expression(candidate.value)
+        let has_code_expr = match unquoted_slot {
+            Some(slot) => {
+                slot.has_dcolon(candidate.lit_start)
+                    || starts_like_code_expression(candidate.value)
+                    || is_call_like_expression(candidate.value)
+            }
+            None => looks_like_code_expression(candidate.value),
         };
         if has_code_expr {
             return true;
         }
     }
-    if is_placeholder(candidate.value) {
+    let placeholder = match unquoted_slot {
+        Some(slot) => slot.is_placeholder(
+            candidate.value,
+            candidate.lit_start,
+            candidate.text.as_bytes(),
+        ),
+        None => is_placeholder(candidate.value),
+    };
+    if placeholder {
         return true;
     }
     let is_bare_type = is_colon_unquoted
@@ -1357,6 +1668,13 @@ fn is_ignored_secret_value(candidate: &KvCandidate<'_>, memo: &KvScanMemo) -> bo
     }
     if is_colon_unquoted {
         return looks_like_colon_prose(
+            candidate.text.as_bytes(),
+            candidate.value,
+            candidate.next_cursor,
+        );
+    }
+    if candidate.sep == KvSep::CliSpace && !candidate.is_quoted {
+        return looks_like_cli_prose(
             candidate.text.as_bytes(),
             candidate.value,
             candidate.next_cursor,
@@ -2228,26 +2546,150 @@ fn extract_assignment_value<'a>(
         return None;
     }
 
-    if start >= memo.unquoted_span_start && start < memo.unquoted_span_end {
-        let end = memo.unquoted_span_end;
-        if end == start {
-            return None;
+    let mode = brace_mode_at(bytes, start);
+    let mode_idx = usize::from(mode);
+    if let Some(slot) = memo.unquoted_memos.get(mode_idx) {
+        if slot.can_reuse(start, bytes) {
+            let end = slot.span_end;
+            if end == start {
+                return None;
+            }
+            return Some((text.get(start..end)?, false, end));
         }
-        return Some((text.get(start..end)?, false, end));
     }
+    let (end, scan_end) = scan_unquoted_assignment_end(bytes, start);
+    if end == start {
+        return None;
+    }
+    if scan_end != UnquotedScanEnd::BudgetQuote {
+        if let Some(slot) = memo.unquoted_memos.get_mut(mode_idx) {
+            slot.record(
+                start,
+                end,
+                text,
+                mode,
+                scan_end == UnquotedScanEnd::BudgetParen,
+            );
+        }
+    }
+    let value = text.get(start..end)?;
+    Some((value, false, end))
+}
+
+const CALL_SCAN_MAX_BYTES: usize = 160;
+
+fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> (usize, UnquotedScanEnd) {
     let mut end = start;
+    let mut paren_depth = 0usize;
+    let mut in_inner_quote: Option<u8> = None;
+    let mut scan_end = UnquotedScanEnd::Normal;
+    let brace_mode = brace_mode_at(bytes, start);
     while let Some(&b) = bytes.get(end) {
-        if b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'}' | b'#') {
+        if let Some(q) = in_inner_quote {
+            if b == b'\n' || b == b'\r' {
+                break;
+            }
+            if end.saturating_sub(start) > CALL_SCAN_MAX_BYTES {
+                scan_end = UnquotedScanEnd::BudgetQuote;
+                break;
+            }
+            if b == b'\\' {
+                end = (end + 2).min(bytes.len());
+                continue;
+            }
+            if b == q {
+                in_inner_quote = None;
+            }
+            end += 1;
+            continue;
+        }
+        let within_call_budget = end.saturating_sub(start) <= CALL_SCAN_MAX_BYTES;
+        if paren_depth > 0 && matches!(b, b'"' | b'\'') && within_call_budget {
+            in_inner_quote = Some(b);
+            end += 1;
+            continue;
+        }
+        if !within_call_budget && matches!(b, b'(' | b')') {
+            scan_end = UnquotedScanEnd::BudgetParen;
+            break;
+        }
+        if within_call_budget && b == b'(' {
+            paren_depth += 1;
+            end += 1;
+            continue;
+        }
+        if within_call_budget && b == b')' && paren_depth > 0 {
+            paren_depth -= 1;
+            end += 1;
+            if paren_depth == 0 {
+                end = consume_call_subscripts(bytes, start, end);
+            }
+            continue;
+        }
+        if paren_depth > 0 && within_call_budget && !matches!(b, b'\n' | b'\r') {
+            end += 1;
+            continue;
+        }
+        if b == b'}' && brace_mode == 1 {
+            end += 1;
+            break;
+        }
+        if b == b'}' && brace_mode == 2 && bytes.get(end + 1) == Some(&b'}') {
+            end += 2;
+            break;
+        }
+        if b.is_ascii_whitespace()
+            || matches!(b, b',' | b';' | b')' | b']' | b'}')
+            || (b == b'#' && end == start)
+        {
             break;
         }
         end += 1;
     }
-    if end == start {
-        return None;
+    (end, scan_end)
+}
+
+fn consume_call_subscripts(bytes: &[u8], start: usize, mut pos: usize) -> usize {
+    while bytes.get(pos) == Some(&b'[') && pos.saturating_sub(start) <= CALL_SCAN_MAX_BYTES {
+        let mut depth = 1usize;
+        let mut quote: Option<u8> = None;
+        let mut cur = pos + 1;
+        let mut closed = None;
+        while let Some(&b) = bytes.get(cur) {
+            if b == b'\n' || b == b'\r' || cur.saturating_sub(start) > CALL_SCAN_MAX_BYTES {
+                break;
+            }
+            if let Some(q) = quote {
+                if b == b'\\' {
+                    cur = (cur + 2).min(bytes.len());
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                cur += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed = Some(cur + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            cur += 1;
+        }
+        let Some(next) = closed else {
+            break;
+        };
+        pos = next;
     }
-    memo.record_unquoted(start, end, bytes);
-    let value = text.get(start..end)?;
-    Some((value, false, end))
+    pos
 }
 
 fn extract_triple_quoted_value<'a>(
@@ -2418,8 +2860,344 @@ fn starts_like_code_expression(value: &str) -> bool {
         || value.starts_with("this.")
 }
 
+fn is_call_like_expression(value: &str) -> bool {
+    if value.len() > CALL_SCAN_MAX_BYTES {
+        return false;
+    }
+    let mut stack = vec![value];
+    let mut seen = 0usize;
+    while let Some(expr) = stack.pop() {
+        seen += 1;
+        if seen > 8 || expr.len() > CALL_SCAN_MAX_BYTES {
+            return false;
+        }
+        let Some(args) = split_call_args_if_valid(expr) else {
+            return false;
+        };
+        for arg in args {
+            let trimmed = arg.trim();
+            if trimmed.is_empty()
+                || is_quoted_arg(trimmed)
+                || is_ident_or_path_arg(trimmed)
+                || is_object_literal_arg(trimmed)
+            {
+                continue;
+            }
+            if let Some(rhs) = keyword_arg_value(trimmed) {
+                if is_quoted_arg(rhs)
+                    || is_ident_or_path_arg(rhs)
+                    || is_ascii_digits_arg(rhs)
+                    || is_object_literal_arg(rhs)
+                {
+                    continue;
+                }
+                if rhs.contains('(') {
+                    stack.push(rhs);
+                    continue;
+                }
+                return false;
+            }
+            if is_simple_expr_arg(trimmed) {
+                continue;
+            }
+            if trimmed.contains('(') {
+                stack.push(trimmed);
+                continue;
+            }
+            return false;
+        }
+    }
+    true
+}
+
+fn split_call_args_if_valid(expr: &str) -> Option<Vec<&str>> {
+    let bytes = expr.as_bytes();
+    let mut open_idx = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'(' {
+            open_idx = (idx > 0).then_some(idx);
+            break;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'!')) {
+            return None;
+        }
+    }
+    let open = open_idx?;
+    let callee = bytes.get(..open)?;
+    if !callee
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        return None;
+    }
+    let after_open = expr.get(open + 1..)?;
+    if let Some(arg_head) = after_open.as_bytes().strip_prefix(b"process.env") {
+        let _ = arg_head;
+        return Some(Vec::new());
+    }
+    if after_open.starts_with("os.environ")
+        || after_open.starts_with("env.")
+        || after_open.starts_with("config.")
+    {
+        return Some(Vec::new());
+    }
+    let (close_rel, args) = parse_balanced_call_args(after_open)?;
+    let tail = after_open.get(close_rel + 1..)?;
+    is_valid_call_tail(tail).then_some(args)
+}
+
+fn is_valid_call_tail(mut tail: &str) -> bool {
+    while let Some(after_open) = tail.strip_prefix('[') {
+        let Some((inner, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        let key = inner.trim();
+        if !(is_quoted_arg(key) || is_ident_or_path_arg(key) || is_ascii_digits_arg(key)) {
+            return false;
+        }
+        tail = rest;
+    }
+    tail.is_empty() || tail.starts_with('.') || tail == "?" || tail == "!"
+}
+
+fn parse_balanced_call_args(after_open: &str) -> Option<(usize, Vec<&str>)> {
+    let bytes = after_open.as_bytes();
+    let (mut depth, mut brace_depth, mut bracket_depth, mut arg_start) =
+        (1usize, 0usize, 0usize, 0usize);
+    let mut quote: Option<u8> = None;
+    let mut args = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&b) = bytes.get(idx) {
+        if let Some(q) = quote {
+            if b == b'\\' {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.checked_sub(1)?,
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.checked_sub(1)?,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    if brace_depth != 0 || bracket_depth != 0 {
+                        return None;
+                    }
+                    args.push(after_open.get(arg_start..idx)?);
+                    return Some((idx, args));
+                }
+            }
+            b',' if depth == 1 && brace_depth == 0 && bracket_depth == 0 => {
+                args.push(after_open.get(arg_start..idx)?);
+                arg_start = idx + 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn is_ascii_digits_arg(arg: &str) -> bool {
+    !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn keyword_arg_value(arg: &str) -> Option<&str> {
+    let (key, rest) = arg.split_once('=')?;
+    if rest.starts_with(['=', '>']) {
+        return None;
+    }
+    let key = key.trim();
+    let bytes = key.as_bytes();
+    let valid_key = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    valid_key.then(|| rest.trim())
+}
+
+fn is_object_literal_arg(arg: &str) -> bool {
+    let Some(inner) = arg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some(entries) = split_top_level_commas(trimmed) else {
+        return false;
+    };
+    entries.into_iter().all(|entry| {
+        let e = entry.trim();
+        if e.is_empty() || is_ident_or_path_arg(e) {
+            return true;
+        }
+        let Some((k, v)) = split_first_top_level_colon(e) else {
+            return false;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        (is_quoted_arg(k) || is_ident_or_path_arg(k))
+            && (is_quoted_arg(v) || is_ident_or_path_arg(v) || is_ascii_digits_arg(v))
+    })
+}
+
+fn split_top_level_commas(text: &str) -> Option<Vec<&str>> {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut parts = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&b) = bytes.get(idx) {
+        if let Some(q) = quote {
+            if b == b'\\' {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'{' | b'}' | b'[' | b']' | b'(' | b')' => return None,
+            b',' => {
+                parts.push(text.get(start..idx)?);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    parts.push(text.get(start..)?);
+    Some(parts)
+}
+
+fn split_first_top_level_colon(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut idx = 0usize;
+    while let Some(&b) = bytes.get(idx) {
+        if let Some(q) = quote {
+            if b == b'\\' {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b':' => return Some((text.get(..idx)?, text.get(idx + 1..)?)),
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn is_simple_expr_arg(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut op_count = 0usize;
+    let mut idx = 0usize;
+    while let Some(&b) = bytes.get(idx) {
+        if let Some(q) = quote {
+            if b == b'\\' {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+            idx += 1;
+            continue;
+        }
+        let is_spaced_op = matches!(b, b'+' | b'-' | b'*' | b'/')
+            && idx > 0
+            && bytes.get(idx - 1).is_some_and(u8::is_ascii_whitespace)
+            && bytes.get(idx + 1).is_some_and(u8::is_ascii_whitespace);
+        if is_spaced_op {
+            let Some(operand) = arg.get(start..idx).map(str::trim) else {
+                return false;
+            };
+            if !(is_quoted_arg(operand)
+                || is_ident_or_path_arg(operand)
+                || is_ascii_digits_arg(operand))
+            {
+                return false;
+            }
+            op_count += 1;
+            start = idx + 1;
+        }
+        idx += 1;
+    }
+    if op_count == 0 || quote.is_some() {
+        return false;
+    }
+    let Some(last) = arg.get(start..).map(str::trim) else {
+        return false;
+    };
+    is_quoted_arg(last) || is_ident_or_path_arg(last) || is_ascii_digits_arg(last)
+}
+
+fn is_quoted_arg(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    bytes.len() >= 2
+        && ((bytes.starts_with(b"\"") && bytes.ends_with(b"\""))
+            || (bytes.starts_with(b"'") && bytes.ends_with(b"'")))
+}
+
+fn is_ident_or_path_arg(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':'))
+}
+
 fn looks_like_code_expression(value: &str) -> bool {
-    value.contains('(') || value.contains("::") || starts_like_code_expression(value)
+    value.contains("::") || starts_like_code_expression(value) || is_call_like_expression(value)
+}
+
+fn looks_like_cli_prose(bytes: &[u8], value: &str, value_end: usize) -> bool {
+    let ends_with_dot = value.ends_with('.');
+    let word = value.strip_suffix('.').unwrap_or(value);
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let after_ws = skip_hspace(bytes, value_end);
+    let next_is_alpha = bytes.get(after_ws).is_some_and(u8::is_ascii_alphabetic);
+    let next_is_clause_punct = matches!(bytes.get(value_end), Some(b';' | b','));
+    let trailing_sentence_dot =
+        ends_with_dot && bytes.get(value_end).is_none_or(u8::is_ascii_whitespace);
+    next_is_alpha || next_is_clause_punct || trailing_sentence_dot
 }
 
 fn looks_like_colon_prose(bytes: &[u8], value: &str, value_end: usize) -> bool {
@@ -2460,26 +3238,132 @@ fn is_prefixed_token_placeholder(body: &str) -> bool {
         || lower.contains("redacted")
 }
 
+const PLACEHOLDER_NEEDLES: &[&[u8]] = &[
+    b"***",
+    b"xxx",
+    b"changeme",
+    b"change_me",
+    b"change-me",
+    b"placeholder",
+    b"your_",
+    b"your-",
+    b"redacted",
+    b"replace_me",
+    b"replace-me",
+    b"replaceme",
+    b"dummy",
+];
+
+fn is_mask_char(ch: char) -> bool {
+    matches!(ch, '*' | 'x' | 'X' | '.' | '_' | '-' | '#' | '\u{2022}')
+}
+
+fn is_example_delim(b: u8) -> bool {
+    matches!(b, b'_' | b'-' | b'.' | b' ')
+}
+
+fn matches_ascii_icase_at(bytes: &[u8], start: usize, needle: &[u8]) -> bool {
+    bytes
+        .get(start..start.saturating_add(needle.len()))
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
+}
+
+fn last_placeholder_needle_start(trimmed: &str) -> Option<usize> {
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    for start in (0..len).rev() {
+        if PLACEHOLDER_NEEDLES
+            .iter()
+            .any(|needle| matches_ascii_icase_at(bytes, start, needle))
+        {
+            return Some(start);
+        }
+        if matches_ascii_icase_at(bytes, start, b"example") {
+            let before_ok =
+                start == 0 || bytes.get(start - 1).is_some_and(|&b| is_example_delim(b));
+            let after_pos = start + b"example".len();
+            let after_ok =
+                after_pos == len || bytes.get(after_pos).is_some_and(|&b| is_example_delim(b));
+            if before_ok && after_ok {
+                return Some(start);
+            }
+        }
+    }
+    None
+}
+
+fn is_env_var_ref(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.starts_with(b"${") && bytes.ends_with(b"}") && (4..=131).contains(&bytes.len()) {
+        return bytes.get(2..bytes.len() - 1).is_some_and(|inner| {
+            !inner.is_empty()
+                && inner.iter().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'/' | b'-')
+                })
+        });
+    }
+    if bytes.starts_with(b"$(")
+        && bytes.ends_with(b")")
+        && (4..=CALL_SCAN_MAX_BYTES).contains(&bytes.len())
+    {
+        if let Some(inner) = trimmed.get(2..trimmed.len() - 1).map(str::trim) {
+            return inner
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && inner.bytes().any(|b| b.is_ascii_whitespace());
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("$env:") {
+        let rb = rest.as_bytes();
+        return rb
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && rb.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    }
+    if let Some(rest) = bytes.strip_prefix(b"$") {
+        let is_upper = rest
+            .first()
+            .is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
+            && rest
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+        let is_lower = rest.first().is_some_and(u8::is_ascii_lowercase)
+            && rest.iter().all(|b| b.is_ascii_lowercase() || *b == b'_');
+        return is_upper || is_lower;
+    }
+    false
+}
+
+fn is_bracketed_or_env_placeholder(trimmed: &str) -> bool {
+    is_env_var_ref(trimmed)
+        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with("{{") && trimmed.ends_with("}}"))
+        || (trimmed.len() >= 3 && trimmed.starts_with('%') && trimmed.ends_with('%'))
+}
+
+fn is_exact_placeholder_word(trimmed: &str) -> bool {
+    if trimmed.len() > 9 {
+        return false;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "none" | "null" | "undefined" | "empty" | "unset" | "todo" | "tbd" | "secret" | "password"
+    )
+}
+
 fn is_placeholder(raw: &str) -> bool {
     let trimmed = raw.trim().trim_matches(|ch| matches!(ch, '"' | '\'' | '`'));
     if trimmed.is_empty() {
         return true;
     }
 
-    // Environment variable and template references (`$VAR`, `${VAR}`, `%VAR%`, `{{var}}`, `<placeholder>`).
-    if trimmed.starts_with('$')
-        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-        || (trimmed.starts_with("{{") && trimmed.ends_with("}}"))
-        || (trimmed.len() >= 3 && trimmed.starts_with('%') && trimmed.ends_with('%'))
-    {
+    if is_bracketed_or_env_placeholder(trimmed) {
         return true;
     }
 
-    if trimmed
-        .chars()
-        .all(|ch| matches!(ch, '*' | 'x' | 'X' | '.' | '_' | '-' | '#' | '\u{2022}'))
-    {
+    if trimmed.chars().all(is_mask_char) {
         return true;
     }
 
@@ -2489,29 +3373,11 @@ fn is_placeholder(raw: &str) -> bool {
         }
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("***")
-        || lower.contains("xxx")
-        || lower.contains("example")
-        || lower.contains("changeme")
-        || lower.contains("change_me")
-        || lower.contains("change-me")
-        || lower.contains("placeholder")
-        || lower.contains("your_")
-        || lower.contains("your-")
-        || lower.contains("redacted")
-        || lower.contains("replace_me")
-        || lower.contains("replace-me")
-        || lower.contains("replaceme")
-        || lower.contains("dummy")
-    {
+    if last_placeholder_needle_start(trimmed).is_some() {
         return true;
     }
 
-    matches!(
-        lower.as_str(),
-        "none" | "null" | "undefined" | "empty" | "unset" | "todo" | "tbd" | "secret" | "password"
-    )
+    is_exact_placeholder_word(trimmed)
 }
 
 fn is_email_local_byte(b: u8) -> bool {

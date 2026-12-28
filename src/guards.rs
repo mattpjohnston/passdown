@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -12,7 +12,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::note::{is_safe_repo_relative_path, CalendarDate, NoteId};
-use crate::pr_check::{parse_unified_diff, validate_changed_path};
+use crate::pr_check::{
+    parse_diff_sections, DiffParseMode, ParsedDiffFile as DiffFile, ParsedHunk as DiffHunk,
+    PrCheckError,
+};
 use crate::sanitize::sanitize_single_line_capped;
 use crate::secrets::{
     redact_if_secret, sanitize_or_redact_secret, scan_text, ScanReport, Severity,
@@ -50,7 +53,7 @@ impl GuardMode {
 }
 
 /// Source language used when stripping comments and string literals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuardLanguage {
     #[default]
@@ -607,6 +610,13 @@ fn normalize_no_traversal(path: &Path) -> Result<PathBuf, GuardError> {
     Ok(out)
 }
 
+fn display_path_name(path: &Path) -> String {
+    let raw = path
+        .file_name()
+        .map_or_else(|| "<path>".to_owned(), |n| n.to_string_lossy().into_owned());
+    sanitize_or_redact_secret("file_name", &raw, 120, "[redacted filename]")
+}
+
 fn validate_guards_dir(
     dir: &Path,
     require_exists: bool,
@@ -615,17 +625,17 @@ fn validate_guards_dir(
     match fs::symlink_metadata(&norm) {
         Ok(meta) if meta.file_type().is_symlink() => Err(GuardError::UnsafePath(format!(
             "refusing symlinked guards directory {}",
-            norm.display()
+            display_path_name(&norm)
         ))),
         Ok(meta) if !meta.file_type().is_dir() => Err(GuardError::UnsafePath(format!(
             "guards path is not a directory: {}",
-            norm.display()
+            display_path_name(&norm)
         ))),
         Ok(_) => Ok(Some((norm.clone(), fs::canonicalize(&norm)?))),
         Err(e) if e.kind() == ErrorKind::NotFound && !require_exists => Ok(None),
         Err(e) if e.kind() == ErrorKind::NotFound => Err(GuardError::UnsafePath(format!(
             "guards directory does not exist: {}",
-            norm.display()
+            display_path_name(&norm)
         ))),
         Err(e) => Err(GuardError::Io(e)),
     }
@@ -636,7 +646,7 @@ fn reject_symlink_or_non_file(path: &Path, label: &str) -> Result<(), GuardError
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(GuardError::UnsafePath(format!(
             "refusing symlinked or non-regular {label} {}",
-            path.display()
+            display_path_name(path)
         )));
     }
     Ok(())
@@ -770,7 +780,7 @@ fn checked_state_dir(state_dir: &Path) -> Result<PathBuf, GuardError> {
     match fs::symlink_metadata(&state) {
         Ok(meta) if !meta.is_dir() => Err(GuardError::UnsafePath(format!(
             "refusing symlinked or invalid state directory {}",
-            state.display()
+            display_path_name(&state)
         ))),
         Ok(_) => Ok(fs::canonicalize(state)?),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(state),
@@ -863,6 +873,16 @@ enum InterpFrame {
         triple: bool,
         brace_depth: usize,
     },
+    JsxTag,
+    JsxTagExpr {
+        brace_depth: usize,
+    },
+    JsxText {
+        depth: usize,
+    },
+    JsxExpr {
+        brace_depth: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -900,77 +920,185 @@ struct LexOutput {
     unmatched_block_close: bool,
 }
 
-/// Single stateful lexer serving both comment+string-stripping tokenization
-/// (`keep_source = false`) and comment-only stripping (`keep_source = true`).
+fn is_jsx_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsx") || ext.eq_ignore_ascii_case("tsx"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsxStartPos {
+    None,
+    LineStart,
+    AfterClose,
+}
+
+struct LexCtx {
+    is_jsx: bool,
+    jsx_start: JsxStartPos,
+    unmatched_block_close: bool,
+}
+
 fn lex_code_from_state(
     input: &str,
     lang: GuardLanguage,
     keep_source: bool,
+    state: LexState,
+) -> LexOutput {
+    lex_code_from_state_opts(input, lang, false, keep_source, state)
+}
+
+fn lex_text_mode(input: &str, keep_source: bool) -> (Vec<Token>, Vec<usize>, String) {
+    let bytes = input.as_bytes();
+    if keep_source {
+        return (Vec::new(), Vec::new(), input.to_owned());
+    }
+    let (mut tokens, mut token_lines, mut line_no, mut i) =
+        (Vec::new(), Vec::new(), 0usize, 0usize);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line_no += 1;
+            i += 1;
+        } else if b.is_ascii_whitespace() {
+            i += 1;
+        } else {
+            let before = tokens.len();
+            i = push_word_or_punct(input, i, &mut tokens);
+            if tokens.len() > before {
+                token_lines.push(line_no);
+            }
+        }
+    }
+    (tokens, token_lines, String::new())
+}
+
+struct LexStateBuf {
+    tokens: Vec<Token>,
+    token_lines: Vec<usize>,
+    out: String,
+    line_no: usize,
+}
+
+impl LexStateBuf {
+    fn push_text(&mut self, tok: &str) {
+        self.tokens.push(Token::Text(tok.to_owned()));
+        self.token_lines.push(self.line_no);
+    }
+
+    fn push_slice_tokens(&mut self, input: &str, start: usize, end: usize) {
+        let slice = input.get(..end).unwrap_or(input);
+        let mut cur = start;
+        while cur < end {
+            let before = self.tokens.len();
+            cur = push_word_or_punct(slice, cur, &mut self.tokens);
+            if self.tokens.len() > before {
+                self.token_lines.push(self.line_no);
+            }
+        }
+    }
+}
+
+fn resume_lex_state_step(
+    input: &str,
+    i: usize,
+    lang: GuardLanguage,
+    keep_source: bool,
+    state: &mut LexState,
+    buf: &mut LexStateBuf,
+    ctx: &mut LexCtx,
+) -> usize {
+    let (next_i, next_mode) =
+        resume_lex_mode(input.as_bytes(), i, lang, state.mode, &mut state.frames);
+    let seg = input.get(i..next_i).unwrap_or("");
+    if keep_source && !matches!(state.mode, LexMode::BlockComment(_)) {
+        buf.out.push_str(seg);
+    } else if keep_source {
+        for &cb in seg.as_bytes() {
+            if cb == b'\n' {
+                buf.out.push('\n');
+            }
+        }
+    }
+    let newlines = seg.bytes().filter(|&cb| cb == b'\n').count();
+    if newlines > 0 {
+        buf.line_no += newlines;
+        ctx.jsx_start = if seg.ends_with('\n') {
+            JsxStartPos::LineStart
+        } else {
+            JsxStartPos::None
+        };
+    } else {
+        ctx.jsx_start = JsxStartPos::None;
+    }
+    state.mode = next_mode;
+    next_i
+}
+
+/// Single stateful lexer serving both comment+string-stripping tokenization
+/// (`keep_source = false`) and comment-only stripping (`keep_source = true`).
+fn lex_code_from_state_opts(
+    input: &str,
+    lang: GuardLanguage,
+    is_jsx: bool,
+    keep_source: bool,
     mut state: LexState,
 ) -> LexOutput {
+    if lang == GuardLanguage::Text {
+        let (tokens, token_lines, source) = lex_text_mode(input, keep_source);
+        return LexOutput {
+            tokens,
+            token_lines,
+            source,
+            end_state: state,
+            unmatched_block_close: false,
+        };
+    }
     let bytes = input.as_bytes();
-    let mut tokens = Vec::new();
-    let mut token_lines = Vec::new();
-    let mut out = if keep_source {
-        String::with_capacity(input.len())
-    } else {
-        String::new()
+    let mut buf = LexStateBuf {
+        tokens: Vec::new(),
+        token_lines: Vec::new(),
+        out: if keep_source {
+            String::with_capacity(input.len())
+        } else {
+            String::new()
+        },
+        line_no: 0,
     };
-    let mut unmatched_block_close = false;
-    let mut line_no = 0usize;
+    let mut ctx = LexCtx {
+        is_jsx: is_jsx && lang == GuardLanguage::Typescript,
+        jsx_start: JsxStartPos::LineStart,
+        unmatched_block_close: false,
+    };
     let mut i = 0usize;
 
     while i < bytes.len() {
-        if lang == GuardLanguage::Text {
-            if keep_source {
-                out.push_str(input);
-                break;
-            }
-            let b = bytes[i];
-            if b == b'\n' {
-                line_no += 1;
-                i += 1;
-            } else if b.is_ascii_whitespace() {
-                i += 1;
-            } else {
-                let before = tokens.len();
-                i = push_word_or_punct(input, i, &mut tokens);
-                if tokens.len() > before {
-                    token_lines.push(line_no);
-                }
-            }
+        if state.mode != LexMode::Normal {
+            i = resume_lex_state_step(input, i, lang, keep_source, &mut state, &mut buf, &mut ctx);
             continue;
         }
-        if state.mode != LexMode::Normal {
-            let (next_i, next_mode) =
-                resume_lex_mode(bytes, i, lang, state.mode, &mut state.frames);
-            let seg = input.get(i..next_i).unwrap_or("");
-            if keep_source && !matches!(state.mode, LexMode::BlockComment(_)) {
-                out.push_str(seg);
-            } else if keep_source {
-                for &cb in seg.as_bytes() {
-                    if cb == b'\n' {
-                        out.push('\n');
-                    }
-                }
+        if matches!(state.frames.last(), Some(InterpFrame::JsxText { .. })) {
+            let next_i = lex_jsx_text_step(input, i, &mut state.frames, &mut buf, &mut ctx);
+            if keep_source {
+                buf.out.push_str(input.get(i..next_i).unwrap_or(""));
             }
-            line_no += seg.bytes().filter(|&cb| cb == b'\n').count();
-            state.mode = next_mode;
             i = next_i;
             continue;
         }
         let b = bytes[i];
         if b == b'\n' {
             if keep_source {
-                out.push('\n');
+                buf.out.push('\n');
             }
-            line_no += 1;
+            buf.line_no += 1;
+            ctx.jsx_start = JsxStartPos::LineStart;
             i += 1;
             continue;
         }
         if b.is_ascii_whitespace() {
             if keep_source {
-                out.push(char::from(b));
+                buf.out.push(char::from(b));
             }
             i += 1;
             continue;
@@ -979,26 +1107,427 @@ fn lex_code_from_state(
             i = skip_to_newline(bytes, i + 1);
             continue;
         }
-        i = lex_code_step(
-            input,
-            lang,
-            keep_source,
-            i,
-            &mut line_no,
-            &mut state,
-            &mut tokens,
-            &mut token_lines,
-            &mut out,
-            &mut unmatched_block_close,
-        );
+        i = lex_code_step(input, lang, keep_source, i, &mut state, &mut buf, &mut ctx);
     }
     LexOutput {
-        tokens,
-        token_lines,
-        source: out,
+        tokens: buf.tokens,
+        token_lines: buf.token_lines,
+        source: buf.out,
         end_state: state,
-        unmatched_block_close,
+        unmatched_block_close: ctx.unmatched_block_close,
     }
+}
+
+fn is_jsx_tag_start_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_jsx_tag_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b':' | b'-')
+}
+
+fn scan_jsx_tag_name(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(|&b| is_jsx_tag_name_byte(b)) {
+        i += 1;
+    }
+    i
+}
+
+fn prev_token_allows_jsx(prev: Option<&Token>) -> bool {
+    match prev {
+        None => true,
+        Some(Token::Text(tok)) => matches!(
+            tok.as_str(),
+            "(" | "["
+                | "{"
+                | ","
+                | ";"
+                | ":"
+                | "="
+                | "?"
+                | "!"
+                | "&&"
+                | "||"
+                | "=>"
+                | "return"
+                | "yield"
+                | "await"
+                | "throw"
+                | "case"
+                | "default"
+                | "else"
+                | "of"
+                | "in"
+        ),
+        Some(Token::StringLit) => false,
+    }
+}
+
+fn skip_generic_string_literal(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    limit: usize,
+) -> Option<usize> {
+    let mut i = start + 1;
+    while i < limit {
+        let &b = bytes.get(i)?;
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            i = i.checked_add(2)?;
+            continue;
+        }
+        if b == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+const TS_GENERIC_ARROW_MAX_BYTES: usize = 512;
+
+fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
+    let Some(&first) = bytes.get(lt_pos + 1) else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    let limit = lt_pos
+        .saturating_add(TS_GENERIC_ARROW_MAX_BYTES)
+        .min(bytes.len());
+    let (mut angle_depth, mut brace_depth) = (1usize, 0usize);
+    let mut has_ts_syntax = false;
+    let mut i = lt_pos + 1;
+    while i < limit {
+        let Some(&b) = bytes.get(i) else {
+            return false;
+        };
+        if b == b'`' || (brace_depth == 0 && matches!(b, b';' | b'\n' | b'\r')) {
+            return false;
+        }
+        if matches!(b, b'"' | b'\'') {
+            let Some(next) = skip_generic_string_literal(bytes, i, b, limit) else {
+                return false;
+            };
+            i = next;
+            continue;
+        }
+        if brace_depth == 0
+            && (b == b','
+                || (b == b'e'
+                    && (i.saturating_add(7) < limit || i.saturating_add(7) == bytes.len())
+                    && bytes.get(i..i + 7) == Some(b"extends")
+                    && bytes.get(i - 1).is_none_or(|&prev| {
+                        !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
+                    })
+                    && bytes.get(i + 7).is_none_or(|&next| {
+                        !(next.is_ascii_alphanumeric() || next == b'_' || next == b'-')
+                    })))
+        {
+            has_ts_syntax = true;
+        }
+        match b {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'<' if brace_depth == 0 => angle_depth += 1,
+            b'>' if brace_depth == 0 => {
+                angle_depth = angle_depth.saturating_sub(1);
+                if angle_depth == 0 {
+                    let mut after = i + 1;
+                    while after < limit
+                        && matches!(bytes.get(after), Some(b' ' | b'\t' | b'\n' | b'\r'))
+                    {
+                        after += 1;
+                    }
+                    if bytes.get(after) != Some(&b'(') {
+                        return false;
+                    }
+                    if has_ts_syntax {
+                        return true;
+                    }
+                    let mut p_depth = 0usize;
+                    let mut j = after;
+                    while j < limit {
+                        let Some(&pb) = bytes.get(j) else {
+                            break;
+                        };
+                        if pb == b'(' {
+                            p_depth += 1;
+                        } else if pb == b')' {
+                            p_depth = p_depth.saturating_sub(1);
+                            if p_depth == 0 {
+                                let mut tail = j + 1;
+                                while tail < limit
+                                    && matches!(bytes.get(tail), Some(b' ' | b'\t' | b'\n' | b'\r'))
+                                {
+                                    tail += 1;
+                                }
+                                if tail.saturating_add(2) <= limit
+                                    && bytes.get(tail..tail + 2) == Some(b"=>")
+                                {
+                                    return true;
+                                }
+                                return bytes.get(tail) == Some(&b':')
+                                    && ts_return_type_reaches_arrow(bytes, tail + 1, limit);
+                            }
+                        }
+                        j += 1;
+                    }
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn ts_return_type_reaches_arrow(bytes: &[u8], start: usize, limit: usize) -> bool {
+    let (mut brace_depth, mut paren_depth, mut bracket_depth, mut angle_depth) =
+        (0usize, 0usize, 0usize, 0usize);
+    let mut k = start;
+    while k < limit {
+        let Some(&b) = bytes.get(k) else {
+            return false;
+        };
+        if matches!(b, b'"' | b'\'') {
+            let Some(next) = skip_generic_string_literal(bytes, k, b, limit) else {
+                return false;
+            };
+            k = next;
+            continue;
+        }
+        if b == b'<' && k.saturating_add(1) < limit && bytes.get(k + 1) == Some(&b'/') {
+            return false;
+        }
+        let at_top = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0;
+        if at_top && matches!(b, b'\n' | b'\r' | b';') {
+            return false;
+        }
+        if b == b'=' && k.saturating_add(2) <= limit && bytes.get(k..k + 2) == Some(b"=>") {
+            if at_top {
+                return true;
+            }
+            k += 2;
+            continue;
+        }
+        match b {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'<' => angle_depth += 1,
+            b'>' => angle_depth = angle_depth.saturating_sub(1),
+            _ => {}
+        }
+        k += 1;
+    }
+    false
+}
+
+fn is_inline_jsx_apostrophe(bytes: &[u8], i: usize) -> bool {
+    if i == 0
+        || !bytes.get(i - 1).is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
+    {
+        return false;
+    }
+    let mut start = i;
+    while start > 0 && bytes.get(start - 1).is_some_and(u8::is_ascii_alphanumeric) {
+        start -= 1;
+    }
+    let word = bytes.get(start..i).unwrap_or(&[]);
+    !matches!(
+        word,
+        b"return"
+            | b"throw"
+            | b"case"
+            | b"else"
+            | b"typeof"
+            | b"void"
+            | b"delete"
+            | b"in"
+            | b"of"
+            | b"new"
+            | b"await"
+            | b"yield"
+            | b"export"
+            | b"default"
+            | b"from"
+            | b"as"
+            | b"import"
+    )
+}
+
+fn is_url_scheme_before_slash_slash(bytes: &[u8], slash_pos: usize) -> bool {
+    if slash_pos < 2 || bytes.get(slash_pos - 1) != Some(&b':') {
+        return false;
+    }
+    let mut start = slash_pos - 1;
+    let limit = start.saturating_sub(32);
+    while start > limit {
+        let Some(&b) = bytes.get(start - 1) else {
+            break;
+        };
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    start < slash_pos - 1 && bytes.get(start).is_some_and(u8::is_ascii_alphabetic)
+}
+
+fn lex_jsx_text_step(
+    input: &str,
+    i: usize,
+    frames: &mut Vec<InterpFrame>,
+    buf: &mut LexStateBuf,
+    ctx: &mut LexCtx,
+) -> usize {
+    let bytes = input.as_bytes();
+    match bytes[i] {
+        b'\n' => {
+            buf.line_no += 1;
+            ctx.jsx_start = JsxStartPos::LineStart;
+            i + 1
+        }
+        b'{' => {
+            buf.push_text("{");
+            frames.push(InterpFrame::JsxExpr { brace_depth: 0 });
+            ctx.jsx_start = JsxStartPos::None;
+            i + 1
+        }
+        b'<' => match bytes.get(i + 1) {
+            Some(b'/') => {
+                let mut j = i + 2;
+                while let Some(&b) = bytes.get(j) {
+                    if b == b'\n' {
+                        buf.line_no += 1;
+                    }
+                    if b == b'>' {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                buf.push_slice_tokens(input, i, j);
+                if let Some(InterpFrame::JsxText { depth }) = frames.last_mut() {
+                    if *depth > 1 {
+                        *depth -= 1;
+                    } else {
+                        frames.pop();
+                    }
+                }
+                ctx.jsx_start = JsxStartPos::AfterClose;
+                j
+            }
+            Some(b'>') => {
+                buf.push_text("<");
+                buf.push_text(">");
+                if let Some(InterpFrame::JsxText { depth }) = frames.last_mut() {
+                    *depth += 1;
+                }
+                ctx.jsx_start = JsxStartPos::None;
+                i + 2
+            }
+            Some(&next) if is_jsx_tag_start_byte(next) => {
+                let next_i = scan_jsx_tag_name(bytes, i + 1);
+                buf.push_slice_tokens(input, i, next_i);
+                frames.push(InterpFrame::JsxTag);
+                ctx.jsx_start = JsxStartPos::None;
+                next_i
+            }
+            _ => {
+                ctx.jsx_start = JsxStartPos::None;
+                i + 1
+            }
+        },
+        _ => {
+            ctx.jsx_start = JsxStartPos::None;
+            i + 1
+        }
+    }
+}
+
+fn try_lex_jsx_transition(
+    input: &str,
+    i: usize,
+    allow_jsx_start: bool,
+    keep_source: bool,
+    frames: &mut Vec<InterpFrame>,
+    buf: &mut LexStateBuf,
+    ctx: &mut LexCtx,
+) -> Option<usize> {
+    if !ctx.is_jsx {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let b = bytes[i];
+    if matches!(frames.last(), Some(InterpFrame::JsxTag)) {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'>') {
+            frames.pop();
+            ctx.jsx_start = JsxStartPos::AfterClose;
+            buf.push_text("/");
+            buf.push_text(">");
+            if keep_source {
+                buf.out.push_str("/>");
+            }
+            return Some(i + 2);
+        }
+        if b == b'>' {
+            frames.pop();
+            if let Some(InterpFrame::JsxText { depth }) = frames.last_mut() {
+                *depth += 1;
+            } else {
+                frames.push(InterpFrame::JsxText { depth: 1 });
+            }
+            buf.push_text(">");
+            if keep_source {
+                buf.out.push('>');
+            }
+            return Some(i + 1);
+        }
+        if b == b'{' {
+            frames.push(InterpFrame::JsxTagExpr { brace_depth: 0 });
+            buf.push_text("{");
+            if keep_source {
+                buf.out.push('{');
+            }
+            return Some(i + 1);
+        }
+        return None;
+    }
+    if b == b'<' && allow_jsx_start {
+        if bytes.get(i + 1) == Some(&b'>') {
+            frames.push(InterpFrame::JsxText { depth: 1 });
+            buf.push_text("<");
+            buf.push_text(">");
+            if keep_source {
+                buf.out.push_str("<>");
+            }
+            return Some(i + 2);
+        }
+        if bytes.get(i + 1).is_some_and(|&b| is_jsx_tag_start_byte(b))
+            && !looks_like_ts_generic_arrow(bytes, i)
+        {
+            frames.push(InterpFrame::JsxTag);
+            let next_i = scan_jsx_tag_name(bytes, i + 1);
+            buf.push_slice_tokens(input, i, next_i);
+            if keep_source {
+                buf.out.push_str(input.get(i..next_i).unwrap_or(""));
+            }
+            return Some(next_i);
+        }
+    }
+    None
 }
 
 fn append_newlines(out: &mut String, seg: &[u8], keep_source: bool) -> usize {
@@ -1014,57 +1543,79 @@ fn append_newlines(out: &mut String, seg: &[u8], keep_source: bool) -> usize {
     n
 }
 
-#[allow(clippy::too_many_arguments)]
+fn try_lex_slash_token(
+    input: &str,
+    lang: GuardLanguage,
+    keep_source: bool,
+    i: usize,
+    state: &mut LexState,
+    buf: &mut LexStateBuf,
+    ctx: &mut LexCtx,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if !matches!(
+        lang,
+        GuardLanguage::Rust | GuardLanguage::Typescript | GuardLanguage::Go
+    ) || bytes.get(i) != Some(&b'/')
+    {
+        return None;
+    }
+    if bytes.get(i + 1) == Some(&b'/') {
+        if ctx.is_jsx && is_url_scheme_before_slash_slash(bytes, i) {
+            ctx.unmatched_block_close = true;
+        }
+        if lang == GuardLanguage::Go {
+            if let Some(dir_end) = go_directive_end(bytes, i) {
+                if keep_source {
+                    buf.out.push_str(input.get(i..dir_end).unwrap_or(""));
+                } else {
+                    buf.push_text("//");
+                    buf.push_slice_tokens(input, i + 2, dir_end);
+                }
+                return Some(skip_to_newline(bytes, dir_end));
+            }
+        }
+        return Some(skip_to_newline(bytes, i + 2));
+    }
+    if bytes.get(i + 1) == Some(&b'*') {
+        let (end, rem_depth) = skip_block_comment(bytes, i + 2, 1, lang == GuardLanguage::Rust);
+        buf.line_no += append_newlines(&mut buf.out, bytes.get(i..end).unwrap_or(&[]), keep_source);
+        if rem_depth > 0 {
+            state.mode = LexMode::BlockComment(rem_depth);
+        }
+        return Some(end);
+    }
+    None
+}
+
 fn lex_code_step(
     input: &str,
     lang: GuardLanguage,
     keep_source: bool,
     i: usize,
-    line_no: &mut usize,
     state: &mut LexState,
-    tokens: &mut Vec<Token>,
-    token_lines: &mut Vec<usize>,
-    out: &mut String,
-    unmatched_block_close: &mut bool,
+    buf: &mut LexStateBuf,
+    ctx: &mut LexCtx,
 ) -> usize {
     let bytes = input.as_bytes();
     let b = bytes[i];
-    if matches!(
-        lang,
-        GuardLanguage::Rust | GuardLanguage::Typescript | GuardLanguage::Go
-    ) && b == b'/'
-    {
-        if bytes.get(i + 1) == Some(&b'/') {
-            if lang == GuardLanguage::Go {
-                if let Some(dir_end) = go_directive_end(bytes, i) {
-                    if keep_source {
-                        out.push_str(input.get(i..dir_end).unwrap_or(""));
-                    } else {
-                        tokens.push(Token::Text("//".to_owned()));
-                        token_lines.push(*line_no);
-                        let dir_slice = input.get(..dir_end).unwrap_or(input);
-                        let mut cur = i + 2;
-                        while cur < dir_end {
-                            let before = tokens.len();
-                            cur = push_word_or_punct(dir_slice, cur, tokens);
-                            if tokens.len() > before {
-                                token_lines.push(*line_no);
-                            }
-                        }
-                    }
-                    return skip_to_newline(bytes, dir_end);
-                }
-            }
-            return skip_to_newline(bytes, i + 2);
-        }
-        if bytes.get(i + 1) == Some(&b'*') {
-            let (end, rem_depth) = skip_block_comment(bytes, i + 2, 1, lang == GuardLanguage::Rust);
-            *line_no += append_newlines(out, bytes.get(i..end).unwrap_or(&[]), keep_source);
-            if rem_depth > 0 {
-                state.mode = LexMode::BlockComment(rem_depth);
-            }
-            return end;
-        }
+    let allow_jsx_start =
+        ctx.jsx_start != JsxStartPos::None || prev_token_allows_jsx(buf.tokens.last());
+    ctx.jsx_start = JsxStartPos::None;
+
+    if let Some(next_i) = try_lex_slash_token(input, lang, keep_source, i, state, buf, ctx) {
+        return next_i;
+    }
+    if let Some(next_i) = try_lex_jsx_transition(
+        input,
+        i,
+        allow_jsx_start,
+        keep_source,
+        &mut state.frames,
+        buf,
+        ctx,
+    ) {
+        return next_i;
     }
     if matches!(
         lang,
@@ -1072,50 +1623,67 @@ fn lex_code_step(
     ) && b == b'*'
         && bytes.get(i + 1) == Some(&b'/')
     {
-        *unmatched_block_close = true;
+        ctx.unmatched_block_close = true;
     }
-    if let Some((next_i, next_mode)) =
-        handle_interp_brace(bytes, i, &mut state.frames, tokens, token_lines, *line_no)
-    {
+    if let Some((next_i, next_mode)) = handle_interp_brace(
+        bytes,
+        i,
+        &mut state.frames,
+        &mut buf.tokens,
+        &mut buf.token_lines,
+        buf.line_no,
+    ) {
         let seg = input.get(i..next_i).unwrap_or("");
         if keep_source {
-            out.push_str(seg);
+            buf.out.push_str(seg);
         }
-        *line_no += seg.bytes().filter(|&cb| cb == b'\n').count();
+        buf.line_no += seg.bytes().filter(|&cb| cb == b'\n').count();
         state.mode = next_mode;
         return next_i;
     }
-    if let Some((end, next_mode)) = scan_language_literal(
+    // Prose apostrophes in mid-JSX hunks without repo context (e.g. `Don't {eval(x)} can't`)
+    // never open JS string literals, while JS keywords like `return'eval(x)'` still do.
+    if ctx.is_jsx && b == b'\'' && is_inline_jsx_apostrophe(bytes, i) {
+        ctx.unmatched_block_close = true;
+        if keep_source {
+            buf.out.push('\'');
+        }
+        return i + 1;
+    }
+    if let Some((end, next_mode, closed)) = scan_language_literal(
         input,
         i,
         lang,
-        tokens,
-        token_lines,
-        *line_no,
+        &mut buf.tokens,
+        &mut buf.token_lines,
+        buf.line_no,
         &mut state.frames,
     ) {
+        if ctx.is_jsx && !closed && matches!(b, b'\'' | b'"') {
+            ctx.unmatched_block_close = true;
+        }
         let seg = input.get(i..end).unwrap_or("");
         if keep_source {
-            out.push_str(seg);
+            buf.out.push_str(seg);
         }
-        *line_no += seg.bytes().filter(|&cb| cb == b'\n').count();
+        buf.line_no += seg.bytes().filter(|&cb| cb == b'\n').count();
         state.mode = next_mode;
         return end;
     }
     if keep_source && lang != GuardLanguage::Typescript {
         if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
+            buf.out.push(ch);
             return i + ch.len_utf8();
         }
         return bytes.len();
     }
-    let before = tokens.len();
-    let next_i = push_word_or_punct(input, i, tokens);
+    let before = buf.tokens.len();
+    let next_i = push_word_or_punct(input, i, &mut buf.tokens);
     if keep_source {
-        out.push_str(input.get(i..next_i).unwrap_or(""));
+        buf.out.push_str(input.get(i..next_i).unwrap_or(""));
     }
-    if tokens.len() > before {
-        token_lines.push(*line_no);
+    if buf.tokens.len() > before {
+        buf.token_lines.push(buf.line_no);
     }
     next_i
 }
@@ -1180,16 +1748,32 @@ fn handle_interp_brace(
     let b = *bytes.get(i)?;
     let frame = frames.last_mut()?;
     match (frame, b) {
-        (InterpFrame::Js { brace_depth } | InterpFrame::Py { brace_depth, .. }, b'{') => {
+        (
+            InterpFrame::Js { brace_depth }
+            | InterpFrame::Py { brace_depth, .. }
+            | InterpFrame::JsxTagExpr { brace_depth }
+            | InterpFrame::JsxExpr { brace_depth },
+            b'{',
+        ) => {
             *brace_depth += 1;
             tokens.push(Token::Text("{".to_owned()));
             token_lines.push(line_no);
             Some((i + 1, LexMode::Normal))
         }
-        (InterpFrame::Js { brace_depth } | InterpFrame::Py { brace_depth, .. }, b'}')
-            if *brace_depth > 0 =>
-        {
+        (
+            InterpFrame::Js { brace_depth }
+            | InterpFrame::Py { brace_depth, .. }
+            | InterpFrame::JsxTagExpr { brace_depth }
+            | InterpFrame::JsxExpr { brace_depth },
+            b'}',
+        ) if *brace_depth > 0 => {
             *brace_depth -= 1;
+            tokens.push(Token::Text("}".to_owned()));
+            token_lines.push(line_no);
+            Some((i + 1, LexMode::Normal))
+        }
+        (InterpFrame::JsxTagExpr { .. } | InterpFrame::JsxExpr { .. }, b'}') => {
+            frames.pop();
             tokens.push(Token::Text("}".to_owned()));
             token_lines.push(line_no);
             Some((i + 1, LexMode::Normal))
@@ -1234,16 +1818,22 @@ fn scan_language_literal(
     token_lines: &mut Vec<usize>,
     line_no: usize,
     frames: &mut Vec<InterpFrame>,
-) -> Option<(usize, LexMode)> {
+) -> Option<(usize, LexMode, bool)> {
     let bytes = input.as_bytes();
     let b = *bytes.get(i)?;
-    let (end, mode) = match lang {
-        GuardLanguage::Rust => try_scan_rust_literal(input, i)?,
-        GuardLanguage::Typescript if b == b'/' => {
-            (scan_js_regex(bytes, i + 1, tokens.last())?, LexMode::Normal)
+    let (end, mode, closed) = match lang {
+        GuardLanguage::Rust => {
+            let (end, mode) = try_scan_rust_literal(input, i)?;
+            (end, mode, mode == LexMode::Normal)
         }
+        GuardLanguage::Typescript if b == b'/' => (
+            scan_js_regex(bytes, i + 1, tokens.last())?,
+            LexMode::Normal,
+            true,
+        ),
         GuardLanguage::Typescript | GuardLanguage::Go if b == b'\'' || b == b'"' => {
-            (scan_quoted(bytes, i + 1, b, false).0, LexMode::Normal)
+            let (end, closed) = scan_quoted(bytes, i + 1, b, false);
+            (end, LexMode::Normal, closed)
         }
         GuardLanguage::Typescript if b == b'`' => {
             let (end, closed, interp) = scan_js_template_body(bytes, i + 1, frames);
@@ -1252,18 +1842,21 @@ fn scan_language_literal(
             } else {
                 LexMode::JsTemplate
             };
-            (end, m)
+            (end, m, closed || interp)
         }
-        GuardLanguage::Python => try_scan_py_string(bytes, i, frames)?,
+        GuardLanguage::Python => {
+            let (end, mode) = try_scan_py_string(bytes, i, frames)?;
+            (end, mode, mode == LexMode::Normal)
+        }
         GuardLanguage::Go if b == b'`' => match bytes[i + 1..].iter().position(|&c| c == b'`') {
-            Some(p) => (i + 2 + p, LexMode::Normal),
-            None => (bytes.len(), LexMode::GoRaw),
+            Some(p) => (i + 2 + p, LexMode::Normal, true),
+            None => (bytes.len(), LexMode::GoRaw, false),
         },
         _ => return None,
     };
     tokens.push(Token::StringLit);
     token_lines.push(line_no);
-    Some((end, mode))
+    Some((end, mode, closed))
 }
 
 fn go_directive_end(bytes: &[u8], i: usize) -> Option<usize> {
@@ -1347,7 +1940,7 @@ fn scan_quoted(bytes: &[u8], mut i: usize, quote: u8, multiline: bool) -> (usize
         match bytes[i] {
             b'\\' => i = (i + 2).min(bytes.len()),
             c if c == quote => return (i + 1, true),
-            b'\n' if !multiline => return (i, true),
+            b'\n' | b'\r' if !multiline => return (i, false),
             _ => i += 1,
         }
     }
@@ -1637,41 +2230,35 @@ pub fn hash_normalized_code_lines(code: &str, language: GuardLanguage) -> Option
 // Diff hunk parsing, evaluation, and admission gate
 // ---------------------------------------------------------------------------
 
-struct DiffHunk {
-    old_start: usize,
-    new_start: usize,
-    old_lines: Vec<String>,
-    new_lines: Vec<String>,
-    new_is_added: Vec<bool>,
-    added_lines: Vec<String>,
+fn hunk_pattern_line(
+    hunk: &DiffHunk,
+    hits: &[usize],
+    old_count: usize,
+    token_lines: &[usize],
+) -> usize {
+    let offset = hits
+        .iter()
+        .filter_map(|&idx| token_lines.get(idx))
+        .find(|&&off| hunk.new_is_added.get(off) == Some(&true))
+        .or_else(|| hits.get(old_count).and_then(|&idx| token_lines.get(idx)))
+        .or_else(|| hits.first().and_then(|&idx| token_lines.get(idx)));
+    offset.map_or(hunk.new_start, |&off| hunk.new_start.saturating_add(off))
 }
 
-impl DiffHunk {
-    fn pattern_line(&self, hits: &[usize], old_count: usize, token_lines: &[usize]) -> usize {
-        let offset = hits
-            .iter()
-            .filter_map(|&idx| token_lines.get(idx))
-            .find(|&&off| self.new_is_added.get(off) == Some(&true))
-            .or_else(|| hits.get(old_count).and_then(|&idx| token_lines.get(idx)))
-            .or_else(|| hits.first().and_then(|&idx| token_lines.get(idx)));
-        offset.map_or(self.new_start, |&off| self.new_start.saturating_add(off))
-    }
-
-    fn added_pattern_matches(&self, lang: GuardLanguage, pattern: &[Token]) -> bool {
-        let added = lex_code_from_state(
-            &self.added_lines.join("\n"),
-            lang,
-            false,
-            LexState::default(),
-        );
-        !match_positions(&added.tokens, pattern).is_empty()
-    }
-}
-
-struct DiffFile {
-    path: String,
-    hunks: Vec<DiffHunk>,
-    is_binary: bool,
+fn hunk_added_pattern_matches(
+    hunk: &DiffHunk,
+    lang: GuardLanguage,
+    is_jsx: bool,
+    pattern: &[Token],
+) -> bool {
+    let added = lex_code_from_state_opts(
+        &hunk.added_lines.join("\n"),
+        lang,
+        is_jsx,
+        false,
+        LexState::default(),
+    );
+    !match_positions(&added.tokens, pattern).is_empty()
 }
 
 fn split_diff_lines(text: &str) -> Vec<&str> {
@@ -1681,397 +2268,15 @@ fn split_diff_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-#[derive(Default)]
-enum GitDest {
-    #[default]
-    None,
-    Header(String),
-    Explicit(String),
-}
-
-impl GitDest {
-    fn as_deref(&self) -> Option<&str> {
-        match self {
-            Self::None => None,
-            Self::Header(p) | Self::Explicit(p) => Some(p.as_str()),
-        }
-    }
-
-    fn explicit(&self) -> Option<&str> {
-        match self {
-            Self::Explicit(p) => Some(p.as_str()),
-            Self::None | Self::Header(_) => None,
-        }
-    }
-}
-
-#[derive(Default)]
-struct DiffHeaderState {
-    cur_path: Option<String>,
-    git_dest: GitDest,
-    in_diff_git: bool,
-    is_deleted: bool,
-    in_binary_patch: bool,
-}
-
-impl DiffHeaderState {
-    fn reset(&mut self, in_diff_git: bool) {
-        self.cur_path = None;
-        self.git_dest = GitDest::None;
-        self.in_diff_git = in_diff_git;
-        self.is_deleted = false;
-        self.in_binary_patch = false;
-    }
-}
-
-fn parse_diff_hunks(diff_text: &str) -> Result<(Vec<String>, Vec<DiffFile>), GuardError> {
-    let mut changed_files =
-        parse_unified_diff(diff_text).map_err(|e| GuardError::MalformedDiff(e.to_string()))?;
-    let mut files = Vec::new();
-    let mut hdr = DiffHeaderState::default();
-    let mut cur_hunk: Option<DiffHunk> = None;
-    let (mut old_rem, mut new_rem) = (0usize, 0usize);
-    let mut changed_dirty = false;
-
-    for line in split_diff_lines(diff_text) {
-        if old_rem > 0 || new_rem > 0 {
-            if let Some(h) = cur_hunk.as_mut() {
-                push_hunk_line(h, line, &mut old_rem, &mut new_rem);
-            }
-            if old_rem == 0 && new_rem == 0 {
-                flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
-            }
-            continue;
-        }
-        if hdr.in_binary_patch {
-            if !starts_next_diff_section(line) {
-                continue;
-            }
-            hdr.reset(false);
-        }
-        if let Some((old_s, old_c, new_s, new_c)) = parse_hunk_hdr(line) {
-            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
-            if hdr.cur_path.is_some() {
-                cur_hunk = Some(DiffHunk {
-                    old_start: old_s,
-                    new_start: new_s,
-                    old_lines: Vec::new(),
-                    new_lines: Vec::new(),
-                    new_is_added: Vec::new(),
-                    added_lines: Vec::new(),
-                });
-                old_rem = old_c;
-                new_rem = new_c;
-            }
-        } else if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
-            hdr.reset(true);
-            hdr.git_dest = parse_diff_git_new_path(rest)?.map_or(GitDest::None, GitDest::Header);
-        } else if line.starts_with("deleted file mode ") {
-            hdr.is_deleted = true;
-        } else if let Some(rest) = line
-            .strip_prefix("rename to ")
-            .or_else(|| line.strip_prefix("copy to "))
-        {
-            let decoded = decode_diff_path(rest.trim())?;
-            hdr.git_dest =
-                normalize_diff_rel_path(&decoded, false)?.map_or(GitDest::None, GitDest::Explicit);
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
-            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
-            let decoded = decode_diff_path(rest.split('\t').next().unwrap_or(rest).trim())?;
-            hdr.cur_path = normalize_diff_rel_path(&decoded, true)?;
-        } else if line == "Binary files differ" {
-            return Err(GuardError::MalformedDiff(
-                "combined binary diff without paths cannot be inspected offline".to_owned(),
-            ));
-        } else if let Some(rest) = line
-            .strip_prefix("Binary files ")
-            .and_then(|s| s.strip_suffix(" differ"))
-        {
-            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
-            if let Some(path) = resolve_binary_diff_path(rest, &hdr)? {
-                mark_binary_file(&mut files, &mut changed_files, &mut changed_dirty, &path);
-            }
-        } else if line == "GIT binary patch" {
-            flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
-            hdr.in_binary_patch = true;
-            if !hdr.is_deleted {
-                let path = hdr
-                    .cur_path
-                    .as_deref()
-                    .or_else(|| hdr.git_dest.as_deref())
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        GuardError::MalformedDiff("binary patch missing file header".to_owned())
-                    })?;
-                mark_binary_file(&mut files, &mut changed_files, &mut changed_dirty, &path);
-            }
-        }
-    }
-    flush_hunk(&mut files, hdr.cur_path.as_deref(), cur_hunk.take());
-    if changed_dirty {
-        changed_files.sort();
-        changed_files.dedup();
-    }
-    Ok((changed_files, files))
-}
-
-fn starts_next_diff_section(line: &str) -> bool {
-    line.starts_with("diff --git ")
-        || line.starts_with("diff --cc ")
-        || line.starts_with("diff --combined ")
-        || line.starts_with("--- ")
-        || line.starts_with("Binary files ")
-}
-
-fn push_hunk_line(h: &mut DiffHunk, line: &str, old_rem: &mut usize, new_rem: &mut usize) {
-    if let Some(s) = line.strip_prefix('+') {
-        h.new_lines.push(s.to_owned());
-        h.new_is_added.push(true);
-        h.added_lines.push(s.to_owned());
-        *new_rem = new_rem.saturating_sub(1);
-    } else if let Some(s) = line.strip_prefix('-') {
-        h.old_lines.push(s.to_owned());
-        *old_rem = old_rem.saturating_sub(1);
-    } else if line.starts_with(' ') || line.is_empty() {
-        let s = line.strip_prefix(' ').unwrap_or("");
-        h.old_lines.push(s.to_owned());
-        h.new_lines.push(s.to_owned());
-        h.new_is_added.push(false);
-        *old_rem = old_rem.saturating_sub(1);
-        *new_rem = new_rem.saturating_sub(1);
-    }
-}
-
-fn normalize_diff_rel_path(decoded: &str, strip_ab: bool) -> Result<Option<String>, GuardError> {
-    if decoded == "/dev/null" {
-        return Ok(None);
-    }
-    let rel = if strip_ab {
-        decoded
-            .strip_prefix("b/")
-            .or_else(|| decoded.strip_prefix("a/"))
-            .unwrap_or(decoded)
-    } else {
-        decoded
-    };
-    validate_changed_path(rel)
-        .map(Some)
-        .map_err(|e| GuardError::UnsafePath(e.to_string()))
-}
-
-fn scan_quoted_token(input: &str) -> Result<(&str, &str), GuardError> {
-    let bytes = input.as_bytes();
-    if bytes.first() != Some(&b'"') {
-        return Err(GuardError::MalformedDiff(
-            "expected quoted diff path".to_owned(),
-        ));
-    }
-    let mut i = 1usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i = i.saturating_add(2),
-            b'"' => {
-                let (Some(tok), Some(tail)) = (input.get(..=i), input.get(i + 1..)) else {
-                    return Err(GuardError::MalformedDiff(
-                        "invalid UTF-8 boundary in quoted diff path".to_owned(),
-                    ));
-                };
-                return Ok((tok, tail));
-            }
-            _ => i += 1,
-        }
-    }
-    Err(GuardError::MalformedDiff(
-        "unterminated quote in diff path".to_owned(),
-    ))
-}
-
-fn split_unquoted_pair<'a>(text: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
-    let prefix = sep.strip_suffix("b/")?;
-    let candidates: Vec<usize> = text.match_indices(sep).map(|(idx, _)| idx).collect();
-    if candidates.len() == 1 {
-        let idx = candidates[0];
-        return Some((text.get(..idx)?, text.get(idx + prefix.len()..)?));
-    }
-    for idx in candidates {
-        let old_tok = text.get(..idx)?;
-        let new_tok = text.get(idx + prefix.len()..)?;
-        let old_rel = old_tok.strip_prefix("a/").unwrap_or(old_tok);
-        let new_rel = new_tok.strip_prefix("b/").unwrap_or(new_tok);
-        if old_rel == new_rel {
-            return Some((old_tok, new_tok));
-        }
-    }
-    None
-}
-
-fn split_identical_halves<'a>(text: &'a str, sep: &str) -> Option<&'a str> {
-    let rem = text.len().checked_sub(sep.len())?;
-    if rem == 0 || rem % 2 != 0 {
-        return None;
-    }
-    let mid = rem / 2;
-    if text.get(mid..mid + sep.len()) != Some(sep) {
-        return None;
-    }
-    let right = text.get(mid + sep.len()..)?;
-    (text.get(..mid) == Some(right)).then_some(right)
-}
-
-fn parse_diff_git_new_path(rest: &str) -> Result<Option<String>, GuardError> {
-    let trimmed = rest.trim_start();
-    let new_raw = if trimmed.starts_with('"') {
-        let (_, tail) = scan_quoted_token(trimmed)?;
-        tail.trim_start()
-    } else if let Some(q) = trimmed.find(" \"") {
-        trimmed.get(q + 1..).unwrap_or("")
-    } else if let Some((_, new_tok)) = split_unquoted_pair(trimmed, " b/") {
-        new_tok
-    } else if let Some(same) = split_identical_halves(trimmed, " ") {
-        same
-    } else {
-        return Ok(None);
-    };
-    let decoded = decode_diff_path(new_raw.trim())?;
-    normalize_diff_rel_path(&decoded, true)
-}
-
-fn resolve_binary_diff_path(
-    rest: &str,
-    hdr: &DiffHeaderState,
-) -> Result<Option<String>, GuardError> {
-    // Check `/dev/null` on the old side first so a new file ending in ` and /dev/null`
-    // is never mistaken for a deletion.
-    if let Some(after_null) = rest.strip_prefix("/dev/null and ") {
-        let decoded = decode_diff_path(after_null.trim())?;
-        return normalize_diff_rel_path(&decoded, true);
-    }
-    if (hdr.is_deleted || !hdr.in_diff_git) && rest.ends_with(" and /dev/null") {
-        return Ok(None);
-    }
-    if let Some(dest) = hdr.git_dest.explicit() {
-        return Ok(Some(dest.to_owned()));
-    }
-    let new_raw = if rest.starts_with('"') {
-        let (_, tail) = scan_quoted_token(rest)?;
-        tail.strip_prefix(" and ")
-            .ok_or_else(|| GuardError::MalformedDiff("malformed binary diff header".to_owned()))?
-    } else if let Some(idx) = rest.find(" and \"") {
-        rest.get(idx + " and ".len()..).unwrap_or("")
-    } else if let Some((_, new_tok)) = split_unquoted_pair(rest, " and b/") {
-        new_tok
-    } else if let Some(same) = split_identical_halves(rest, " and ") {
-        same
-    } else if let Some(fallback) = hdr.git_dest.as_deref() {
-        return Ok(Some(fallback.to_owned()));
-    } else {
-        return Err(GuardError::MalformedDiff(
-            "ambiguous or malformed binary diff header".to_owned(),
-        ));
-    };
-    let decoded = decode_diff_path(new_raw.trim())?;
-    normalize_diff_rel_path(&decoded, true)
-}
-
-fn mark_binary_file(
-    files: &mut Vec<DiffFile>,
-    changed_files: &mut Vec<String>,
-    changed_dirty: &mut bool,
-    path: &str,
-) {
-    if let Some(existing) = files.iter_mut().find(|f| f.path == path) {
-        existing.is_binary = true;
-    } else {
-        files.push(DiffFile {
-            path: path.to_owned(),
-            hunks: Vec::new(),
-            is_binary: true,
-        });
-    }
-    if !changed_files.iter().any(|p| p == path) {
-        changed_files.push(path.to_owned());
-        *changed_dirty = true;
-    }
-}
-
-fn decode_diff_path(raw: &str) -> Result<String, GuardError> {
-    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return Ok(raw.to_owned());
-    };
-    let (bytes, mut out, mut i) = (inner.as_bytes(), Vec::new(), 0usize);
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            let &esc = bytes
-                .get(i + 1)
-                .ok_or_else(|| GuardError::MalformedDiff("unterminated escape".to_owned()))?;
-            if (b'0'..=b'7').contains(&esc) {
-                let (Some(&d2), Some(&d3)) = (bytes.get(i + 2), bytes.get(i + 3)) else {
-                    return Err(GuardError::MalformedDiff(
-                        "truncated octal escape".to_owned(),
-                    ));
-                };
-                if !(b'0'..=b'7').contains(&d2) || !(b'0'..=b'7').contains(&d3) {
-                    return Err(GuardError::MalformedDiff("invalid octal escape".to_owned()));
-                }
-                let v = u16::from(esc.saturating_sub(b'0')) * 64
-                    + u16::from(d2.saturating_sub(b'0')) * 8
-                    + u16::from(d3.saturating_sub(b'0'));
-                out.push(
-                    u8::try_from(v)
-                        .map_err(|_| GuardError::MalformedDiff("octal out of range".to_owned()))?,
-                );
-                i += 4;
-                continue;
-            }
-            out.push(match esc {
-                b'a' => 0x07,
-                b'b' => 0x08,
-                b'f' => 0x0c,
-                b'n' => b'\n',
-                b'r' => b'\r',
-                b't' => b'\t',
-                b'v' => 0x0b,
-                b'"' => b'"',
-                b'\\' => b'\\',
-                other => other,
-            });
-            i += 2;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| GuardError::MalformedDiff("invalid UTF-8 path".to_owned()))
-}
-
-fn flush_hunk(files: &mut Vec<DiffFile>, path: Option<&str>, hunk: Option<DiffHunk>) {
-    let (Some(p), Some(h)) = (path, hunk) else {
-        return;
-    };
-    if let Some(existing) = files.iter_mut().find(|f| f.path == p) {
-        existing.hunks.push(h);
-    } else {
-        files.push(DiffFile {
-            path: p.to_owned(),
-            hunks: vec![h],
-            is_binary: false,
-        });
-    }
-}
-
-fn parse_hunk_hdr(line: &str) -> Option<(usize, usize, usize, usize)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (old_p, new_p) = rest.get(..rest.find(" @@")?)?.split_once(" +")?;
-    let parse_r = |p: &str| -> Option<(usize, usize)> {
-        match p.split_once(',') {
-            Some((s, c)) => Some((s.parse().ok()?, c.parse().ok()?)),
-            None => Some((p.parse().ok()?, 1)),
-        }
-    };
-    let (old_s, old_c) = parse_r(old_p)?;
-    let (new_s, new_c) = parse_r(new_p)?;
-    Some((old_s, old_c, new_s, new_c))
+fn parse_diff_hunks(
+    diff_text: &str,
+) -> Result<(Vec<String>, BTreeMap<String, DiffFile>), GuardError> {
+    parse_diff_sections(diff_text, DiffParseMode::GuardInspection)
+        .map(|parsed| (parsed.changed_files, parsed.files))
+        .map_err(|err| match err {
+            PrCheckError::UnsafePath(msg) => GuardError::UnsafePath(msg),
+            PrCheckError::MalformedDiff(msg) => GuardError::MalformedDiff(msg),
+        })
 }
 
 fn read_repo_file_lines(repo_root: &Path, rel_path: &str) -> Option<Vec<String>> {
@@ -2142,43 +2347,109 @@ fn apply_hunks(base: &[String], hunks: &[DiffHunk], reverse: bool) -> Vec<String
     out
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HunkStates {
     old: LexState,
     new: LexState,
     conflicting: bool,
 }
 
-fn prefix_state(lines: &[String], start: usize, empty: bool, lang: GuardLanguage) -> LexState {
-    // A zero-length range names the line before the insertion point.
-    let len = if empty {
-        start
-    } else {
-        start.saturating_sub(1)
-    };
-    let mut prefix = lines[..len.min(lines.len())].join("\n");
-    prefix.push('\n');
-    lex_code_from_state(&prefix, lang, false, LexState::default()).end_state
+struct LexCursor {
+    line: usize,
+    state: LexState,
 }
 
-fn compute_hunk_states(
-    file: &DiffFile,
-    lang: GuardLanguage,
-    repo_root: Option<&Path>,
-) -> Option<Vec<HunkStates>> {
-    if !lang.is_syntax_aware() {
-        return None;
+impl LexCursor {
+    fn new() -> Self {
+        Self {
+            line: 0,
+            state: LexState::default(),
+        }
     }
-    let root = repo_root?;
-    let file_lines = read_repo_file_lines(root, &file.path)?;
+
+    fn state_at(
+        &mut self,
+        lines: &[String],
+        start: usize,
+        empty: bool,
+        lang: GuardLanguage,
+        is_jsx: bool,
+    ) -> LexState {
+        // A zero-length range names the line before the insertion point.
+        let target = if empty {
+            start
+        } else {
+            start.saturating_sub(1)
+        }
+        .min(lines.len());
+        if target < self.line {
+            self.line = 0;
+            self.state = LexState::default();
+        }
+        if target > self.line {
+            let mut chunk = lines[self.line..target].join("\n");
+            chunk.push('\n');
+            let prev = std::mem::take(&mut self.state);
+            self.state = lex_code_from_state_opts(&chunk, lang, is_jsx, false, prev).end_state;
+            self.line = target;
+        }
+        self.state.clone()
+    }
+}
+
+#[derive(Default)]
+struct GuardEvalCache {
+    repo_files: HashMap<String, Option<Vec<String>>>,
+    hunk_states: HashMap<(String, GuardLanguage, bool), Option<Vec<HunkStates>>>,
+}
+
+impl GuardEvalCache {
+    fn repo_file_lines(&mut self, repo_root: Option<&Path>, rel_path: &str) -> Option<&[String]> {
+        let root = repo_root?;
+        if !self.repo_files.contains_key(rel_path) {
+            let loaded = read_repo_file_lines(root, rel_path);
+            self.repo_files.insert(rel_path.to_owned(), loaded);
+        }
+        self.repo_files.get(rel_path).and_then(Option::as_deref)
+    }
+
+    fn hunk_states_for<'a>(
+        &'a mut self,
+        file: &DiffFile,
+        lang: GuardLanguage,
+        is_jsx: bool,
+        repo_root: Option<&Path>,
+    ) -> Option<&'a [HunkStates]> {
+        if !lang.is_syntax_aware() || file.hunks.is_empty() {
+            return None;
+        }
+        let key = (file.path.clone(), lang, is_jsx);
+        if !self.hunk_states.contains_key(&key) {
+            let computed = self
+                .repo_file_lines(repo_root, &file.path)
+                .and_then(|file_lines| {
+                    compute_hunk_states_from_lines(file, file_lines, lang, is_jsx)
+                });
+            self.hunk_states.insert(key.clone(), computed);
+        }
+        self.hunk_states.get(&key).and_then(Option::as_deref)
+    }
+}
+
+fn compute_hunk_states_from_lines(
+    file: &DiffFile,
+    file_lines: &[String],
+    lang: GuardLanguage,
+    is_jsx: bool,
+) -> Option<Vec<HunkStates>> {
     let pre_ok = file
         .hunks
         .iter()
-        .all(|h| slice_matches_lines(&file_lines, h.old_start, &h.old_lines));
+        .all(|h| slice_matches_lines(file_lines, h.old_start, &h.old_lines));
     let post_ok = file
         .hunks
         .iter()
-        .all(|h| slice_matches_lines(&file_lines, h.new_start, &h.new_lines));
+        .all(|h| slice_matches_lines(file_lines, h.new_start, &h.new_lines));
     if !pre_ok && !post_ok {
         return None;
     }
@@ -2188,24 +2459,33 @@ fn compute_hunk_states(
         && post_ok
         && file.hunks.iter().any(|h| !h.old_lines.is_empty())
         && file.hunks.iter().any(|h| !h.new_lines.is_empty());
-    let reconstructed = apply_hunks(&file_lines, &file.hunks, post_ok);
+    let reconstructed = apply_hunks(file_lines, &file.hunks, post_ok);
     let (old_full, new_full) = if post_ok {
-        (&reconstructed, &file_lines)
+        (reconstructed.as_slice(), file_lines)
     } else {
-        (&file_lines, &reconstructed)
+        (file_lines, reconstructed.as_slice())
     };
-    let alternate = compare_both.then(|| apply_hunks(&file_lines, &file.hunks, false));
+    let alternate = compare_both.then(|| apply_hunks(file_lines, &file.hunks, false));
+    let mut old_cursor = LexCursor::new();
+    let mut new_cursor = LexCursor::new();
+    let mut alt_old_cursor = LexCursor::new();
+    let mut alt_new_cursor = LexCursor::new();
     let mut states = Vec::with_capacity(file.hunks.len());
     for h in &file.hunks {
-        let old_prefix =
-            |lines: &[String]| prefix_state(lines, h.old_start, h.old_lines.is_empty(), lang);
-        let new_prefix =
-            |lines: &[String]| prefix_state(lines, h.new_start, h.new_lines.is_empty(), lang);
-        let old = old_prefix(old_full);
-        let new = new_prefix(new_full);
-        let conflicting = alternate
-            .as_ref()
-            .is_some_and(|patched| old != old_prefix(&file_lines) || new != new_prefix(patched));
+        let old = old_cursor.state_at(old_full, h.old_start, h.old_lines.is_empty(), lang, is_jsx);
+        let new = new_cursor.state_at(new_full, h.new_start, h.new_lines.is_empty(), lang, is_jsx);
+        let conflicting = alternate.as_ref().is_some_and(|patched| {
+            let alt_old = alt_old_cursor.state_at(
+                file_lines,
+                h.old_start,
+                h.old_lines.is_empty(),
+                lang,
+                is_jsx,
+            );
+            let alt_new =
+                alt_new_cursor.state_at(patched, h.new_start, h.new_lines.is_empty(), lang, is_jsx);
+            old != alt_old || new != alt_new
+        });
         states.push(HunkStates {
             old,
             new,
@@ -2213,6 +2493,13 @@ fn compute_hunk_states(
         });
     }
     Some(states)
+}
+
+fn required_paths_match(guard: &Guard, changed: &[String]) -> bool {
+    guard.conditions.iter().all(|c| match c {
+        GuardCondition::RequiredPath { glob } => changed.iter().any(|p| glob_matches(glob, p)),
+        GuardCondition::AlsoContains { .. } | GuardCondition::UnlessContains { .. } => true,
+    })
 }
 
 fn conditions_match(
@@ -2234,36 +2521,188 @@ fn conditions_match(
     })
 }
 
-fn binary_diff_finding(guard: &Guard, path: &str, changed: &[String]) -> Option<GuardFinding> {
-    let required_paths_ok = guard.conditions.iter().all(|c| match c {
-        GuardCondition::RequiredPath { glob } => changed.iter().any(|p| glob_matches(glob, p)),
-        GuardCondition::AlsoContains { .. } | GuardCondition::UnlessContains { .. } => true,
-    });
-    required_paths_ok.then(|| GuardFinding {
+fn uninspected_finding(
+    guard: &Guard,
+    path: &str,
+    match_kind: &'static str,
+    prefix: &str,
+) -> GuardFinding {
+    GuardFinding {
         guard_id: guard.id.as_str().to_owned(),
         note_id: guard.note_id.as_str().to_owned(),
         mode: guard.mode,
         path: path.to_owned(),
         line: 0,
-        match_kind: "binary_diff",
-        reason: sanitize_single_line_capped(
-            &format!("binary diff cannot be inspected offline: {}", guard.reason),
-            240,
-        ),
+        match_kind,
+        reason: sanitize_single_line_capped(&format!("{prefix}: {}", guard.reason), 240),
         evidence: sanitize_single_line_capped(&guard.evidence, 240),
+    }
+}
+
+fn binary_diff_finding(guard: &Guard, path: &str, changed: &[String]) -> Option<GuardFinding> {
+    required_paths_match(guard, changed).then(|| {
+        uninspected_finding(
+            guard,
+            path,
+            "binary_diff",
+            "binary diff cannot be inspected offline",
+        )
+    })
+}
+
+#[derive(Clone, Copy)]
+struct EvalOptions<'a> {
+    include_hashes: bool,
+    repo_root: Option<&'a Path>,
+    check_ambiguity: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FileEvalCtx<'a> {
+    guard: &'a Guard,
+    path: &'a str,
+    lang: GuardLanguage,
+    is_jsx: bool,
+    pat_toks: &'a [Token],
+    changed: &'a [String],
+    opts: EvalOptions<'a>,
+}
+
+fn evaluate_moved_into_guarded_path(
+    ctx: FileEvalCtx<'_>,
+    cache: &mut GuardEvalCache,
+) -> Vec<GuardFinding> {
+    if !required_paths_match(ctx.guard, ctx.changed) {
+        return Vec::new();
+    }
+    let Some(lines) = cache
+        .repo_file_lines(ctx.opts.repo_root, ctx.path)
+        .map(<[String]>::to_vec)
+    else {
+        return vec![uninspected_finding(
+            ctx.guard,
+            ctx.path,
+            "rename_uninspected",
+            "pure rename into guarded path cannot be inspected offline",
+        )];
+    };
+    let line_count = lines.len();
+    let synthetic = DiffHunk {
+        old_start: 0,
+        new_start: 1,
+        old_lines: Vec::new(),
+        new_is_added: vec![true; line_count],
+        added_lines: lines.clone(),
+        new_lines: lines,
+    };
+    evaluate_hunk(ctx, &synthetic, HunkStates::default(), true)
+        .into_iter()
+        .collect()
+}
+
+fn evaluate_hunk(
+    ctx: FileEvalCtx<'_>,
+    hunk: &DiffHunk,
+    states: HunkStates,
+    has_context: bool,
+) -> Option<GuardFinding> {
+    let check_added = !has_context || states.new.is_unclosed();
+    let old_lex = lex_code_from_state_opts(
+        &hunk.old_lines.join("\n"),
+        ctx.lang,
+        ctx.is_jsx,
+        false,
+        states.old,
+    );
+    let new_lex = lex_code_from_state_opts(
+        &hunk.new_lines.join("\n"),
+        ctx.lang,
+        ctx.is_jsx,
+        false,
+        states.new,
+    );
+    let old_hits = match_positions(&old_lex.tokens, ctx.pat_toks);
+    let new_hits = match_positions(&new_lex.tokens, ctx.pat_toks);
+    let old_conds_ok = conditions_match(
+        &ctx.guard.conditions,
+        ctx.lang,
+        ctx.changed,
+        &old_lex.tokens,
+    );
+    let new_conds_ok = conditions_match(
+        &ctx.guard.conditions,
+        ctx.lang,
+        ctx.changed,
+        &new_lex.tokens,
+    );
+    let pattern_increased = new_hits.len() > old_hits.len() && new_conds_ok;
+    let condition_regressed = !new_hits.is_empty() && new_conds_ok && !old_conds_ok;
+    let pattern_triggered = pattern_increased || condition_regressed;
+    let pat_hit = pattern_triggered && !states.conflicting;
+    let hash_hit = ctx.opts.include_hashes
+        && !ctx.guard.reverted_hunk_hashes.is_empty()
+        && hash_normalized_code_lines(&hunk.added_lines.join("\n"), ctx.lang)
+            .is_some_and(|d| ctx.guard.reverted_hunk_hashes.contains(&d));
+    let (kind, mode) = match (pat_hit, hash_hit) {
+        (true, true) => ("pattern+reverted_hunk", ctx.guard.mode),
+        (true, false) => ("pattern", ctx.guard.mode),
+        (false, true) => ("reverted_hunk", ctx.guard.mode),
+        (false, false) => {
+            if !ctx.opts.check_ambiguity || !ctx.lang.is_syntax_aware() {
+                return None;
+            }
+            let uncertain_boundary = (!has_context
+                && (new_lex.end_state.is_unclosed() || old_lex.end_state.is_unclosed()))
+                || new_lex.unmatched_block_close;
+            let fresh_hit = check_added
+                && new_hits.is_empty()
+                && hunk_added_pattern_matches(hunk, ctx.lang, ctx.is_jsx, ctx.pat_toks);
+            let disputed_hit = states.conflicting && pattern_triggered;
+            let raw_hit = (states.conflicting || uncertain_boundary)
+                && raw_pattern_increased(hunk, &ctx.guard.pattern);
+            if !(fresh_hit || disputed_hit || raw_hit) {
+                return None;
+            }
+            ("ambiguous_lex_state", GuardMode::Warn)
+        }
+    };
+    let line = if pat_hit {
+        hunk_pattern_line(hunk, &new_hits, old_hits.len(), &new_lex.token_lines)
+    } else {
+        hunk.new_is_added
+            .iter()
+            .position(|&a| a)
+            .map_or(hunk.new_start, |off| hunk.new_start.saturating_add(off))
+    };
+    let reason = if kind == "ambiguous_lex_state" {
+        format!(
+            "ambiguous multiline string or comment boundary: {}",
+            ctx.guard.reason
+        )
+    } else {
+        ctx.guard.reason.clone()
+    };
+    Some(GuardFinding {
+        guard_id: ctx.guard.id.as_str().to_owned(),
+        note_id: ctx.guard.note_id.as_str().to_owned(),
+        mode,
+        path: ctx.path.to_owned(),
+        line,
+        match_kind: kind,
+        reason: sanitize_single_line_capped(&reason, 240),
+        evidence: sanitize_single_line_capped(&ctx.guard.evidence, 240),
     })
 }
 
 fn evaluate_guard(
     guard: &Guard,
     changed: &[String],
-    files: &[DiffFile],
-    include_hashes: bool,
-    repo_root: Option<&Path>,
-    check_ambiguity: bool,
+    files: &BTreeMap<String, DiffFile>,
+    opts: EvalOptions<'_>,
+    cache: &mut GuardEvalCache,
 ) -> Vec<GuardFinding> {
     let mut findings = Vec::new();
-    for file in files {
+    for file in files.values() {
         if !guard.paths.iter().any(|g| glob_matches(g, &file.path)) {
             continue;
         }
@@ -2273,78 +2712,65 @@ fn evaluate_guard(
             }
         }
         let lang = guard.language.resolve(&file.path);
+        let is_jsx = lang == GuardLanguage::Typescript && is_jsx_path(&file.path);
         let pat_toks = lex_code_from_state(&guard.pattern, lang, false, LexState::default()).tokens;
-        let hunk_states = compute_hunk_states(file, lang, repo_root);
-        let has_context = hunk_states.is_some();
+        let ctx = FileEvalCtx {
+            guard,
+            path: &file.path,
+            lang,
+            is_jsx,
+            pat_toks: &pat_toks,
+            changed,
+            opts,
+        };
 
-        let mut hunk_states = hunk_states.into_iter().flatten();
-        for hunk in &file.hunks {
-            let states = hunk_states.next().unwrap_or_default();
-            let check_added = !has_context || states.new.is_unclosed();
-            let old_lex = lex_code_from_state(&hunk.old_lines.join("\n"), lang, false, states.old);
-            let new_lex = lex_code_from_state(&hunk.new_lines.join("\n"), lang, false, states.new);
-            let old_hits = match_positions(&old_lex.tokens, &pat_toks);
-            let new_hits = match_positions(&new_lex.tokens, &pat_toks);
-            let old_conds_ok = conditions_match(&guard.conditions, lang, changed, &old_lex.tokens);
-            let new_conds_ok = conditions_match(&guard.conditions, lang, changed, &new_lex.tokens);
-            let pattern_increased = new_hits.len() > old_hits.len() && new_conds_ok;
-            let condition_regressed = !new_hits.is_empty() && new_conds_ok && !old_conds_ok;
-            let pattern_triggered = pattern_increased || condition_regressed;
-            let pat_hit = pattern_triggered && !states.conflicting;
-            let hash_hit = include_hashes
-                && !guard.reverted_hunk_hashes.is_empty()
-                && hash_normalized_code_lines(&hunk.added_lines.join("\n"), lang)
-                    .is_some_and(|d| guard.reverted_hunk_hashes.contains(&d));
-            let (kind, mode) = match (pat_hit, hash_hit) {
-                (true, true) => ("pattern+reverted_hunk", guard.mode),
-                (true, false) => ("pattern", guard.mode),
-                (false, true) => ("reverted_hunk", guard.mode),
-                (false, false) => {
-                    if !check_ambiguity || !lang.is_syntax_aware() {
-                        continue;
-                    }
-                    let uncertain_boundary = !has_context
-                        && (new_lex.end_state.is_unclosed()
-                            || old_lex.end_state.is_unclosed()
-                            || new_lex.unmatched_block_close);
-                    let fresh_hit = check_added
-                        && new_hits.is_empty()
-                        && hunk.added_pattern_matches(lang, &pat_toks);
-                    let disputed_hit = states.conflicting && pattern_triggered;
-                    let raw_hit = (states.conflicting || uncertain_boundary)
-                        && raw_pattern_increased(hunk, &guard.pattern);
-                    if !(fresh_hit || disputed_hit || raw_hit) {
-                        continue;
-                    }
-                    ("ambiguous_lex_state", GuardMode::Warn)
+        if file.is_rename && !file.is_binary {
+            let src_matched = file
+                .renamed_from
+                .as_deref()
+                .is_some_and(|src| guard.paths.iter().any(|g| glob_matches(g, src)));
+            if !src_matched {
+                let moved = evaluate_moved_into_guarded_path(ctx, cache);
+                if file.hunks.is_empty() {
+                    findings.extend(moved);
+                    continue;
                 }
-            };
-            let line = if pat_hit {
-                hunk.pattern_line(&new_hits, old_hits.len(), &new_lex.token_lines)
-            } else {
-                hunk.new_is_added
-                    .iter()
-                    .position(|&a| a)
-                    .map_or(hunk.new_start, |off| hunk.new_start.saturating_add(off))
-            };
-            let reason = if kind == "ambiguous_lex_state" {
-                format!(
-                    "ambiguous multiline string or comment boundary: {}",
-                    guard.reason
-                )
-            } else {
-                guard.reason.clone()
-            };
-            findings.push(GuardFinding {
-                guard_id: guard.id.as_str().to_owned(),
-                note_id: guard.note_id.as_str().to_owned(),
-                mode,
-                path: file.path.clone(),
-                line,
-                match_kind: kind,
-                reason: sanitize_single_line_capped(&reason, 240),
-                evidence: sanitize_single_line_capped(&guard.evidence, 240),
-            });
+                let hunk_states_opt = cache.hunk_states_for(file, lang, is_jsx, opts.repo_root);
+                let has_context = hunk_states_opt.is_some();
+                let mut hunk_findings = Vec::new();
+                for (idx, hunk) in file.hunks.iter().enumerate() {
+                    let states = hunk_states_opt
+                        .and_then(|slice| slice.get(idx))
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(finding) = evaluate_hunk(ctx, hunk, states, has_context) {
+                        hunk_findings.push(finding);
+                    }
+                }
+                let mut seen_hunk: BTreeSet<(usize, &'static str)> = BTreeSet::new();
+                for finding in hunk_findings {
+                    seen_hunk.insert((finding.line, finding.match_kind));
+                    findings.push(finding);
+                }
+                for finding in moved {
+                    if seen_hunk.insert((finding.line, finding.match_kind)) {
+                        findings.push(finding);
+                    }
+                }
+                continue;
+            }
+        }
+
+        let hunk_states_opt = cache.hunk_states_for(file, lang, is_jsx, opts.repo_root);
+        let has_context = hunk_states_opt.is_some();
+        for (idx, hunk) in file.hunks.iter().enumerate() {
+            let states = hunk_states_opt
+                .and_then(|slice| slice.get(idx))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(finding) = evaluate_hunk(ctx, hunk, states, has_context) {
+                findings.push(finding);
+            }
         }
     }
     findings
@@ -2384,9 +2810,15 @@ pub fn check_diff_with_guards_in_repo(
     repo_root: Option<&Path>,
 ) -> Result<GuardCheckReport, GuardError> {
     let (changed_files, files) = parse_diff_hunks(diff_text)?;
+    let opts = EvalOptions {
+        include_hashes: true,
+        repo_root,
+        check_ambiguity: true,
+    };
+    let mut cache = GuardEvalCache::default();
     let findings: Vec<GuardFinding> = guards
         .iter()
-        .flat_map(|g| evaluate_guard(g, &changed_files, &files, true, repo_root, true))
+        .flat_map(|g| evaluate_guard(g, &changed_files, &files, opts, &mut cache))
         .collect();
     let warn_count = findings
         .iter()
@@ -2482,13 +2914,24 @@ fn run_admission_for_lang(
         check_safe_examples(guard, sample_path, suffix),
     ];
 
+    let no_ctx = EvalOptions {
+        include_hashes: true,
+        repo_root: None,
+        check_ambiguity: false,
+    };
+    let no_hash = EvalOptions {
+        include_hashes: false,
+        repo_root: None,
+        check_ambiguity: false,
+    };
     let other_hits: Vec<String> = parse_diff_hunks(&bad_diff)
         .map(|(cf, files)| {
+            let mut cache = GuardEvalCache::default();
             other_guards
                 .iter()
                 .filter(|o| {
                     o.id != guard.id
-                        && !evaluate_guard(o, &cf, &files, true, None, false).is_empty()
+                        && !evaluate_guard(o, &cf, &files, no_ctx, &mut cache).is_empty()
                 })
                 .map(|o| o.id.as_str().to_owned())
                 .collect()
@@ -2509,11 +2952,15 @@ fn run_admission_for_lang(
 
     if let Some(prefix) = lang.comment_prefix() {
         let commented_ok = parse_diff_hunks(&transform_added(&bad_diff, prefix, false)).is_ok_and(
-            |(cf, files)| evaluate_guard(guard, &cf, &files, false, None, false).is_empty(),
+            |(cf, files)| {
+                let mut cache = GuardEvalCache::default();
+                evaluate_guard(guard, &cf, &files, no_hash, &mut cache).is_empty()
+            },
         );
         let unmasked_ok =
             parse_diff_hunks(&transform_added(&bad_diff, prefix, true)).is_ok_and(|(cf, files)| {
-                !evaluate_guard(guard, &cf, &files, false, None, false).is_empty()
+                let mut cache = GuardEvalCache::default();
+                !evaluate_guard(guard, &cf, &files, no_hash, &mut cache).is_empty()
             });
         checks.push(AdmissionCheck {
             name: "comment_to_code",
@@ -2545,9 +2992,15 @@ fn check_safe_examples(guard: &Guard, sample_path: &str, suffix: &str) -> Admiss
         .enumerate()
         .filter_map(|(i, ex)| {
             let d = example_to_diff(ex, sample_path);
+            let opts = EvalOptions {
+                include_hashes: true,
+                repo_root: None,
+                check_ambiguity: false,
+            };
             match parse_diff_hunks(&d) {
                 Ok((cf, files))
-                    if evaluate_guard(guard, &cf, &files, true, None, false).is_empty() =>
+                    if evaluate_guard(guard, &cf, &files, opts, &mut GuardEvalCache::default())
+                        .is_empty() =>
                 {
                     None
                 }
@@ -2577,9 +3030,15 @@ fn check_example(
     diff: &str,
     include_hashes: bool,
 ) -> AdmissionCheck {
+    let opts = EvalOptions {
+        include_hashes,
+        repo_root: None,
+        check_ambiguity: false,
+    };
     match parse_diff_hunks(diff) {
         Ok((cf, files))
-            if !evaluate_guard(guard, &cf, &files, include_hashes, None, false).is_empty() =>
+            if !evaluate_guard(guard, &cf, &files, opts, &mut GuardEvalCache::default())
+                .is_empty() =>
         {
             AdmissionCheck {
                 name,
@@ -2591,7 +3050,14 @@ fn check_example(
             let matched_as_text = if lang.is_syntax_aware() {
                 let mut text_guard = guard.clone();
                 text_guard.language = GuardLanguage::Text;
-                !evaluate_guard(&text_guard, &cf, &files, include_hashes, None, false).is_empty()
+                !evaluate_guard(
+                    &text_guard,
+                    &cf,
+                    &files,
+                    opts,
+                    &mut GuardEvalCache::default(),
+                )
+                .is_empty()
             } else {
                 false
             };
@@ -2698,7 +3164,7 @@ fn transform_added(diff_text: &str, prefix: &str, unmask: bool) -> String {
         return String::new();
     };
     let mut out = String::new();
-    for file in files {
+    for file in files.into_values() {
         let _ = write!(out, "--- a/{}\n+++ b/{}\n", file.path, file.path);
         for hunk in file.hunks {
             let mut old_out: Vec<String> = hunk.old_lines.iter().map(|l| format!("-{l}")).collect();
@@ -2745,7 +3211,7 @@ fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, GuardErro
 fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), GuardError> {
     let file_name = path
         .file_name()
-        .ok_or_else(|| GuardError::UnsafePath(path.display().to_string()))?;
+        .ok_or_else(|| GuardError::UnsafePath(display_path_name(path)))?;
     let parent = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())

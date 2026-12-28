@@ -192,6 +192,81 @@ fn secrets_scan_is_linear_on_repeated_token_and_raw_strings() {
             "quadratic blowup on {pattern:?}: small={d_small:?}, large={d_large:?}"
         );
     }
+
+    // P2 #9: 1 MiB repeated `password=` chain ending in `xxx` must stay linear.
+    let unit = "password=";
+    let count = (1024 * 1024 - 3) / unit.len();
+    let mut chain = unit.repeat(count);
+    chain.push_str("xxx");
+    let start = Instant::now();
+    let hits = scan_text("body", &chain);
+    let elapsed = start.elapsed();
+    assert!(hits.is_empty(), "expected placeholder chain to be clean");
+    assert!(
+        elapsed <= std::time::Duration::from_secs(2),
+        "quadratic placeholder chain blowup: 1 MiB took {elapsed:?}"
+    );
+
+    // Nested parens must not stack-overflow; repeated `a(` and `${` must stay linear.
+    let nested = format!("password={}{}", "a(".repeat(16_000), ")".repeat(16_000));
+    let _ = scan_text("body", &nested);
+
+    for (unit, suffix) in [("password=a(", "xxx"), ("password=${", "}")] {
+        let mut s = unit.repeat(16_000);
+        s.push_str(suffix);
+        let t0 = Instant::now();
+        let _ = scan_text("body", &s);
+        let dt = t0.elapsed();
+        assert!(
+            dt <= std::time::Duration::from_secs(2),
+            "quadratic blowup on {unit:?} + {suffix:?}: {dt:?}"
+        );
+    }
+
+    // Quoted placeholder chain must stay linear (trailing quote must not bust memo reuse).
+    let quoted_chain = format!("\"{}xxx\"", "password=".repeat(2_048));
+    let t0 = Instant::now();
+    let quoted_hits = scan_text("body", &quoted_chain);
+    let quoted_dt = t0.elapsed();
+    assert!(
+        quoted_hits.is_empty(),
+        "expected quoted placeholder chain to be clean: {quoted_hits:?}"
+    );
+    assert!(
+        quoted_dt <= std::time::Duration::from_secs(2),
+        "quadratic blowup on quoted_chain: {quoted_dt:?}"
+    );
+
+    // Balanced nested `a(` + placeholder + `)` and braced `${`/`{{` placeholder chains
+    // (including alternating `${` + plain) must stay linear.
+    let balanced_single = format!("password={}xxx{}", "a(".repeat(4_000), ")".repeat(4_000));
+    let balanced_repeated = format!("{}xxx{}", "password=a(".repeat(4_000), ")".repeat(4_000));
+    let braced_dollar = format!("{}xxx}}", "password=${".repeat(16_000));
+    let braced_double = format!("{}xxx}}}}", "password={{".repeat(16_000));
+    let braced_alternating = format!("{}xxx}}", "password=${password=".repeat(8_000));
+    let trailing_call_chain = format!("{}xxx()", "password=".repeat(4_096));
+    let trailing_open_paren = format!("{}(", "password=xxx&".repeat(4_000));
+    let trailing_close_paren = format!("{})", "password=xxx&".repeat(4_000));
+    let braced_open_paren = format!("{}xxx(", "password=${".repeat(4_000));
+    for (label, sample) in [
+        ("balanced_single", &balanced_single),
+        ("balanced_repeated", &balanced_repeated),
+        ("braced_dollar", &braced_dollar),
+        ("braced_double", &braced_double),
+        ("braced_alternating", &braced_alternating),
+        ("trailing_call_chain", &trailing_call_chain),
+        ("trailing_open_paren", &trailing_open_paren),
+        ("trailing_close_paren", &trailing_close_paren),
+        ("braced_open_paren", &braced_open_paren),
+    ] {
+        let t0 = Instant::now();
+        let _ = scan_text("body", sample);
+        let dt = t0.elapsed();
+        assert!(
+            dt <= std::time::Duration::from_secs(2),
+            "quadratic blowup on {label}: {dt:?}"
+        );
+    }
 }
 
 #[test]

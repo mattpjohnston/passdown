@@ -1720,10 +1720,10 @@ fn condition_regression_catches_removed_safety_check_and_added_risk() -> Result<
         pattern: "allow_cleanup".to_owned(),
     }];
     unless_rust.bad_example =
-        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +10,2 @@\n fs::remove_dir_all(tmp);\n-allow_cleanup();\n}\n"
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +10,2 @@\n fs::remove_dir_all(tmp);\n-allow_cleanup();\n }\n"
             .to_owned();
     unless_rust.bad_variant =
-        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,2 +2,2 @@\n-fs::remove_dir_all(tmp); allow_cleanup();\n+fs::remove_dir_all(tmp);\n"
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,1 +2,1 @@\n-fs::remove_dir_all(tmp); allow_cleanup();\n+fs::remove_dir_all(tmp);\n"
             .to_owned();
     let unless_gate = run_admission_gate(&unless_rust, &[]);
     assert!(unless_gate.passed, "{:?}", unless_gate.checks);
@@ -3074,4 +3074,550 @@ fn guard_record_reset_clears_status_warning_and_is_idempotent() -> Result<(), Bo
     );
 
     check_guard_record_reset_idempotence_and_errors(repo_s, data_s)
+}
+
+#[test]
+fn guard_diff_mnemonic_noprefix_combined_stale_dest_and_truncated() -> Result<(), Box<dyn Error>> {
+    let mut block_guard = sample_rust_guard("no-rmdir", "dont-rmdir")?;
+    block_guard.mode = GuardMode::Block;
+
+    // P1 #1: mnemonic prefix text and binary diffs are normalized and blocked.
+    let mnemonic_text = "diff --git c/src/lib.rs w/src/lib.rs\n--- c/src/lib.rs\n+++ w/src/lib.rs\n@@ -0,0 +1,1 @@\n+let _ = fs::remove_dir_all(target);\n";
+    let rep = check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], mnemonic_text)?;
+    assert_eq!(rep.block_count, 1);
+    assert_eq!(rep.findings[0].path, "src/lib.rs");
+
+    let mnemonic_bin =
+        "diff --git c/src/lib.rs w/src/lib.rs\nBinary files c/src/lib.rs and w/src/lib.rs differ\n";
+    let rep = check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], mnemonic_bin)?;
+    assert_eq!(rep.block_count, 1);
+    assert_eq!(rep.findings[0].path, "src/lib.rs");
+    assert_eq!(rep.findings[0].match_kind, "binary_diff");
+
+    // P3 #12: noprefix preserves real b/ directory paths.
+    let mut b_guard = block_guard.clone();
+    b_guard.paths = vec!["b/**/*.rs".to_owned()];
+    let noprefix_b = "diff --git b/api.rs b/api.rs\n--- b/api.rs\n+++ b/api.rs\n@@ -0,0 +1,1 @@\n+fs::remove_dir_all(target);\n";
+    let rep = check_diff_with_guards(&[b_guard], vec![], noprefix_b)?;
+    assert_eq!(rep.block_count, 1);
+    assert_eq!(rep.findings[0].path, "b/api.rs");
+
+    let noprefix_b_src = "diff --git b/src/api.rs b/src/api.rs\n--- b/src/api.rs\n+++ b/src/api.rs\n@@ -0,0 +1,1 @@\n+fs::remove_dir_all(target);\n";
+    assert_no_findings(&block_guard, noprefix_b_src)?;
+
+    // P1 #2: combined diff hunks (@@@) fail closed in guards.
+    for combined in [
+        "diff --cc src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@@ -1,1 -1,1 +1,2 @@@\n ok\n++fs::remove_dir_all(x);\n",
+        "diff --combined src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@@ -1,1 -1,1 +1,2 @@@\n ok\n++fs::remove_dir_all(x);\n",
+    ] {
+        assert!(
+            matches!(
+                check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], combined),
+                Err(passdown::guards::GuardError::MalformedDiff(_))
+            ),
+            "expected MalformedDiff for {combined:?}"
+        );
+    }
+
+    // P2 #4: rename with text hunk does not leak git_dest to a following standalone Binary files line.
+    let stale_dest = "\
+diff --git a/docs/old.md b/docs/new.md
+similarity index 80%
+rename from docs/old.md
+rename to docs/new.md
+--- a/docs/old.md
++++ b/docs/new.md
+@@ -1,1 +1,1 @@
+-old
++new
+Binary files a/src/lib.rs and b/src/lib.rs differ
+";
+    let rep = check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], stale_dest)?;
+    assert!(rep.changed_files.iter().any(|p| p == "src/lib.rs"));
+    assert_eq!(rep.block_count, 1);
+    assert_eq!(rep.findings[0].path, "src/lib.rs");
+    assert_eq!(rep.findings[0].match_kind, "binary_diff");
+
+    // P3 #13: truncated hunk fails closed in guards.
+    let truncated = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,4 @@\n-old\n+new\n";
+    assert!(matches!(
+        check_diff_with_guards(&[block_guard], vec![], truncated),
+        Err(passdown::guards::GuardError::MalformedDiff(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn pure_rename_into_guarded_path_inspects_or_fails_closed() -> Result<(), Box<dyn Error>> {
+    let mut block_guard = sample_rust_guard("no-rmdir", "dont-rmdir")?;
+    block_guard.mode = GuardMode::Block;
+    let pure_rename = "\
+diff --git a/scratch/bad.rs b/src/bad.rs
+similarity index 100%
+rename from scratch/bad.rs
+rename to src/bad.rs
+";
+
+    // Without repo_root: fails closed as rename_uninspected respecting Block mode.
+    let no_repo = check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], pure_rename)?;
+    assert_eq!(no_repo.block_count, 1);
+    assert_eq!(no_repo.findings[0].match_kind, "rename_uninspected");
+    assert_eq!(no_repo.findings[0].path, "src/bad.rs");
+
+    // With warn guard and missing file: respects Warn mode.
+    let mut warn_guard = block_guard.clone();
+    warn_guard.mode = GuardMode::Warn;
+    let tmp = tempfile::tempdir()?;
+    let missing =
+        check_diff_with_guards_in_repo(&[warn_guard], vec![], pure_rename, Some(tmp.path()))?;
+    assert_eq!(missing.warn_count, 1);
+    assert_eq!(missing.block_count, 0);
+    assert_eq!(missing.findings[0].match_kind, "rename_uninspected");
+
+    // With repo_root containing bad code: catches exact line number as pattern.
+    fs::create_dir_all(tmp.path().join("src"))?;
+    fs::write(
+        tmp.path().join("src/bad.rs"),
+        "pub fn clean() {}\npub fn boom(p: &str) {\n    let _ = fs::remove_dir_all(p);\n}\n",
+    )?;
+    let hit = check_diff_with_guards_in_repo(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        pure_rename,
+        Some(tmp.path()),
+    )?;
+    assert_eq!(hit.block_count, 1);
+    assert_eq!(hit.findings[0].match_kind, "pattern");
+    assert_eq!(hit.findings[0].line, 3);
+
+    // With repo_root containing clean code: zero findings.
+    fs::write(tmp.path().join("src/bad.rs"), "pub fn clean() {}\n")?;
+    let clean = check_diff_with_guards_in_repo(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        pure_rename,
+        Some(tmp.path()),
+    )?;
+    assert_eq!(clean.findings, []);
+
+    // Rename already inside guarded path does not re-scan whole file.
+    let intra_rename = "\
+diff --git a/src/a.rs b/src/b.rs
+similarity index 100%
+rename from src/a.rs
+rename to src/b.rs
+";
+    let intra = check_diff_with_guards_in_repo(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        intra_rename,
+        Some(tmp.path()),
+    )?;
+    assert_eq!(intra.findings, []);
+
+    // Partial rename with hunk and pure copy into guarded path both inspect destination file.
+    fs::write(
+        tmp.path().join("src/bad.rs"),
+        "pub fn head() {}\npub fn body(p: &str) {\n    fs::remove_dir_all(p);\n}\n",
+    )?;
+    let partial_rename = "\
+diff --git a/scratch/bad.rs b/src/bad.rs
+similarity index 90%
+rename from scratch/bad.rs
+rename to src/bad.rs
+--- a/scratch/bad.rs
++++ b/src/bad.rs
+@@ -1,1 +1,1 @@
+-pub fn old_head() {}
++pub fn head() {}
+";
+    let partial = check_diff_with_guards_in_repo(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        partial_rename,
+        Some(tmp.path()),
+    )?;
+    assert_eq!(partial.block_count, 1);
+    assert_eq!(partial.findings[0].line, 3);
+
+    let pure_copy = "\
+diff --git a/scratch/bad.rs b/src/bad.rs
+similarity index 100%
+copy from scratch/bad.rs
+copy to src/bad.rs
+";
+    let copied =
+        check_diff_with_guards_in_repo(&[block_guard], vec![], pure_copy, Some(tmp.path()))?;
+    assert_eq!(copied.block_count, 1);
+    assert_eq!(copied.findings[0].line, 3);
+    Ok(())
+}
+
+#[test]
+fn jsx_text_apostrophes_and_urls_do_not_hide_code_expressions() -> Result<(), Box<dyn Error>> {
+    let guard = Guard {
+        id: NoteId::parse("no-eval-jsx")?,
+        note_id: NoteId::parse("dont-eval")?,
+        mode: GuardMode::Block,
+        paths: vec!["web/**/*.tsx".to_owned(), "web/**/*.jsx".to_owned()],
+        language: GuardLanguage::Auto,
+        pattern: "eval(".to_owned(),
+        bad_example: "const out = eval(input);".to_owned(),
+        bad_variant: "const res = eval(\n  payload\n);".to_owned(),
+        safe_examples: vec!["const s = 'eval(x)';".to_owned()],
+        reverted_hunk_hashes: Vec::new(),
+        reason: "Do not call eval".to_owned(),
+        evidence: "Security review".to_owned(),
+        created: TODAY.parse()?,
+        owner: "web".to_owned(),
+        conditions: Vec::new(),
+    };
+
+    for path in ["web/view.tsx", "web/view.jsx"] {
+        for expr in [
+            "<p>Don't {eval(x)}</p>",
+            "<a>https://x.test {eval(x)}</a>",
+            "<p>Say \"hi\" {eval(x)}</p>",
+            "<div title=\"a > b\">It's ok {eval(x)}</div>",
+            "<>Don't {eval(x)}</>",
+        ] {
+            let rep = check_diff_with_guards(
+                std::slice::from_ref(&guard),
+                vec![],
+                &single_file_diff(path, &[], &[expr]),
+            )?;
+            assert_eq!(rep.block_count, 1, "{path}: {expr}: {:?}", rep.findings);
+            assert_eq!(rep.findings[0].match_kind, "pattern", "{path}: {expr}");
+        }
+        // Mid-JSX hunk without repo context handles apostrophes and URLs.
+        let paired_rep = check_diff_with_guards(
+            std::slice::from_ref(&guard),
+            vec![],
+            &single_file_diff(path, &[], &["Don't {eval(x)} can't"]),
+        )?;
+        assert_eq!(paired_rep.block_count, 1, "{path}: paired apostrophes");
+        assert_eq!(paired_rep.findings[0].match_kind, "pattern");
+
+        let url_rep = check_diff_with_guards(
+            std::slice::from_ref(&guard),
+            vec![],
+            &single_file_diff(path, &[], &["https://x.test {eval(x)}"]),
+        )?;
+        assert_eq!(url_rep.findings.len(), 1, "{path}: mid-jsx url");
+        assert_eq!(url_rep.findings[0].match_kind, "ambiguous_lex_state");
+    }
+
+    // JSX tag and attribute guards continue to fire on tag names and `{{`.
+    let tag_guard = Guard {
+        id: NoteId::parse("no-old-btn")?,
+        pattern: "<OldButton".to_owned(),
+        bad_example: "<OldButton />".to_owned(),
+        bad_variant: "<OldButton id=\"x\" />".to_owned(),
+        safe_examples: vec!["<NewButton />".to_owned()],
+        ..guard.clone()
+    };
+    assert_eq!(
+        check_diff_with_guards(
+            &[tag_guard],
+            vec![],
+            &single_file_diff("web/view.tsx", &[], &["<OldButton />"]),
+        )?
+        .block_count,
+        1
+    );
+    let inner_html_guard = Guard {
+        id: NoteId::parse("no-danger")?,
+        pattern: "dangerouslySetInnerHTML={{".to_owned(),
+        bad_example: "<div dangerouslySetInnerHTML={{__html: x}} />".to_owned(),
+        bad_variant: "<span dangerouslySetInnerHTML={{ __html: y }} />".to_owned(),
+        safe_examples: vec!["<div>{x}</div>".to_owned()],
+        ..guard.clone()
+    };
+    assert_eq!(
+        check_diff_with_guards(
+            &[inner_html_guard],
+            vec![],
+            &single_file_diff(
+                "web/view.tsx",
+                &[],
+                &["<div dangerouslySetInnerHTML={{__html: x}} />"],
+            ),
+        )?
+        .block_count,
+        1
+    );
+
+    // Preserve JSX string, comment, generic arrow, and literal-text negative controls.
+    for safe_line in [
+        "const s = \"eval(x)\";",
+        "const s = 'eval(x)';",
+        "// https://x.test eval(x)",
+        "const u = \"https://x.test\"; // eval(x)",
+        "<div>{\"eval(x)\"}</div>",
+        "<div>{/* eval(x) */}</div>",
+        "<p>Don't eval(x)</p>",
+        "const f = <T>(x: T) => x; // eval(x)",
+    ] {
+        assert_no_findings(&guard, &single_file_diff("web/view.tsx", &[], &[safe_line]))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn large_diff_processing_and_incremental_lexer_stay_fast_and_accurate() -> Result<(), Box<dyn Error>>
+{
+    use std::fmt::Write as _;
+    use std::time::{Duration, Instant};
+
+    let mut guard = sample_rust_guard("no-rmdir", "dont-rmdir")?;
+    guard.mode = GuardMode::Block;
+    let mut second_guard = sample_rust_guard("no-rmdir-2", "dont-rmdir")?;
+    second_guard.paths = vec!["src/**/*.rs".to_owned()];
+
+    // P2 #10: 20,000 binary entries finish quickly without O(n^2) scans.
+    let mut bin_diff = String::with_capacity(20_000 * 50);
+    for idx in 0..20_000 {
+        let _ = writeln!(
+            bin_diff,
+            "Binary files a/assets/f{idx}.bin and b/assets/f{idx}.bin differ"
+        );
+    }
+    let start = Instant::now();
+    let rep = check_diff_with_guards(std::slice::from_ref(&guard), vec![], &bin_diff)?;
+    assert_eq!(rep.changed_files.len(), 20_000);
+    assert_eq!(rep.findings, []);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "binary diff took too long: {:?}",
+        start.elapsed()
+    );
+
+    // Incremental lexer state across multiple hunks with block comment spanning hunk 1->2.
+    let tmp = tempfile::tempdir()?;
+    fs::create_dir_all(tmp.path().join("src"))?;
+    let mut lines: Vec<String> = vec!["pub fn f() {".to_owned()];
+    lines.extend((0..10).map(|i| format!("    let v{i} = {i};")));
+    lines.push("    /* start".to_owned()); // line 12
+    lines.push("    fs::remove_dir_all(commented);".to_owned()); // line 13 (in comment)
+    lines.push("    end */".to_owned()); // line 14
+    lines.extend((10..20).map(|i| format!("    let v{i} = {i};")));
+    lines.push("    fs::remove_dir_all(live);".to_owned()); // line 25 (live)
+    lines.push("}".to_owned());
+    fs::write(
+        tmp.path().join("src/multi.rs"),
+        format!("{}\n", lines.join("\n")),
+    )?;
+
+    let multi_hunk = "\
+--- a/src/multi.rs
++++ b/src/multi.rs
+@@ -12,2 +12,2 @@
+     /* start
+-    let old = 1;
++    fs::remove_dir_all(commented);
+@@ -24,2 +24,2 @@
+     let v19 = 19;
+-    let live = 0;
++    fs::remove_dir_all(live);
+";
+    let multi_rep = check_diff_with_guards_in_repo(
+        &[guard, second_guard],
+        vec![],
+        multi_hunk,
+        Some(tmp.path()),
+    )?;
+    assert_eq!(multi_rep.findings.len(), 2, "{:?}", multi_rep.findings);
+    assert!(multi_rep.findings.iter().all(|f| f.line == 25));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn guards_loader_errors_omit_absolute_parent_paths() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let guards_dir = tmp.path().join("private-slot").join("guards");
+    fs::create_dir_all(&guards_dir)?;
+    let outside = tmp.path().join("outside.toml");
+    fs::write(&outside, "id = \"x\"\n")?;
+    std::os::unix::fs::symlink(&outside, guards_dir.join("link.toml"))?;
+
+    let loaded = load_guards_dir(&guards_dir, true)?;
+    assert_eq!(loaded.corrupt.len(), 1);
+    let err_msg = &loaded.corrupt[0].error;
+    let parent_str = tmp.path().to_string_lossy();
+    assert!(
+        err_msg.contains("link.toml"),
+        "expected file name in error: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains(parent_str.as_ref()),
+        "absolute parent path leaked in corrupt guard error: {err_msg}"
+    );
+
+    let missing_dir = tmp.path().join("missing-parent").join("missing-guards");
+    let missing_err = load_guards_dir(&missing_dir, true)
+        .err()
+        .ok_or("expected missing guards dir error")?
+        .to_string();
+    assert!(missing_err.contains("missing-guards"), "{missing_err}");
+    assert!(!missing_err.contains(parent_str.as_ref()), "{missing_err}");
+    Ok(())
+}
+
+#[test]
+fn partial_rename_still_checks_staged_hunks_when_dest_is_clean() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    fs::create_dir_all(tmp.path().join("src/auth"))?;
+    fs::write(
+        tmp.path().join("src/auth/moved.rs"),
+        "pub fn clean() -> u32 { 1 }\n",
+    )?;
+    let guard = Guard {
+        id: NoteId::parse("no-eval-auth")?,
+        note_id: NoteId::parse("dont-eval")?,
+        mode: GuardMode::Block,
+        paths: vec!["src/auth/**".to_owned()],
+        language: GuardLanguage::Rust,
+        pattern: "eval(".to_owned(),
+        bad_example: "eval(1);".to_owned(),
+        bad_variant: "eval(2);".to_owned(),
+        safe_examples: vec!["safe(1);".to_owned()],
+        ..sample_rust_guard("no-eval-auth", "dont-eval")?
+    };
+    let diff = "\
+diff --git a/src/misc/old.rs b/src/auth/moved.rs
+similarity index 80%
+rename from src/misc/old.rs
+rename to src/auth/moved.rs
+--- a/src/misc/old.rs
++++ b/src/auth/moved.rs
+@@ -1,1 +1,1 @@
+-pub fn clean() -> u32 { 1 }
++pub fn bad() { eval(1); }
+";
+    let rep = check_diff_with_guards_in_repo(&[guard], vec![], diff, Some(tmp.path()))?;
+    assert_eq!(rep.findings.len(), 1, "{:?}", rep.findings);
+    assert_eq!(rep.findings[0].path, "src/auth/moved.rs");
+    assert_eq!(rep.findings[0].line, 1);
+    assert_eq!(rep.findings[0].mode, GuardMode::Block);
+    Ok(())
+}
+
+#[test]
+fn tsx_generic_arrows_and_js_keyword_quotes_stay_accurate() -> Result<(), Box<dyn Error>> {
+    let guard = Guard {
+        id: NoteId::parse("no-eval-tsx")?,
+        note_id: NoteId::parse("dont-eval")?,
+        mode: GuardMode::Block,
+        paths: vec!["**/*.tsx".to_owned()],
+        language: GuardLanguage::Auto,
+        pattern: "eval(".to_owned(),
+        bad_example: "const out = eval(input);".to_owned(),
+        bad_variant: "eval(x)".to_owned(),
+        safe_examples: vec!["const out = safe(input);".to_owned()],
+        ..sample_rust_guard("no-eval-tsx", "dont-eval")?
+    };
+    for (path, added, should_flag) in [
+        (
+            "src/a.tsx",
+            "const f = <T extends { id: string }>(x: T) => eval(x);",
+            true,
+        ),
+        (
+            "src/b.tsx",
+            "const f = <T extends {}>(x: T) => eval(x);",
+            true,
+        ),
+        (
+            "src/c.tsx",
+            "const f = <T = \"a\">(x: T) => x;\neval(z);",
+            true,
+        ),
+        ("src/d.tsx", "const g = () => { return'eval(x)'; };", false),
+        ("src/e.tsx", "<p>Don't {eval(x)} can't</p>", true),
+        (
+            "src/f.tsx",
+            "const label = <Label title=\"a,b\">(eval(x))</Label>;",
+            false,
+        ),
+        (
+            "src/g.tsx",
+            "const label = <Label title=\"a extends b\">(eval(x))</Label>;",
+            false,
+        ),
+        (
+            "src/h.tsx",
+            "const f = <T extends { id: string; key: number }>(x: T) => eval(x);",
+            true,
+        ),
+        ("src/i.tsx", "const g = <T,>\n  (x: T) => eval(x);", true),
+        (
+            "src/j.tsx",
+            "const label = <Label>(eval(x)\nmore)</Label>;",
+            false,
+        ),
+        (
+            "src/k.tsx",
+            "const label = <Label data-extends=\"a\">(eval(x))</Label>;",
+            false,
+        ),
+        (
+            "src/l.tsx",
+            "const f = <T = string>(\n  x: T\n) => eval(x);",
+            true,
+        ),
+        (
+            "src/m.tsx",
+            "const label = <Label>(\n  eval(x)\n): example</Label>;",
+            false,
+        ),
+        (
+            "src/n.tsx",
+            "const label = <Label>(eval(x)): note</Label>;",
+            false,
+        ),
+        (
+            "src/o.tsx",
+            "const f = <T = string>(\n  x: T\n): T => eval(x);",
+            true,
+        ),
+        (
+            "src/p.tsx",
+            "const f = <T = string>(x: T): { a: T; b: T } => eval(x);",
+            true,
+        ),
+        (
+            "src/q.tsx",
+            "const f = <T = string>(x: T): {\n  a: T\n} => eval(x);",
+            true,
+        ),
+        (
+            "src/r.tsx",
+            "const f = <T = string>(\n  x: T\n): Promise<\n  T\n> => eval(x);",
+            true,
+        ),
+    ] {
+        let lines: Vec<&str> = added.lines().collect();
+        let diff = single_file_diff(path, &[], &lines);
+        let rep = check_diff_with_guards(std::slice::from_ref(&guard), vec![], &diff)?;
+        if should_flag {
+            assert_eq!(
+                rep.block_count, 1,
+                "path={path} added={added:?} findings={:?}",
+                rep.findings
+            );
+            assert_eq!(
+                rep.findings[0].match_kind, "pattern",
+                "path={path} added={added:?} findings={:?}",
+                rep.findings
+            );
+        } else {
+            assert!(
+                rep.findings.is_empty(),
+                "path={path} added={added:?} findings={:?}",
+                rep.findings
+            );
+        }
+    }
+    Ok(())
 }
