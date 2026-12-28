@@ -7,20 +7,21 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
 use crate::note::{
-    parse_note, serialize_note, Label, Note, NoteError, NoteId, PinKind, Sharing, Status,
-    MAX_NOTE_BYTES,
+    parse_note, serialize_note, CalendarDate, Label, Note, NoteError, NoteId, PinKind, Sharing,
+    SourceKind, Status, MAX_NOTE_BYTES,
 };
-use crate::project::{discover_repo, ProjectPaths, RepoInfo};
+use crate::project::{discover_repo, normalize_lexically, ProjectPaths, RepoInfo};
 use crate::sanitize::{sanitize_single_line, sanitize_single_line_capped};
 use crate::secrets::{has_secret_text, redact_if_secret, scan_note, scan_text, Finding, Severity};
 use crate::section::{normalize_line_endings, sha256_hex};
 use crate::share::digests_equal_ct;
 use crate::store::{write_atomic, write_atomic_private, ProjectLock};
+use crate::truth_check::{check_note, Audience, CheckOptions, Verdict};
 
 pub const INDEX_START_MARKER: &str = "<!-- passdown:how-index:start -->";
 pub const INDEX_END_MARKER: &str = "<!-- passdown:how-index:end -->";
@@ -378,11 +379,34 @@ fn finalize_handover(
 /// Preview, write, or check the bounded team-shared `how`-note index in `<worktree_root>/AGENTS.md`.
 ///
 /// Inspects `.passdown/notes/` and external repo `notes/` only; private notes are never read.
+/// Uses the current UTC calendar date for expiry and truth checks.
+///
+/// # Errors
+///
+/// Returns [`HandoverError`] for unsafe paths/symlinks, malformed markers, clock errors, or I/O errors.
+pub fn run_agents_index(req: &AgentsIndexRequest<'_>) -> Result<AgentsIndexOutcome, HandoverError> {
+    let today = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs() / 86_400).ok())
+        .and_then(CalendarDate::from_unix_days)
+        .ok_or_else(|| HandoverError::Store("system clock out of range".to_owned()))?;
+    run_agents_index_on(req, today)
+}
+
+/// Preview, write, or check the bounded team-shared `how`-note index in
+/// `<worktree_root>/AGENTS.md` evaluated against `today`.
+///
+/// Inspects `.passdown/notes/` and external repo `notes/` only; private notes are never read.
+/// Expired or stale notes emit pointer-only lines with no body text.
 ///
 /// # Errors
 ///
 /// Returns [`HandoverError`] for unsafe paths/symlinks, malformed markers, or I/O errors.
-pub fn run_agents_index(req: &AgentsIndexRequest<'_>) -> Result<AgentsIndexOutcome, HandoverError> {
+pub fn run_agents_index_on(
+    req: &AgentsIndexRequest<'_>,
+    today: CalendarDate,
+) -> Result<AgentsIndexOutcome, HandoverError> {
     let ctx = resolve_repo_context(req.repo_root)?;
     let targets = resolve_team_targets(&ctx, req.configured_external_dir, req.external_repo_arg)?;
     let agents_md = ctx.canon_repo.join("AGENTS.md");
@@ -407,7 +431,7 @@ pub fn run_agents_index(req: &AgentsIndexRequest<'_>) -> Result<AgentsIndexOutco
         select_team_how_notes(&scan.notes);
     let note_count = eligible.len();
     let shown_count = note_count.min(MAX_INDEX_ENTRIES);
-    let block = format_index_block(&eligible);
+    let block = format_index_block(&eligible, &ctx.canon_repo, &agents_md, today);
     let make = |status: &str| AgentsIndexReport {
         status: status.to_owned(),
         scope: "team_only",
@@ -1330,8 +1354,15 @@ fn read_and_parse_note(path: &Path, expected_id: &NoteId) -> Result<(Note, Strin
     Ok((note, sha256))
 }
 
+fn display_file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("note file")
+}
+
 fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, HandoverError> {
     let _ = check_file_and_canon(path, "file")?;
+    let name = display_file_name(path);
     let pre_meta = fs::symlink_metadata(path)
         .map_err(|e| HandoverError::UnsafePath(format!("cannot inspect file: {e}")))?;
     if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
@@ -1340,10 +1371,10 @@ fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, H
         ));
     }
     let file = fs::File::open(path)
-        .map_err(|e| HandoverError::Store(format!("cannot open {}: {e}", path.display())))?;
+        .map_err(|e| HandoverError::Store(format!("cannot open {name}: {e}")))?;
     let open_meta = file
         .metadata()
-        .map_err(|e| HandoverError::Store(format!("cannot stat {}: {e}", path.display())))?;
+        .map_err(|e| HandoverError::Store(format!("cannot stat {name}: {e}")))?;
     if !open_meta.is_file() {
         return Err(HandoverError::UnsafePath(
             "refusing non-regular file".to_owned(),
@@ -1361,11 +1392,10 @@ fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, H
     let mut bytes = Vec::new();
     file.take(u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX))
         .read_to_end(&mut bytes)
-        .map_err(|e| HandoverError::Store(format!("cannot read {}: {e}", path.display())))?;
+        .map_err(|e| HandoverError::Store(format!("cannot read {name}: {e}")))?;
     if bytes.len() > max_bytes {
         return Err(HandoverError::Store(format!(
-            "file {} exceeds maximum size of {max_bytes} bytes",
-            path.display()
+            "file {name} exceeds maximum size of {max_bytes} bytes"
         )));
     }
     Ok(bytes)
@@ -1406,7 +1436,34 @@ fn select_team_how_notes(notes: &[ScannedNote]) -> (Vec<&Note>, usize, usize) {
     (eligible, excluded_secrets, excluded_personal)
 }
 
-fn format_index_block(notes: &[&Note]) -> Option<String> {
+fn cites_agents_md(note: &Note, repo_root: &Path, agents_md: &Path) -> bool {
+    let canon_agents = fs::canonicalize(agents_md).ok();
+    note.header.sources.iter().any(|src| {
+        if matches!(src.kind, SourceKind::External | SourceKind::Command) {
+            return false;
+        }
+        let norm = normalize_lexically(Path::new(&src.location));
+        if norm
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("AGENTS.md"))
+        {
+            return true;
+        }
+        if let Some(canon_target) = &canon_agents {
+            if let Ok(resolved) = fs::canonicalize(repo_root.join(&src.location)) {
+                return &resolved == canon_target;
+            }
+        }
+        false
+    })
+}
+
+fn format_index_block(
+    notes: &[&Note],
+    repo_root: &Path,
+    agents_md: &Path,
+    today: CalendarDate,
+) -> Option<String> {
     if notes.is_empty() {
         return None;
     }
@@ -1429,24 +1486,48 @@ fn format_index_block(notes: &[&Note]) -> Option<String> {
         } else {
             "how".to_owned()
         };
-        let first_line = note
-            .body
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("See note for steps.");
-        let stripped = first_line.trim_start_matches('#').trim();
-        let summary_base = if stripped.is_empty() {
-            first_line
+        let hint = esc(&sanitize_single_line_capped(&raw_hint, 60));
+        // Notes citing the root AGENTS.md itself always render as pointers so
+        // writing the managed index block cannot invalidate its own hash check.
+        let show_body = !cites_agents_md(note, repo_root, agents_md)
+            && matches!(
+                check_note(
+                    note,
+                    &CheckOptions {
+                        repo_root: Some(repo_root),
+                        today,
+                        audience: Audience::Team,
+                        blind_review: false,
+                        external_snapshots: &[],
+                    },
+                )
+                .verdict,
+                Verdict::Valid | Verdict::UncheckedHow { .. }
+            );
+        if show_body {
+            let first_line = note
+                .body
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("See note for steps.");
+            let stripped = first_line.trim_start_matches('#').trim();
+            let summary_base = if stripped.is_empty() {
+                first_line
+            } else {
+                stripped
+            };
+            lines.push(format!(
+                "- `{}` ({hint}): {}",
+                note.header.id,
+                esc(&sanitize_single_line_capped(summary_base, 90))
+            ));
         } else {
-            stripped
-        };
-        lines.push(format!(
-            "- `{}` ({}): {}",
-            note.header.id,
-            esc(&sanitize_single_line_capped(&raw_hint, 60)),
-            esc(&sanitize_single_line_capped(summary_base, 90))
-        ));
+            lines.push(format!(
+                "- `{}` ({hint}): run `passdown show {}`",
+                note.header.id, note.header.id
+            ));
+        }
     }
     if notes.len() > MAX_INDEX_ENTRIES {
         lines.push(format!(

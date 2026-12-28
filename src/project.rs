@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -41,6 +42,12 @@ pub enum ProjectError {
 
     #[error("invalid project configuration at {path}: {reason}")]
     InvalidProjectConfig { path: PathBuf, reason: String },
+
+    #[error("refusing to store Passdown data inside repository {repo_path} (resolved data directory: {data_path})")]
+    DataDirInsideRepository {
+        data_path: PathBuf,
+        repo_path: PathBuf,
+    },
 }
 
 /// Discovered git repository metadata computed purely from the filesystem.
@@ -144,21 +151,24 @@ pub fn discover_repo(start: &Path) -> Result<Option<RepoInfo>, ProjectError> {
     Ok(None)
 }
 
-/// Canonicalize a git remote URL so equivalent SSH, HTTPS, HTTP, and `git://`
-/// remotes yield the exact same identifier.
+/// Canonicalize a git remote URL or already-normalized `host[:port]/path`
+/// identifier so equivalent SSH, HTTPS, HTTP, and `git://` remotes yield the
+/// exact same identifier.
 ///
 /// Strips `userinfo@`, default ports (`:22` for `ssh`, `:443` for `https`,
 /// `:80` for `http`), trailing `/`, and trailing `.git`, and lowercases host
-/// and path on network URLs while preserving non-default ports. Local
-/// filesystem paths (including `file://` URLs and Windows drive paths) preserve
-/// case.
+/// and path on network URLs while preserving non-default ports. Recognized
+/// local filesystem paths (including `file://` URLs and Windows drive paths)
+/// preserve case. Raw Git config remotes are parsed via
+/// `normalize_git_remote_url` so suffixless relative paths also preserve case.
 #[must_use]
 pub fn normalize_remote_url(raw: &str) -> String {
-    normalize_remote_url_opt(raw, None)
+    normalize_remote_url_opt(raw, None, false)
 }
 
-/// Canonicalize a git remote URL, resolving relative local remotes (such as
-/// `../origin.git` or `./repo`) against `base_dir`.
+/// Canonicalize a git remote URL or already-normalized `host[:port]/path`
+/// identifier, resolving relative local remotes (such as `../origin.git` or
+/// `./repo`) against `base_dir`.
 ///
 /// Network URLs (`https://`, `http://`, `ssh://`, `git://`, SCP `user@host:path`)
 /// are normalized identically to [`normalize_remote_url`]. Local filesystem paths
@@ -167,7 +177,15 @@ pub fn normalize_remote_url(raw: &str) -> String {
 #[must_use]
 pub fn normalize_remote_url_with_base(raw: &str, base_dir: &Path) -> String {
     let base = (!base_dir.as_os_str().is_empty()).then_some(base_dir);
-    normalize_remote_url_opt(raw, base)
+    normalize_remote_url_opt(raw, base, false)
+}
+
+/// Parse a raw Git remote URL from `.git/config`, treating suffixless bare
+/// paths (such as `vendor/Origin`) as local filesystem remotes relative to
+/// `base_dir` while preserving case.
+fn normalize_git_remote_url(raw: &str, base_dir: &Path) -> String {
+    let base = (!base_dir.as_os_str().is_empty()).then_some(base_dir);
+    normalize_remote_url_opt(raw, base, true)
 }
 
 /// Compute the path-based fallback project identifier for `common_dir`
@@ -185,7 +203,7 @@ pub fn legacy_path_project_id(common_dir: &Path) -> String {
 pub fn compute_project_id(remote_url: Option<&str>, common_dir: &Path) -> String {
     let base_dir = remote_base_dir(common_dir, false);
     let normalized = remote_url
-        .map(|raw| normalize_remote_url_with_base(raw, base_dir))
+        .map(|raw| normalize_git_remote_url(raw, base_dir))
         .filter(|normalized| !normalized.is_empty());
     project_id_from_normalized_remote(normalized.as_deref(), common_dir)
 }
@@ -267,7 +285,7 @@ where
 pub fn check_not_network_fs(path: &Path) -> Result<(), ProjectError> {
     #[cfg(target_os = "linux")]
     {
-        let resolved = resolve_path_for_mount_check(path)?;
+        let resolved = resolve_intended_path(path)?;
         let mounts = match read_bounded_utf8(Path::new("/proc/mounts"), MAX_GIT_CONFIG_BYTES) {
             Ok(text) => text,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -348,25 +366,33 @@ fn select_project_slot(
 ///
 /// # Errors
 ///
-/// Returns [`ProjectError`] if `repo_root` is not a repository, `data_dir` is
+/// Returns [`ProjectError`] if `repo_root` is not a repository, `data_dir`
+/// resolves inside the repository checkout or git directories, `data_dir` is
 /// on a network mount, an existing `project.toml` is corrupt, or disk I/O fails.
 pub fn init_project(repo_root: &Path, data_dir: &Path) -> Result<ProjectPaths, ProjectError> {
     let repo = discover_repo(repo_root)?
         .ok_or_else(|| ProjectError::NotARepository(repo_root.to_path_buf()))?;
-    check_not_network_fs(data_dir)?;
+    let resolved_data_dir = reject_path_inside_repo(&repo, data_dir)?;
+    check_not_network_fs(&resolved_data_dir)?;
 
-    let (active_id, paths, existing) = select_project_slot(data_dir, &repo)?;
+    let (active_id, paths, existing) = select_project_slot(&resolved_data_dir, &repo)?;
+    let resolved_paths = ProjectPaths {
+        project_id: paths.project_id.clone(),
+        root_dir: reject_path_inside_repo(&repo, &paths.root_dir)?,
+        notes_dir: reject_path_inside_repo(&repo, &paths.notes_dir)?,
+        state_dir: reject_path_inside_repo(&repo, &paths.state_dir)?,
+    };
 
-    fs::create_dir_all(&paths.notes_dir).map_err(|err| {
+    fs::create_dir_all(&resolved_paths.notes_dir).map_err(|err| {
         ProjectError::Io(format!(
             "cannot create {}: {err}",
-            paths.notes_dir.display()
+            resolved_paths.notes_dir.display()
         ))
     })?;
-    fs::create_dir_all(&paths.state_dir).map_err(|err| {
+    fs::create_dir_all(&resolved_paths.state_dir).map_err(|err| {
         ProjectError::Io(format!(
             "cannot create {}: {err}",
-            paths.state_dir.display()
+            resolved_paths.state_dir.display()
         ))
     })?;
 
@@ -397,10 +423,10 @@ pub fn init_project(repo_root: &Path, data_dir: &Path) -> Result<ProjectPaths, P
     };
 
     if let Some(config) = config_to_write {
-        save_project_config(&paths, &config)?;
+        save_project_config(&resolved_paths, &config)?;
     }
 
-    Ok(paths)
+    Ok(project_paths(data_dir, &paths.project_id))
 }
 
 /// Read `project.toml` for `paths`, returning `Ok(None)` if it does not exist.
@@ -440,6 +466,14 @@ pub fn save_project_config(
             path: config_path.clone(),
             reason: sanitize_single_line_capped(&err.to_string(), 200),
         })?;
+    if serialized.len() > MAX_PROJECT_CONFIG_BYTES {
+        return Err(ProjectError::InvalidProjectConfig {
+            path: config_path,
+            reason: format!(
+                "serialized project configuration exceeds {MAX_PROJECT_CONFIG_BYTES} bytes"
+            ),
+        });
+    }
     write_atomic(&config_path, serialized.as_bytes())
 }
 
@@ -500,7 +534,7 @@ fn load_repo_at(worktree_root: &Path, dot_git: &Path) -> Result<RepoInfo, Projec
     let remote_url = config_info
         .remote_url
         .as_deref()
-        .map(|raw| normalize_remote_url_with_base(raw, base_dir))
+        .map(|raw| normalize_git_remote_url(raw, base_dir))
         .filter(|s| !s.is_empty());
     let project_id = project_id_from_normalized_remote(remote_url.as_deref(), &common_dir);
 
@@ -956,7 +990,11 @@ fn parse_git_config_value(raw_value: &str) -> String {
     out
 }
 
-fn normalize_remote_url_opt(raw: &str, base_dir: Option<&Path>) -> String {
+fn normalize_remote_url_opt(
+    raw: &str,
+    base_dir: Option<&Path>,
+    treat_bare_as_local: bool,
+) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -977,11 +1015,16 @@ fn normalize_remote_url_opt(raw: &str, base_dir: Option<&Path>) -> String {
         return normalize_unc_path(trimmed);
     }
 
-    if let Some((host, path)) = split_scp_url(trimmed) {
-        return format_normalized_host_path(host, path);
+    match split_scp_url(trimmed) {
+        ScpParse::Scp(host, path) => return format_normalized_host_path(host, path),
+        ScpParse::HostPortPath => {
+            let lower = trimmed.to_ascii_lowercase();
+            return strip_trailing_git_and_slashes(&lower).to_owned();
+        }
+        ScpParse::NotScp => {}
     }
 
-    if is_local_fs_path(trimmed) {
+    if treat_bare_as_local || is_local_fs_path(trimmed) {
         return normalize_local_fs_path(trimmed, base_dir);
     }
 
@@ -1288,43 +1331,62 @@ fn split_host_and_port(host_port: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn split_scp_url(raw: &str) -> Option<(&str, &str)> {
+enum ScpParse<'a> {
+    Scp(&'a str, &'a str),
+    HostPortPath,
+    NotScp,
+}
+
+fn split_scp_url(raw: &str) -> ScpParse<'_> {
     // Handle bracketed IPv6 literals such as `git@[2001:db8::1]:Org/Repo.git`.
     let colon = if let Some(open_bracket) = raw.find('[') {
-        let close_bracket = raw.get(open_bracket..)?.find(']')? + open_bracket;
-        let rel_colon = raw.get(close_bracket + 1..)?.find(':')?;
+        let Some(close_rel) = raw.get(open_bracket..).and_then(|s| s.find(']')) else {
+            return ScpParse::NotScp;
+        };
+        let close_bracket = open_bracket + close_rel;
+        let Some(rel_colon) = raw.get(close_bracket + 1..).and_then(|s| s.find(':')) else {
+            return ScpParse::NotScp;
+        };
         close_bracket + 1 + rel_colon
     } else {
-        raw.find(':')?
+        let Some(idx) = raw.find(':') else {
+            return ScpParse::NotScp;
+        };
+        idx
     };
-    let before = raw.get(..colon)?;
-    let after = raw.get(colon + 1..)?;
+    let (Some(before), Some(after)) = (raw.get(..colon), raw.get(colon + 1..)) else {
+        return ScpParse::NotScp;
+    };
 
     // Reject paths containing slashes before `:` (local paths) or single-letter Windows drives.
     if before.is_empty() || before.contains('/') || before.contains('\\') {
-        return None;
+        return ScpParse::NotScp;
     }
 
     let (has_userinfo, host) = match before.rfind('@') {
-        Some(at) => (true, before.get(at + 1..)?),
+        Some(at) => match before.get(at + 1..) {
+            Some(h) => (true, h),
+            None => return ScpParse::NotScp,
+        },
         None => (false, before),
     };
     if host.is_empty() {
-        return None;
+        return ScpParse::NotScp;
     }
     if !has_userinfo && host.len() == 1 && host.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return None;
+        return ScpParse::NotScp;
     }
 
-    // Preserve idempotency for already-normalized `host:port/path` values.
+    // Preserve existing `host:port/path` behavior (including raw `work:1234/Repo.git`
+    // remotes and already-normalized network IDs) instead of treating them as local paths.
     if !has_userinfo {
         let first_segment = after.split('/').next().unwrap_or("");
         if !first_segment.is_empty() && first_segment.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
+            return ScpParse::HostPortPath;
         }
     }
 
-    Some((host, after))
+    ScpParse::Scp(host, after)
 }
 
 fn format_normalized_host_path(host: &str, path: &str) -> String {
@@ -1382,45 +1444,123 @@ where
     }
 }
 
-#[cfg(target_os = "linux")]
-fn resolve_path_for_mount_check(path: &Path) -> Result<PathBuf, ProjectError> {
-    let absolute = normalize_lexically(&if path.is_absolute() {
+fn reject_path_inside_repo(repo: &RepoInfo, path: &Path) -> Result<PathBuf, ProjectError> {
+    let resolved = resolve_intended_path(path)?;
+    let primary_root = if repo.common_dir.file_name() == Some(OsStr::new(".git")) {
+        repo.common_dir.parent()
+    } else {
+        None
+    };
+    for root in [
+        Some(repo.worktree_root.as_path()),
+        Some(repo.git_dir.as_path()),
+        Some(repo.common_dir.as_path()),
+        primary_root,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if resolved.starts_with(root) {
+            return Err(ProjectError::DataDirInsideRepository {
+                data_path: resolved,
+                repo_path: root.to_path_buf(),
+            });
+        }
+    }
+    Ok(resolved)
+}
+
+enum PathStep {
+    Prefix(OsString),
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn push_path_steps_front(queue: &mut VecDeque<PathStep>, path: &Path) {
+    for comp in path.components().rev() {
+        let step = match comp {
+            Component::Prefix(prefix) => PathStep::Prefix(prefix.as_os_str().to_os_string()),
+            Component::RootDir => PathStep::Root,
+            Component::CurDir => continue,
+            Component::ParentDir => PathStep::Parent,
+            Component::Normal(name) => PathStep::Normal(name.to_os_string()),
+        };
+        queue.push_front(step);
+    }
+}
+
+fn resolve_intended_path(path: &Path) -> Result<PathBuf, ProjectError> {
+    let start = if path.is_absolute() {
         path.to_path_buf()
     } else {
         let cwd = std::env::current_dir().map_err(|err| {
             ProjectError::Io(format!("cannot determine current directory: {err}"))
         })?;
         cwd.join(path)
-    });
+    };
 
-    let mut suffix: Vec<OsString> = Vec::new();
-    let mut probe = absolute.as_path();
+    let mut pending = VecDeque::new();
+    push_path_steps_front(&mut pending, &start);
+    let mut resolved = PathBuf::new();
+    let mut symlink_hops = 0usize;
 
-    loop {
-        match fs::canonicalize(probe) {
-            Ok(mut canon) => {
-                for comp in suffix.into_iter().rev() {
-                    canon.push(comp);
-                }
-                return Ok(canon);
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                if let Some(name) = probe.file_name() {
-                    suffix.push(name.to_os_string());
-                }
-                match probe.parent() {
-                    Some(parent) if parent != probe => probe = parent,
-                    _ => return Ok(absolute),
+    while let Some(step) = pending.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => resolved.push(prefix),
+            PathStep::Root => resolved.push(Component::RootDir.as_os_str()),
+            PathStep::Parent => {
+                if resolved.parent().is_some() {
+                    resolved.pop();
                 }
             }
-            Err(err) => {
-                return Err(ProjectError::Io(format!(
-                    "cannot resolve {}: {err}",
-                    probe.display()
-                )));
+            PathStep::Normal(name) => {
+                resolved.push(name);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > 40 {
+                            return Err(ProjectError::Io(format!(
+                                "too many symlink levels resolving {}",
+                                path.display()
+                            )));
+                        }
+                        let target = fs::read_link(&resolved).map_err(|read_err| {
+                            ProjectError::Io(format!(
+                                "cannot resolve symlink {}: {read_err}",
+                                resolved.display()
+                            ))
+                        })?;
+                        if target.is_absolute() {
+                            resolved.clear();
+                        } else if target.has_root() {
+                            resolved = resolved
+                                .components()
+                                .take_while(|c| matches!(c, Component::Prefix(_)))
+                                .collect();
+                        } else {
+                            resolved.pop();
+                        }
+                        push_path_steps_front(&mut pending, &target);
+                    }
+                    Ok(_) => {
+                        if let Ok(canon) = fs::canonicalize(&resolved) {
+                            resolved = canon;
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(ProjectError::Io(format!(
+                            "cannot resolve {}: {err}",
+                            resolved.display()
+                        )));
+                    }
+                }
             }
         }
     }
+
+    Ok(resolved)
 }
 
 fn parse_mounts_network_fs(mounts_content: &str, target: &Path) -> Option<String> {

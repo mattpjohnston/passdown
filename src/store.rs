@@ -396,10 +396,11 @@ impl NoteStore {
     /// - On equal status, the earlier layer wins (private before repo-shared
     ///   before external), keeping ordering deterministic.
     ///
-    /// Rejects symlinks and non-regular files in every layer and treats
-    /// `ENOTDIR` on a secondary layer path (for example `.passdown` as a
-    /// regular file) as a corrupt secondary layer without disabling private
-    /// notes.
+    /// Rejects symlinks and non-regular files in every layer and records
+    /// unreadable secondary layers (including `ENOTDIR` when `.passdown` is a
+    /// regular file) in `corrupt` without disabling private notes. While a
+    /// secondary layer is unreadable, any tombstones (`Withdrawn` or `Wrong`)
+    /// inside it cannot be observed.
     ///
     /// # Errors
     ///
@@ -434,7 +435,23 @@ impl NoteStore {
             if !seen_canon_dirs.insert(canon) {
                 continue;
             }
-            let (report, layer_corrupt_ids) = load_notes_dir_with_ids(extra_dir, Some(&prefix))?;
+            let (report, layer_corrupt_ids) =
+                match load_notes_dir_with_ids(extra_dir, Some(&prefix)) {
+                    Ok(loaded) => loaded,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let error = if has_secret_text("error", &msg) {
+                            "error redacted (secret detected)".to_owned()
+                        } else {
+                            msg
+                        };
+                        corrupt.push(CorruptNote {
+                            file_name: prefix,
+                            error,
+                        });
+                        continue;
+                    }
+                };
             corrupt_ids.extend(layer_corrupt_ids);
             for note in report.notes {
                 merge_note_entry(&mut merged, note, false);

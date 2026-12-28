@@ -1836,3 +1836,59 @@ fn codex_receipt_persists_for_shared_external_layer_note() -> Result<(), Box<dyn
     assert_eq!(shown["body"], "Use WAL for concurrent readers.");
     Ok(())
 }
+
+#[test]
+fn external_snapshot_matching_normalizes_trailing_slashes_and_whitespace(
+) -> Result<(), Box<dyn Error>> {
+    use passdown::truth_check::{check_note, Audience, CheckOptions, ExternalSnapshot};
+
+    let (dir, repo, data) = setup_project()?;
+    let (notes_dir, state_dir) = project_paths(&data)?;
+    let store = NoteStore::new(notes_dir, state_dir);
+    let page_text = "WAL keeps writes sequential.\n";
+    let snap_path = dir.path().join("page.txt");
+    fs::write(&snap_path, page_text)?;
+
+    store.save_note(&sample_external_note(
+        "slash-source",
+        "https://example.invalid/guide/",
+    )?)?;
+    let shown = show_json(
+        "slash-source",
+        &repo,
+        &data,
+        "2026-12-26",
+        0,
+        &[
+            "--external-text",
+            &format!("https://example.invalid/guide={}", path_str(&snap_path)?),
+            "--external-version",
+            "https://example.invalid/guide=v1",
+        ],
+    )?;
+    assert_eq!(shown["verdict"], "valid");
+    assert_eq!(shown["body"], "Use WAL for concurrent readers.");
+
+    // Reverse direction: note without trailing slash matches snapshot with trailing slash + spaces.
+    let no_slash_note = sample_external_note("plain-source", "https://example.invalid/guide")?;
+    let matched = check_note(
+        &no_slash_note,
+        &CheckOptions {
+            repo_root: None,
+            today: CalendarDate::new(2026, 12, 26)?,
+            audience: Audience::SelfAuthor,
+            blind_review: false,
+            external_snapshots: &[ExternalSnapshot {
+                location: "  https://example.invalid/guide///  ".to_owned(),
+                text: page_text.to_owned(),
+                version: Some("v1".to_owned()),
+            }],
+        },
+    );
+    assert_eq!(matched.verdict, Verdict::Valid);
+    assert_eq!(
+        matched.body.as_deref(),
+        Some("Use WAL for concurrent readers.")
+    );
+    Ok(())
+}

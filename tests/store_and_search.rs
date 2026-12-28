@@ -1805,3 +1805,290 @@ fn missing_quote_reports_source_location_and_flag_like_note_id_rejected() {
         Err(NoteError::MissingQuote("docs/runbook.md".to_owned()))
     );
 }
+
+#[test]
+fn init_project_rejects_data_dir_inside_checkout_gitdir_and_symlinks() -> Result<(), Box<dyn Error>>
+{
+    use passdown::project::{init_project, ProjectError};
+
+    let tmp = tempfile::tempdir()?;
+    let primary = tmp.path().join("primary");
+    common::make_git_repo(
+        &primary,
+        "main",
+        Some("https://github.com/example/init-guard.git"),
+    )?;
+    let wt = tmp.path().join("wt");
+    let wt_gitdir = primary.join(".git/worktrees/wt");
+    fs::create_dir_all(&wt_gitdir)?;
+    write_file(&wt_gitdir.join("HEAD"), "ref: refs/heads/topic\n")?;
+    write_file(&wt_gitdir.join("commondir"), "../..\n")?;
+    fs::create_dir_all(&wt)?;
+    write_file(
+        &wt.join(".git"),
+        &format!("gitdir: {}\n", wt_gitdir.display()),
+    )?;
+
+    let bad_inside = [
+        primary.clone(),
+        primary.join("nested/data"),
+        primary.join("a/../b"),
+        primary.join(".git/passdown-data"),
+        wt.clone(),
+        wt.join("data"),
+    ];
+    for target in &bad_inside {
+        let err = init_project(&wt, target)
+            .err()
+            .ok_or("expected rejection for repo-contained data_dir")?;
+        assert!(
+            matches!(err, ProjectError::DataDirInsideRepository { .. }),
+            "unexpected error for {}: {err:?}",
+            target.display()
+        );
+        if target != &primary && target != &wt {
+            assert!(
+                !target.exists(),
+                "init_project must not create {}",
+                target.display()
+            );
+        }
+    }
+    assert!(!primary.join("projects").exists());
+    assert!(!wt.join("projects").exists());
+    assert!(!primary.join("nested").exists());
+    assert!(!primary.join("b").exists());
+    assert!(!primary.join(".git/passdown-data").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn init_project_rejects_symlink_escapes_and_preserves_caller_path() -> Result<(), Box<dyn Error>> {
+    use passdown::project::{discover_repo, init_project, load_project, ProjectError};
+
+    let tmp = tempfile::tempdir()?;
+    let primary = tmp.path().join("primary");
+    common::make_git_repo(
+        &primary,
+        "main",
+        Some("https://github.com/example/init-symlink.git"),
+    )?;
+
+    let link_to_repo = tmp.path().join("link-to-repo");
+    std::os::unix::fs::symlink(&primary, &link_to_repo)?;
+    assert!(matches!(
+        init_project(&primary, &link_to_repo.join("future-store")),
+        Err(ProjectError::DataDirInsideRepository { .. })
+    ));
+    assert!(!primary.join("future-store").exists());
+
+    let repo_sub = primary.join("sub");
+    fs::create_dir_all(&repo_sub)?;
+    let link_to_sub = tmp.path().join("link-to-sub");
+    std::os::unix::fs::symlink(&repo_sub, &link_to_sub)?;
+    assert!(matches!(
+        init_project(&primary, &link_to_sub.join("../escaped-store")),
+        Err(ProjectError::DataDirInsideRepository { .. })
+    ));
+    assert!(!primary.join("escaped-store").exists());
+
+    let dangling_via_sub = tmp.path().join("dangling-via-sub");
+    std::os::unix::fs::symlink(link_to_sub.join("../dangling-store"), &dangling_via_sub)?;
+    assert!(matches!(
+        init_project(&primary, &dangling_via_sub),
+        Err(ProjectError::DataDirInsideRepository { .. })
+    ));
+    assert!(!primary.join("dangling-store").exists());
+
+    let dangling_into_repo = tmp.path().join("dangling-into-repo");
+    std::os::unix::fs::symlink(primary.join("dangling-target"), &dangling_into_repo)?;
+    assert!(matches!(
+        init_project(&primary, &dangling_into_repo.join("store")),
+        Err(ProjectError::DataDirInsideRepository { .. })
+    ));
+    assert!(!primary.join("dangling-target").exists());
+
+    let info = discover_repo(&primary)?.ok_or("missing repo")?;
+    let outside_data = tmp.path().join("outside-data");
+    let slot_parent = outside_data.join("projects");
+    fs::create_dir_all(&slot_parent)?;
+    std::os::unix::fs::symlink(
+        primary.join("slot-escape"),
+        slot_parent.join(&info.project_id),
+    )?;
+    assert!(matches!(
+        init_project(&primary, &outside_data),
+        Err(ProjectError::DataDirInsideRepository { .. })
+    ));
+    assert!(!primary.join("slot-escape").exists());
+
+    // Symlinked data_dir outside the repo succeeds and keeps caller-path parity with load_project.
+    let real_outside = tmp.path().join("real-outside");
+    fs::create_dir_all(&real_outside)?;
+    let link_outside = tmp.path().join("link-outside");
+    std::os::unix::fs::symlink(&real_outside, &link_outside)?;
+    let init_paths = init_project(&primary, &link_outside)?;
+    let (_, _, loaded_paths) = load_project(&primary, &link_outside)?.ok_or("missing project")?;
+    assert_eq!(init_paths, loaded_paths);
+    assert!(init_paths.root_dir.starts_with(&link_outside));
+    Ok(())
+}
+
+#[test]
+fn suffixless_relative_git_remotes_resolve_against_repo_base_preserving_case(
+) -> Result<(), Box<dyn Error>> {
+    use passdown::project::{compute_project_id, discover_repo, normalize_remote_url};
+
+    let tmp = tempfile::tempdir()?;
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    common::make_git_repo(&repo_a, "main", Some("vendor/Origin"))?;
+    common::make_git_repo(&repo_b, "main", Some("vendor/Origin"))?;
+
+    let info_a = discover_repo(&repo_a)?.ok_or("missing repo_a")?;
+    let info_b = discover_repo(&repo_b)?.ok_or("missing repo_b")?;
+    assert_ne!(info_a.project_id, info_b.project_id);
+    assert_ne!(info_a.remote_url, info_b.remote_url);
+    assert!(info_a
+        .remote_url
+        .as_deref()
+        .is_some_and(|u| u.ends_with("/repo-a/vendor/Origin")));
+    assert!(info_b
+        .remote_url
+        .as_deref()
+        .is_some_and(|u| u.ends_with("/repo-b/vendor/Origin")));
+
+    let upper_id = compute_project_id(Some("vendor/Origin"), &info_a.common_dir);
+    let lower_id = compute_project_id(Some("vendor/origin"), &info_a.common_dir);
+    assert_eq!(info_a.project_id, upper_id);
+    assert_ne!(upper_id, lower_id);
+
+    // Public identifier normalization stays idempotent on already-normalized network IDs.
+    assert_eq!(
+        normalize_remote_url("github.com/org/repo"),
+        "github.com/org/repo"
+    );
+
+    // Raw remotes shaped like `host:1234/Repo.git` preserve prior `host:1234/repo` identity across clones.
+    let clone_a = tmp.path().join("clone-a");
+    let clone_b = tmp.path().join("clone-b");
+    common::make_git_repo(&clone_a, "main", Some("work:1234/Repo.git"))?;
+    common::make_git_repo(&clone_b, "main", Some("work:1234/Repo.git"))?;
+    let ca = discover_repo(&clone_a)?.ok_or("missing clone_a")?;
+    let cb = discover_repo(&clone_b)?.ok_or("missing clone_b")?;
+    assert_eq!(ca.remote_url.as_deref(), Some("work:1234/repo"));
+    assert_eq!(cb.remote_url.as_deref(), Some("work:1234/repo"));
+    assert_eq!(ca.project_id, cb.project_id);
+    Ok(())
+}
+
+#[test]
+fn save_project_config_enforces_max_bytes_before_write() -> Result<(), Box<dyn Error>> {
+    use passdown::project::{init_project, load_project_config, save_project_config, ProjectError};
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    common::make_git_repo(
+        &repo,
+        "main",
+        Some("https://github.com/example/cfg-size.git"),
+    )?;
+    let paths = init_project(&repo, &data)?;
+    let orig_bytes = fs::read_to_string(paths.config_path())?;
+    let mut cfg = load_project_config(&paths)?.ok_or("missing config")?;
+    cfg.dismissed_review_ids = (0..1_200)
+        .map(|i| format!("dismissed-review-note-identifier-padding-{i:06}"))
+        .collect();
+
+    let err = save_project_config(&paths, &cfg)
+        .err()
+        .ok_or("expected oversized config error")?;
+    assert!(matches!(err, ProjectError::InvalidProjectConfig { .. }));
+    assert_eq!(fs::read_to_string(paths.config_path())?, orig_bytes);
+    assert!(load_project_config(&paths)?.is_some());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn load_all_layered_records_unreadable_extra_dir_as_corrupt() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let priv_notes = tmp.path().join("priv/notes");
+    let priv_state = tmp.path().join("priv/state");
+    let extra_notes = tmp.path().join("repo/.passdown/notes");
+    fs::create_dir_all(&priv_notes)?;
+    fs::create_dir_all(&priv_state)?;
+    fs::create_dir_all(&extra_notes)?;
+
+    let store = NoteStore::new(priv_notes, priv_state);
+    store.save_note(&sample_code_note(
+        "priv-keep",
+        Label::Why,
+        "src/lib.rs",
+        "Private note survives unreadable secondary layer.",
+    )?)?;
+
+    let orig_mode = fs::metadata(&extra_notes)?.permissions();
+    fs::set_permissions(&extra_notes, fs::Permissions::from_mode(0o000))?;
+    let root_bypass = fs::read_dir(&extra_notes).is_ok();
+    if root_bypass {
+        fs::set_permissions(&extra_notes, orig_mode)?;
+        return Ok(());
+    }
+    let result = store.load_all_layered(std::slice::from_ref(&extra_notes));
+    fs::set_permissions(&extra_notes, orig_mode)?;
+
+    let report = result?;
+    assert_eq!(report.notes.len(), 1);
+    assert_eq!(report.notes[0].header.id.as_str(), "priv-keep");
+    assert_eq!(report.corrupt.len(), 1);
+    assert_eq!(report.corrupt[0].file_name, ".passdown/notes");
+    Ok(())
+}
+
+#[test]
+fn check_note_caps_sources_per_note() -> Result<(), Box<dyn Error>> {
+    use passdown::truth_check::MAX_SOURCES_PER_NOTE;
+
+    let mk_cmd_note = |count: usize| -> Result<Note, Box<dyn Error>> {
+        let mut n = sample_code_note("many-src", Label::How, "src/lib.rs", "Check command.")?;
+        n.header.last_worked_on = Some(date(2026, 12, 20)?);
+        n.header.sources = (0..count)
+            .map(|i| Source {
+                kind: SourceKind::Command,
+                location: format!("cmd-{i}"),
+                version: None,
+                file_sha256: None,
+                quotes: Vec::new(),
+                section: None,
+            })
+            .collect();
+        Ok(n)
+    };
+
+    let opts = CheckOptions {
+        repo_root: None,
+        today: date(2026, 12, 26)?,
+        audience: Audience::SelfAuthor,
+        blind_review: false,
+        external_snapshots: &[],
+    };
+
+    let at_limit = check_note(&mk_cmd_note(MAX_SOURCES_PER_NOTE)?, &opts);
+    assert!(matches!(at_limit.verdict, Verdict::UncheckedHow { .. }));
+    assert!(at_limit.body.is_some());
+
+    let over_limit = check_note(&mk_cmd_note(MAX_SOURCES_PER_NOTE + 1)?, &opts);
+    match over_limit.verdict {
+        Verdict::PointersOnly { reason } => {
+            assert!(reason.contains(&MAX_SOURCES_PER_NOTE.to_string()));
+        }
+        other => return Err(format!("expected PointersOnly, got {other:?}").into()),
+    }
+    assert!(over_limit.body.is_none());
+    Ok(())
+}

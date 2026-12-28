@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::note::{
     CalendarDate, Evidence, Label, Note, NoteId, Sharing, Source, SourceKind, Status,
@@ -11,6 +12,12 @@ use crate::section::{find_section, normalize_line_endings, sha256_normalized, sp
 
 /// Maximum local source file size read during truth checks (16 MiB).
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of sources evaluated for a single note during truth checks.
+pub const MAX_SOURCES_PER_NOTE: usize = 64;
+
+/// Maximum aggregate bytes retained in the per-call local source read cache (32 MiB).
+const MAX_CACHED_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Who is viewing the note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,13 +127,28 @@ pub fn check_note(note: &Note, opts: &CheckOptions<'_>) -> CheckOutcome {
         return early;
     }
 
+    if header.sources.len() > MAX_SOURCES_PER_NOTE {
+        return pointers_only_outcome(
+            note,
+            pointers,
+            Verdict::PointersOnly {
+                reason: format!(
+                    "note lists {} sources (maximum is {MAX_SOURCES_PER_NOTE})",
+                    header.sources.len()
+                ),
+            },
+            Vec::new(),
+        );
+    }
+
+    let mut cache = LocalSourceCache::default();
     let source_checks: Vec<SourceCheck> = header
         .sources
         .iter()
         .map(|source| SourceCheck {
             location: source.location.clone(),
             kind: source.kind,
-            state: check_source(header.label, source, opts),
+            state: check_source(header.label, source, opts, &mut cache, read_bounded_utf8),
         })
         .collect();
 
@@ -285,10 +307,69 @@ fn first_failure_reason(checks: &[SourceCheck]) -> Option<String> {
     })
 }
 
-fn check_source(label: Label, source: &Source, opts: &CheckOptions<'_>) -> SourceState {
+#[derive(Default)]
+struct LocalSourceCache {
+    entries: BTreeMap<PathBuf, Result<(String, String), String>>,
+    cached_bytes: usize,
+}
+
+impl LocalSourceCache {
+    fn evaluate<R, F>(&mut self, path: &Path, mut read_fn: R, f: F) -> SourceState
+    where
+        R: FnMut(&Path) -> Result<String, String>,
+        F: FnOnce(&str, &str) -> SourceState,
+    {
+        if let Some(cached) = self.entries.get(path) {
+            return match cached {
+                Ok((normalized, hash)) => f(normalized, hash),
+                Err(reason) => SourceState::Unknown {
+                    reason: reason.clone(),
+                },
+            };
+        }
+
+        let loaded = read_fn(path).map(|text| {
+            let normalized = normalize_line_endings(&text);
+            let actual_file_hash = sha256_normalized(&normalized);
+            (normalized, actual_file_hash)
+        });
+        match loaded {
+            Ok((normalized, hash)) => {
+                let state = f(&normalized, &hash);
+                let entry_bytes = normalized.len();
+                if self.cached_bytes.saturating_add(entry_bytes) <= MAX_CACHED_SOURCE_BYTES {
+                    self.cached_bytes = self.cached_bytes.saturating_add(entry_bytes);
+                    self.entries
+                        .insert(path.to_path_buf(), Ok((normalized, hash)));
+                }
+                state
+            }
+            Err(reason) => {
+                let state = SourceState::Unknown {
+                    reason: reason.clone(),
+                };
+                self.entries.insert(path.to_path_buf(), Err(reason));
+                state
+            }
+        }
+    }
+}
+
+fn check_source<R>(
+    label: Label,
+    source: &Source,
+    opts: &CheckOptions<'_>,
+    cache: &mut LocalSourceCache,
+    read_fn: R,
+) -> SourceState
+where
+    R: FnMut(&Path) -> Result<String, String>,
+{
     match source.kind {
         SourceKind::Command => SourceState::UncheckedCommand,
-        SourceKind::Code | SourceKind::Script => check_local_source(label, source, opts),
+        SourceKind::Code | SourceKind::Script => {
+            check_local_source(label, source, opts, cache, read_fn)
+        }
         SourceKind::External => check_external_source(source, opts),
     }
 }
@@ -335,7 +416,16 @@ fn resolve_repo_file(
     Ok(canon_target)
 }
 
-fn check_local_source(label: Label, source: &Source, opts: &CheckOptions<'_>) -> SourceState {
+fn check_local_source<R>(
+    label: Label,
+    source: &Source,
+    opts: &CheckOptions<'_>,
+    cache: &mut LocalSourceCache,
+    read_fn: R,
+) -> SourceState
+where
+    R: FnMut(&Path) -> Result<String, String>,
+{
     let Some(repo_root) = opts.repo_root else {
         return SourceState::Unknown {
             reason: "no repository root provided".to_owned(),
@@ -346,68 +436,71 @@ fn check_local_source(label: Label, source: &Source, opts: &CheckOptions<'_>) ->
         Err(state) => return state,
     };
 
-    let text = match read_bounded_utf8(&canon_target) {
-        Ok(s) => s,
-        Err(reason) => return SourceState::Unknown { reason },
-    };
+    cache.evaluate(&canon_target, read_fn, |normalized, actual_file_hash| {
+        let sections = split_sections(&source.location, normalized);
 
-    let normalized = normalize_line_endings(&text);
-    let actual_file_hash = sha256_normalized(&normalized);
-    let sections = split_sections(&source.location, &normalized);
-
-    if let Some(sec_ref) = &source.section {
-        let Some(section) = find_section(&sections, sec_ref.heading.as_deref()) else {
-            return SourceState::Changed {
-                reason: "section not found".to_owned(),
+        if let Some(sec_ref) = &source.section {
+            let Some(section) = find_section(&sections, sec_ref.heading.as_deref()) else {
+                return SourceState::Changed {
+                    reason: "section not found".to_owned(),
+                };
             };
-        };
-        if !all_quotes_present(&section.content, &source.quotes) {
-            return SourceState::Changed {
-                reason: "quote no longer present in section".to_owned(),
-            };
-        }
-        if section.sha256 != sec_ref.sha256 {
-            return SourceState::Changed {
-                reason: "section changed".to_owned(),
-            };
-        }
-        if source.file_sha256.as_deref() == Some(actual_file_hash.as_str()) {
-            SourceState::Unchanged
-        } else {
-            let warning = if source.kind == SourceKind::Script && label == Label::How {
-                "script changed since"
+            if !all_quotes_present(&section.content, &source.quotes) {
+                return SourceState::Changed {
+                    reason: "quote no longer present in section".to_owned(),
+                };
+            }
+            if section.sha256 != sec_ref.sha256 {
+                return SourceState::Changed {
+                    reason: "section changed".to_owned(),
+                };
+            }
+            if source.file_sha256.as_deref() == Some(actual_file_hash) {
+                SourceState::Unchanged
             } else {
-                "file changed since"
-            };
-            SourceState::FileChangedSectionIntact {
-                warning: warning.to_owned(),
-            }
-        }
-    } else {
-        if !all_quotes_present(&normalized, &source.quotes) {
-            return SourceState::Changed {
-                reason: "quote no longer present".to_owned(),
-            };
-        }
-        if source.file_sha256.as_deref() == Some(actual_file_hash.as_str()) {
-            SourceState::Unchanged
-        } else if source.kind == SourceKind::Script && label == Label::How {
-            SourceState::FileChangedSectionIntact {
-                warning: "script changed since".to_owned(),
+                let warning = if source.kind == SourceKind::Script && label == Label::How {
+                    "script changed since"
+                } else {
+                    "file changed since"
+                };
+                SourceState::FileChangedSectionIntact {
+                    warning: warning.to_owned(),
+                }
             }
         } else {
-            SourceState::Changed {
-                reason: "section changed (whole file is one section)".to_owned(),
+            if !all_quotes_present(normalized, &source.quotes) {
+                return SourceState::Changed {
+                    reason: "quote no longer present".to_owned(),
+                };
+            }
+            if source.file_sha256.as_deref() == Some(actual_file_hash) {
+                SourceState::Unchanged
+            } else if source.kind == SourceKind::Script && label == Label::How {
+                SourceState::FileChangedSectionIntact {
+                    warning: "script changed since".to_owned(),
+                }
+            } else {
+                SourceState::Changed {
+                    reason: "section changed (whole file is one section)".to_owned(),
+                }
             }
         }
-    }
+    })
+}
+
+fn normalize_external_location(raw: &str) -> &str {
+    raw.trim().trim_end_matches('/')
 }
 
 fn check_external_source(source: &Source, opts: &CheckOptions<'_>) -> SourceState {
-    let Some(snapshot) = opts
-        .external_snapshots
-        .iter()
-        .find(|snap| snap.location == source.location)
+    let src_norm = normalize_external_location(&source.location);
+    let Some(snapshot) = (!src_norm.is_empty())
+        .then(|| {
+            opts.external_snapshots
+                .iter()
+                .find(|snap| normalize_external_location(&snap.location) == src_norm)
+        })
+        .flatten()
     else {
         return SourceState::Unknown {
             reason: "outside source cannot be checked offline".to_owned(),
@@ -501,4 +594,61 @@ pub(crate) fn is_only_offline_external(note: &Note, outcome: &CheckOutcome) -> b
         SourceState::Unchanged | SourceState::UncheckedCommand => true,
         SourceState::FileChangedSectionIntact { .. } | SourceState::Changed { .. } => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_source_cache_reads_canonical_path_once() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("lib.rs");
+        let content = "pub fn one() {}\npub fn two() {}\n";
+        std::fs::write(&file, content)?;
+        let hash = sha256_normalized(content);
+
+        let mk_source = |loc: &str, quote: &str| Source {
+            kind: SourceKind::Code,
+            location: loc.to_owned(),
+            version: None,
+            file_sha256: Some(hash.clone()),
+            quotes: vec![quote.to_owned()],
+            section: None,
+        };
+        let opts = CheckOptions {
+            repo_root: Some(dir.path()),
+            today: CalendarDate::new(2026, 12, 28)?,
+            audience: Audience::SelfAuthor,
+            blind_review: false,
+            external_snapshots: &[],
+        };
+
+        let mut reads = 0usize;
+        let mut cache = LocalSourceCache::default();
+        let s1 = check_source(
+            Label::Why,
+            &mk_source("lib.rs", "pub fn one()"),
+            &opts,
+            &mut cache,
+            |p| {
+                reads += 1;
+                read_bounded_utf8(p)
+            },
+        );
+        let s2 = check_source(
+            Label::Why,
+            &mk_source("./lib.rs", "pub fn two()"),
+            &opts,
+            &mut cache,
+            |p| {
+                reads += 1;
+                read_bounded_utf8(p)
+            },
+        );
+        assert_eq!(s1, SourceState::Unchanged);
+        assert_eq!(s2, SourceState::Unchanged);
+        assert_eq!(reads, 1);
+        Ok(())
+    }
 }
