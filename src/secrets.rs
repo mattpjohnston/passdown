@@ -961,55 +961,37 @@ fn scan_key_value_secrets(field: &str, text: &str, hits: &mut Vec<(usize, Findin
 }
 
 #[derive(Default)]
-struct KvScanMemo {
-    unclosed_raw_span: [(usize, usize); 5],
-    unclosed_single_span: [(usize, usize); 3],
-    unclosed_triple_span: [(usize, usize); 2],
-    unquoted_span_start: usize,
-    unquoted_span_end: usize,
-    unquoted_trimmed_end: usize,
-    unquoted_last_digit: Option<usize>,
-    unquoted_last_dcolon: Option<usize>,
-    unquoted_last_delim: Option<usize>,
-    unquoted_last_placeholder_start: Option<usize>,
-    unquoted_mask_tail_start: usize,
-    unquoted_same_tail_start: usize,
+struct UnquotedSpanMemo {
+    span_start: usize,
+    span_end: usize,
+    trimmed_end: usize,
+    last_digit: Option<usize>,
+    last_dcolon: Option<usize>,
+    last_delim: Option<usize>,
+    last_placeholder_start: Option<usize>,
+    mask_tail_start: usize,
+    same_tail_start: usize,
 }
 
-fn in_span(span: (usize, usize), pos: usize) -> bool {
-    pos >= span.0 && pos < span.1
-}
-
-fn is_unquoted_reuse_breaker(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'}' | b'(')
-}
-
-fn brace_mode_at(bytes: &[u8], start: usize) -> u8 {
-    match bytes.get(start..start + 2) {
-        Some(b"${") => 1,
-        Some(b"{{") => 2,
-        _ => 0,
-    }
-}
-
-impl KvScanMemo {
-    fn can_reuse_unquoted(&self, start: usize, bytes: &[u8]) -> bool {
-        if start < self.unquoted_span_start || start >= self.unquoted_span_end {
+impl UnquotedSpanMemo {
+    fn can_reuse(&self, start: usize, bytes: &[u8]) -> bool {
+        if start < self.span_start || start >= self.span_end {
             return false;
         }
         // `#` only terminates an unquoted span when it appears at `start`.
         if bytes.get(start) == Some(&b'#') {
             return false;
         }
-        // Any delimiter, paren, or brace closer at or after `start` can terminate
-        // or reshape the rescan from `start` differently from the outer span.
-        self.unquoted_last_delim.is_none_or(|p| p < start)
+        // Any delimiter or paren at or after `start` can terminate or reshape the
+        // rescan from `start` differently from the outer span. `}` is isolated by
+        // indexing one memo slot per `brace_mode` (0 = plain, 1 = `${`, 2 = `{{`).
+        self.last_delim.is_none_or(|p| p < start)
     }
 
-    fn record_unquoted(&mut self, start: usize, end: usize, text: &str) {
+    fn record(&mut self, start: usize, end: usize, text: &str) {
         let bytes = text.as_bytes();
-        self.unquoted_span_start = start;
-        self.unquoted_span_end = end;
+        self.span_start = start;
+        self.span_end = end;
         let mut trimmed_end = end;
         while trimmed_end > start
             && bytes
@@ -1018,17 +1000,17 @@ impl KvScanMemo {
         {
             trimmed_end -= 1;
         }
-        self.unquoted_trimmed_end = trimmed_end;
+        self.trimmed_end = trimmed_end;
         let span = bytes.get(start..end).unwrap_or(&[]);
-        self.unquoted_last_digit = span.iter().rposition(u8::is_ascii_digit).map(|p| start + p);
-        self.unquoted_last_dcolon = span.windows(2).rposition(|w| w == b"::").map(|p| start + p);
-        self.unquoted_last_delim = span
+        self.last_digit = span.iter().rposition(u8::is_ascii_digit).map(|p| start + p);
+        self.last_dcolon = span.windows(2).rposition(|w| w == b"::").map(|p| start + p);
+        self.last_delim = span
             .iter()
             .rposition(|&b| is_unquoted_reuse_breaker(b))
             .map(|p| start + p);
 
         let trimmed_slice = text.get(start..trimmed_end).unwrap_or("");
-        self.unquoted_last_placeholder_start =
+        self.last_placeholder_start =
             last_placeholder_needle_start(trimmed_slice).map(|rel| start + rel);
         let mut mask_tail = trimmed_end;
         let mut same_tail = trimmed_end;
@@ -1050,48 +1032,71 @@ impl KvScanMemo {
                 break;
             }
         }
-        self.unquoted_mask_tail_start = mask_tail;
-        self.unquoted_same_tail_start = same_tail;
+        self.mask_tail_start = mask_tail;
+        self.same_tail_start = same_tail;
     }
 
-    fn unquoted_has_dcolon(&self, start: usize) -> bool {
-        self.unquoted_last_dcolon.is_some_and(|p| p >= start)
+    fn has_dcolon(&self, start: usize) -> bool {
+        self.last_dcolon.is_some_and(|p| p >= start)
     }
 
-    fn unquoted_has_digit(&self, start: usize) -> bool {
-        self.unquoted_last_digit.is_some_and(|p| p >= start)
+    fn has_digit(&self, start: usize) -> bool {
+        self.last_digit.is_some_and(|p| p >= start)
     }
 
-    fn unquoted_is_placeholder(&self, raw: &str, lit_start: usize, bytes: &[u8]) -> bool {
+    fn is_placeholder(&self, raw: &str, lit_start: usize, bytes: &[u8]) -> bool {
         let mut trimmed_start = lit_start;
-        while trimmed_start < self.unquoted_trimmed_end
+        while trimmed_start < self.trimmed_end
             && bytes
                 .get(trimmed_start)
                 .is_some_and(|b| matches!(*b, b'"' | b'\'' | b'`'))
         {
             trimmed_start += 1;
         }
-        if trimmed_start >= self.unquoted_trimmed_end {
+        if trimmed_start >= self.trimmed_end {
             return true;
         }
         let Some(trimmed) = raw.get(
-            trimmed_start.saturating_sub(lit_start)
-                ..self.unquoted_trimmed_end.saturating_sub(lit_start),
+            trimmed_start.saturating_sub(lit_start)..self.trimmed_end.saturating_sub(lit_start),
         ) else {
             return is_placeholder(raw);
         };
         if is_bracketed_or_env_placeholder(trimmed) {
             return true;
         }
-        if self.unquoted_mask_tail_start <= trimmed_start
-            || self.unquoted_same_tail_start <= trimmed_start
+        if self.mask_tail_start <= trimmed_start
+            || self.same_tail_start <= trimmed_start
             || self
-                .unquoted_last_placeholder_start
+                .last_placeholder_start
                 .is_some_and(|p| p >= trimmed_start)
         {
             return true;
         }
         is_exact_placeholder_word(trimmed)
+    }
+}
+
+#[derive(Default)]
+struct KvScanMemo {
+    unclosed_raw_span: [(usize, usize); 5],
+    unclosed_single_span: [(usize, usize); 3],
+    unclosed_triple_span: [(usize, usize); 2],
+    unquoted_memos: [UnquotedSpanMemo; 3],
+}
+
+fn in_span(span: (usize, usize), pos: usize) -> bool {
+    pos >= span.0 && pos < span.1
+}
+
+fn is_unquoted_reuse_breaker(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'(')
+}
+
+fn brace_mode_at(bytes: &[u8], start: usize) -> u8 {
+    match bytes.get(start..start + 2) {
+        Some(b"${") => 1,
+        Some(b"{{") => 2,
+        _ => 0,
     }
 }
 
@@ -1115,9 +1120,13 @@ fn evaluate_kv_candidate(
     let (lit_start, raw_hashes, raw_prefix) = parse_literal_prefix(ctx.text.as_bytes(), val_start);
     let (value, is_quoted, next_cursor) =
         extract_assignment_value(ctx.text, lit_start, raw_hashes, raw_prefix, memo)?;
-    let used_unquoted_memo = !is_quoted
-        && lit_start >= memo.unquoted_span_start
-        && next_cursor == memo.unquoted_span_end;
+    let mode_idx = usize::from(brace_mode_at(ctx.text.as_bytes(), lit_start));
+    let used_unquoted_mode = (!is_quoted
+        && memo
+            .unquoted_memos
+            .get(mode_idx)
+            .is_some_and(|slot| lit_start >= slot.span_start && next_cursor == slot.span_end))
+    .then_some(mode_idx);
     let candidate = KvCandidate {
         key_kind: ctx.key_kind,
         sep,
@@ -1128,7 +1137,7 @@ fn evaluate_kv_candidate(
         lit_start,
         value,
         next_cursor,
-        used_unquoted_memo,
+        used_unquoted_mode,
     };
     if is_ignored_secret_value(&candidate, memo) {
         return None;
@@ -1574,13 +1583,16 @@ struct KvCandidate<'a> {
     lit_start: usize,
     value: &'a str,
     next_cursor: usize,
-    used_unquoted_memo: bool,
+    used_unquoted_mode: Option<usize>,
 }
 
 fn is_ignored_secret_value(candidate: &KvCandidate<'_>, memo: &KvScanMemo) -> bool {
     if candidate.value.len() < 8 {
         return true;
     }
+    let unquoted_slot = candidate
+        .used_unquoted_mode
+        .and_then(|idx| memo.unquoted_memos.get(idx));
     let is_colon_unquoted =
         candidate.sep == KvSep::Colon && !candidate.key_quoted && !candidate.is_quoted;
     let in_rejected_bracket_type =
@@ -1589,35 +1601,34 @@ fn is_ignored_secret_value(candidate: &KvCandidate<'_>, memo: &KvScanMemo) -> bo
         && !candidate.is_quoted
         && !in_rejected_bracket_type
     {
-        let has_digit = if candidate.used_unquoted_memo {
-            memo.unquoted_has_digit(candidate.lit_start)
-        } else {
-            candidate.value.bytes().any(|b| b.is_ascii_digit())
+        let has_digit = match unquoted_slot {
+            Some(slot) => slot.has_digit(candidate.lit_start),
+            None => candidate.value.bytes().any(|b| b.is_ascii_digit()),
         };
         if !has_digit {
             return true;
         }
     }
     if !candidate.is_quoted {
-        let has_code_expr = if candidate.used_unquoted_memo {
-            memo.unquoted_has_dcolon(candidate.lit_start)
-                || starts_like_code_expression(candidate.value)
-                || is_call_like_expression(candidate.value)
-        } else {
-            looks_like_code_expression(candidate.value)
+        let has_code_expr = match unquoted_slot {
+            Some(slot) => {
+                slot.has_dcolon(candidate.lit_start)
+                    || starts_like_code_expression(candidate.value)
+                    || is_call_like_expression(candidate.value)
+            }
+            None => looks_like_code_expression(candidate.value),
         };
         if has_code_expr {
             return true;
         }
     }
-    let placeholder = if candidate.used_unquoted_memo {
-        memo.unquoted_is_placeholder(
+    let placeholder = match unquoted_slot {
+        Some(slot) => slot.is_placeholder(
             candidate.value,
             candidate.lit_start,
             candidate.text.as_bytes(),
-        )
-    } else {
-        is_placeholder(candidate.value)
+        ),
+        None => is_placeholder(candidate.value),
     };
     if placeholder {
         return true;
@@ -2507,32 +2518,44 @@ fn extract_assignment_value<'a>(
         return None;
     }
 
-    if memo.can_reuse_unquoted(start, bytes) {
-        let end = memo.unquoted_span_end;
-        if end == start {
-            return None;
+    let mode_idx = usize::from(brace_mode_at(bytes, start));
+    if let Some(slot) = memo.unquoted_memos.get(mode_idx) {
+        if slot.can_reuse(start, bytes) {
+            let end = slot.span_end;
+            if end == start {
+                return None;
+            }
+            return Some((text.get(start..end)?, false, end));
         }
-        return Some((text.get(start..end)?, false, end));
     }
-    let end = scan_unquoted_assignment_end(bytes, start);
+    let (end, truncated_by_budget) = scan_unquoted_assignment_end(bytes, start);
     if end == start {
         return None;
     }
-    memo.record_unquoted(start, end, text);
+    if !truncated_by_budget {
+        if let Some(slot) = memo.unquoted_memos.get_mut(mode_idx) {
+            slot.record(start, end, text);
+        }
+    }
     let value = text.get(start..end)?;
     Some((value, false, end))
 }
 
 const CALL_SCAN_MAX_BYTES: usize = 160;
 
-fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> usize {
+fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> (usize, bool) {
     let mut end = start;
     let mut paren_depth = 0usize;
     let mut in_inner_quote: Option<u8> = None;
+    let mut truncated_by_budget = false;
     let brace_mode = brace_mode_at(bytes, start);
     while let Some(&b) = bytes.get(end) {
         if let Some(q) = in_inner_quote {
-            if b == b'\n' || b == b'\r' || end.saturating_sub(start) > CALL_SCAN_MAX_BYTES {
+            if b == b'\n' || b == b'\r' {
+                break;
+            }
+            if end.saturating_sub(start) > CALL_SCAN_MAX_BYTES {
+                truncated_by_budget = true;
                 break;
             }
             if b == b'\\' {
@@ -2552,6 +2575,7 @@ fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> usize {
             continue;
         }
         if !within_call_budget && matches!(b, b'(' | b')') {
+            truncated_by_budget = true;
             break;
         }
         if within_call_budget && b == b'(' {
@@ -2587,7 +2611,7 @@ fn scan_unquoted_assignment_end(bytes: &[u8], start: usize) -> usize {
         }
         end += 1;
     }
-    end
+    (end, truncated_by_budget)
 }
 
 fn consume_call_subscripts(bytes: &[u8], start: usize, mut pos: usize) -> usize {

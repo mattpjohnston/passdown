@@ -1181,6 +1181,8 @@ fn skip_generic_string_literal(bytes: &[u8], start: usize, quote: u8) -> Option<
     None
 }
 
+const TS_GENERIC_ARROW_MAX_BYTES: usize = 512;
+
 fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
     let Some(&first) = bytes.get(lt_pos + 1) else {
         return false;
@@ -1192,7 +1194,13 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
     let mut has_ts_syntax = false;
     let mut i = lt_pos + 1;
     while let Some(&b) = bytes.get(i) {
-        if matches!(b, b'\n' | b'\r' | b'`' | b';') {
+        if i.saturating_sub(lt_pos) > TS_GENERIC_ARROW_MAX_BYTES {
+            return false;
+        }
+        if b == b'`' || (brace_depth == 0 && b == b';') {
+            return false;
+        }
+        if brace_depth == 0 && matches!(b, b'\n' | b'\r') {
             return false;
         }
         if matches!(b, b'"' | b'\'') {
@@ -1206,12 +1214,12 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
             && (b == b','
                 || (b == b'e'
                     && bytes.get(i..i + 7) == Some(b"extends")
-                    && bytes
-                        .get(i - 1)
-                        .is_none_or(|&prev| !(prev.is_ascii_alphanumeric() || prev == b'_'))
-                    && bytes
-                        .get(i + 7)
-                        .is_none_or(|&next| !(next.is_ascii_alphanumeric() || next == b'_'))))
+                    && bytes.get(i - 1).is_none_or(|&prev| {
+                        !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
+                    })
+                    && bytes.get(i + 7).is_none_or(|&next| {
+                        !(next.is_ascii_alphanumeric() || next == b'_' || next == b'-')
+                    })))
         {
             has_ts_syntax = true;
         }
@@ -1223,7 +1231,7 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
                 angle_depth = angle_depth.saturating_sub(1);
                 if angle_depth == 0 {
                     let mut after = i + 1;
-                    while matches!(bytes.get(after), Some(b' ' | b'\t')) {
+                    while matches!(bytes.get(after), Some(b' ' | b'\t' | b'\n' | b'\r')) {
                         after += 1;
                     }
                     if bytes.get(after) != Some(&b'(') {
@@ -1235,7 +1243,9 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
                     let mut p_depth = 0usize;
                     let mut j = after;
                     while let Some(&pb) = bytes.get(j) {
-                        if matches!(pb, b'\n' | b'\r') {
+                        if matches!(pb, b'\n' | b'\r')
+                            || j.saturating_sub(lt_pos) > TS_GENERIC_ARROW_MAX_BYTES
+                        {
                             break;
                         }
                         if pb == b'(' {
@@ -1253,7 +1263,7 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
                         }
                         j += 1;
                     }
-                    return true;
+                    return false;
                 }
             }
             _ => {}

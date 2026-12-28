@@ -2501,6 +2501,9 @@ copy to src/docs w/new.rs
         "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n--- extra\n",
         "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n--- extra\n--- second\n",
         "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n-- \n+extra\n",
+        "diff --git a/f b/f\n--- a/f\n@@ -1 +1 @@\n-old\n+new\n",
+        "diff --git a/f b/f\n--- a/f\n",
+        "--- a/f\n+++ b/f\n+++ b/g\n@@ -1 +1 @@\n-old\n+new\n",
     ] {
         let err = parse_unified_diff(malformed)
             .err()
@@ -2514,6 +2517,68 @@ copy to src/docs w/new.rs
         parse_unified_diff("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n-- \n2.47.0\n")?,
         vec!["f"]
     );
+    check_multi_commit_patch_streams()
+}
+
+fn check_multi_commit_patch_streams() -> Result<(), Box<dyn Error>> {
+    let multi_patch = "\
+From 0123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001
+Subject: [PATCH 1/2] first
+
+---
+ a.rs | 2 +-
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old
++new
+-- 
+2.47.0
+
+From fedcba9876543210fedcba9876543210fedcba98 Mon Sep 17 00:00:00 2001
+Subject: [PATCH 2/2]
+ folded subject
+
+- bullet note
+---
+ b.rs | 2 +-
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1 +1 @@
+-x
++y
+-- 
+2.47.0
+";
+    assert_eq!(parse_unified_diff(multi_patch)?, vec!["a.rs", "b.rs"]);
+    let multi_log = "\
+commit 0123456789abcdef0123456789abcdef01234567
+Author: Test <test@example.invalid>
+
+    first commit
+
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old
++new
+
+commit fedcba9876543210fedcba9876543210fedcba98
+Author: Test <test@example.invalid>
+
+    second commit
+
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1 +1 @@
+-x
++y
+";
+    assert_eq!(parse_unified_diff(multi_log)?, vec!["a.rs", "b.rs"]);
     Ok(())
 }
 

@@ -484,7 +484,7 @@ impl DiffParserCtx {
                 "truncated diff hunk: unexpected end of section".to_owned(),
             ));
         }
-        if self.state.kind == SectionKind::Plain && self.state.pending_minus_raw.is_some() {
+        if self.state.kind != SectionKind::Combined && self.state.pending_minus_raw.is_some() {
             return Err(PrCheckError::MalformedDiff(
                 "unexpected --- header without matching +++ header".to_owned(),
             ));
@@ -686,6 +686,11 @@ impl DiffParserCtx {
     }
 
     fn handle_plus_header(&mut self, rest: &str) -> Result<(), PrCheckError> {
+        if self.state.phase == SectionPhase::AfterPlus {
+            return Err(PrCheckError::MalformedDiff(
+                "unexpected duplicate +++ header".to_owned(),
+            ));
+        }
         if self.state.pending_minus_raw.is_none() && self.state.saw_any_hunk {
             return Err(PrCheckError::MalformedDiff(
                 "unexpected +++ header without preceding --- header".to_owned(),
@@ -831,6 +836,11 @@ impl DiffParserCtx {
             return Ok(true);
         }
         if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header(line) {
+            if self.state.pending_minus_raw.is_some() {
+                return Err(PrCheckError::MalformedDiff(
+                    "missing +++ header before diff hunk".to_owned(),
+                ));
+            }
             self.resolve_pending_git_header()?;
             self.flush_pending_minus()?;
             ensure_ambiguous_resolved(self.state.pending_ambiguous.as_ref())?;
@@ -918,6 +928,11 @@ impl DiffParserCtx {
         if line == "GIT binary patch" {
             return self.handle_git_binary_patch();
         }
+        if self.state.saw_any_hunk && is_commit_or_patch_boundary(line) {
+            self.finalize_section()?;
+            self.state.reset(SectionKind::Plain);
+            return Ok(());
+        }
         // Allow git format-patch's `-- ` signature delimiter without clearing `saw_any_hunk`,
         // so stray hunk lines after `-- ` remain rejected.
         if self.state.saw_any_hunk
@@ -933,6 +948,20 @@ impl DiffParserCtx {
         }
         Ok(())
     }
+}
+
+fn is_commit_or_patch_boundary(line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix("commit ") {
+        let sha = rest.split_ascii_whitespace().next().unwrap_or("");
+        return sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(rest) = line.strip_prefix("From ") {
+        let Some((sha, _)) = rest.split_once(' ') else {
+            return false;
+        };
+        return sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
 }
 
 fn match_prefix_pair_against_explicit(

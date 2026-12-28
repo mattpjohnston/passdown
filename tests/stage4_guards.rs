@@ -3545,16 +3545,44 @@ fn tsx_generic_arrows_and_js_keyword_quotes_stay_accurate() -> Result<(), Box<dy
             "const label = <Label title=\"a extends b\">(eval(x))</Label>;",
             false,
         ),
+        (
+            "src/h.tsx",
+            "const f = <T extends { id: string; key: number }>(x: T) => eval(x);",
+            true,
+        ),
+        ("src/i.tsx", "const g = <T,>\n  (x: T) => eval(x);", true),
+        (
+            "src/j.tsx",
+            "const label = <Label>(eval(x)\nmore)</Label>;",
+            false,
+        ),
+        (
+            "src/k.tsx",
+            "const label = <Label data-extends=\"a\">(eval(x))</Label>;",
+            false,
+        ),
     ] {
         let lines: Vec<&str> = added.lines().collect();
         let diff = single_file_diff(path, &[], &lines);
         let rep = check_diff_with_guards(std::slice::from_ref(&guard), vec![], &diff)?;
-        assert_eq!(
-            !rep.findings.is_empty(),
-            should_flag,
-            "path={path} added={added:?} findings={:?}",
-            rep.findings
-        );
+        if should_flag {
+            assert_eq!(
+                rep.block_count, 1,
+                "path={path} added={added:?} findings={:?}",
+                rep.findings
+            );
+            assert_eq!(
+                rep.findings[0].match_kind, "pattern",
+                "path={path} added={added:?} findings={:?}",
+                rep.findings
+            );
+        } else {
+            assert!(
+                rep.findings.is_empty(),
+                "path={path} added={added:?} findings={:?}",
+                rep.findings
+            );
+        }
     }
     Ok(())
 }

@@ -237,12 +237,19 @@ fn secrets_scan_is_linear_on_repeated_token_and_raw_strings() {
         "quadratic blowup on quoted_chain: {quoted_dt:?}"
     );
 
-    // Balanced nested `a(` + placeholder + `)` must also stay linear (no O(n^2) close-paren rescan).
+    // Balanced nested `a(` + placeholder + `)` and braced `${`/`{{` placeholder chains
+    // (including alternating `${` + plain) must stay linear.
     let balanced_single = format!("password={}xxx{}", "a(".repeat(4_000), ")".repeat(4_000));
     let balanced_repeated = format!("{}xxx{}", "password=a(".repeat(4_000), ")".repeat(4_000));
+    let braced_dollar = format!("{}xxx}}", "password=${".repeat(16_000));
+    let braced_double = format!("{}xxx}}}}", "password={{".repeat(16_000));
+    let braced_alternating = format!("{}xxx}}", "password=${password=".repeat(8_000));
     for (label, sample) in [
         ("balanced_single", &balanced_single),
         ("balanced_repeated", &balanced_repeated),
+        ("braced_dollar", &braced_dollar),
+        ("braced_double", &braced_double),
+        ("braced_alternating", &braced_alternating),
     ] {
         let t0 = Instant::now();
         let _ = scan_text("body", sample);

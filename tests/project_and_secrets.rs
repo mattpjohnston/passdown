@@ -1992,4 +1992,14 @@ fn check_new_scanner_benign_controls() {
             "[redacted]"
         );
     }
+
+    // Budget-truncated outer scan must not hide a later `mypass(1234)` via memo reuse.
+    let budget_repro = format!("x?password=xxx{}&password=mypass(1234)", "a".repeat(155));
+    let budget_hits = scan_text("body", &budget_repro);
+    assert!(
+        budget_hits
+            .iter()
+            .any(|f| f.rule == "key_value_secret" && f.severity == Severity::Secret),
+        "missed budget-adjacent secret in {budget_repro:?}: {budget_hits:?}"
+    );
 }
