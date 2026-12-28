@@ -2583,6 +2583,18 @@ diff --git a/b.rs b/b.rs
 +y
 ";
     assert_eq!(parse_unified_diff(multi_log)?, vec!["a.rs", "b.rs"]);
+    let multi_hunk_cc = "\
+diff --cc f
+@@@ -1 -1 +1 @@@
+- old
+ -old
+++new
+@@@ -9 -9 +9 @@@
+- old
+ -old
+++new
+";
+    assert_eq!(parse_unified_diff(multi_hunk_cc)?, vec!["f"]);
     Ok(())
 }
 

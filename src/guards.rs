@@ -1219,6 +1219,7 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
         if brace_depth == 0
             && (b == b','
                 || (b == b'e'
+                    && i.saturating_add(7) <= limit
                     && bytes.get(i..i + 7) == Some(b"extends")
                     && bytes.get(i - 1).is_none_or(|&prev| {
                         !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
@@ -1265,8 +1266,13 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
                                 {
                                     tail += 1;
                                 }
-                                return bytes.get(tail..tail + 2) == Some(b"=>")
-                                    || bytes.get(tail) == Some(&b':');
+                                if tail.saturating_add(2) <= limit
+                                    && bytes.get(tail..tail + 2) == Some(b"=>")
+                                {
+                                    return true;
+                                }
+                                return bytes.get(tail) == Some(&b':')
+                                    && ts_return_type_reaches_arrow(bytes, tail + 1, limit);
                             }
                         }
                         j += 1;
@@ -1277,6 +1283,26 @@ fn looks_like_ts_generic_arrow(bytes: &[u8], lt_pos: usize) -> bool {
             _ => {}
         }
         i += 1;
+    }
+    false
+}
+
+fn ts_return_type_reaches_arrow(bytes: &[u8], start: usize, limit: usize) -> bool {
+    let mut k = start;
+    while k < limit {
+        let Some(&b) = bytes.get(k) else {
+            return false;
+        };
+        if matches!(b, b'\n' | b'\r' | b';') {
+            return false;
+        }
+        if b == b'<' && bytes.get(k + 1) == Some(&b'/') {
+            return false;
+        }
+        if b == b'=' && k.saturating_add(2) <= limit && bytes.get(k..k + 2) == Some(b"=>") {
+            return true;
+        }
+        k += 1;
     }
     false
 }

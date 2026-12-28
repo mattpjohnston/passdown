@@ -217,6 +217,7 @@ enum SectionPhase {
     #[default]
     Initial,
     AfterPlus,
+    AfterCombinedHunk,
     InBinaryPatch,
 }
 
@@ -610,6 +611,7 @@ impl DiffParserCtx {
         if self.new_rem == 0 && self.combined_old_rem.iter().all(|&c| c == 0) {
             self.combined_old_rem.clear();
             self.state.clear_after_first_hunk();
+            self.state.phase = SectionPhase::AfterCombinedHunk;
         }
         Ok(())
     }
@@ -825,7 +827,12 @@ impl DiffParserCtx {
 
     fn handle_hunk_header_line(&mut self, line: &str) -> Result<bool, PrCheckError> {
         if let Some((parent_counts, new_count)) = parse_combined_hunk_header(line) {
-            if self.state.combined_path.is_none() && self.state.phase != SectionPhase::AfterPlus {
+            if self.state.combined_path.is_none()
+                && !matches!(
+                    self.state.phase,
+                    SectionPhase::AfterPlus | SectionPhase::AfterCombinedHunk
+                )
+            {
                 return Err(PrCheckError::MalformedDiff(
                     "missing file header before combined diff hunk".to_owned(),
                 ));
@@ -843,6 +850,7 @@ impl DiffParserCtx {
             if self.new_rem == 0 && self.combined_old_rem.iter().all(|&c| c == 0) {
                 self.combined_old_rem.clear();
                 self.state.clear_after_first_hunk();
+                self.state.phase = SectionPhase::AfterCombinedHunk;
             }
             return Ok(true);
         }
