@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
 use std::thread;
+
+use common::{run_cli, run_cli_with_stdin as run_cli_stdin};
 
 use passdown::handover::{
     run_agents_index, AgentsIndexMode, AgentsIndexRequest, HandoverError, INDEX_END_MARKER,
@@ -25,10 +28,6 @@ use passdown::section::sha256_normalized;
 use passdown::store::ProjectLock;
 use passdown::store::{EventEntry, EventKind, EventLog, EventSummary, NoteStore};
 use passdown::truth_check::{CheckOutcome, Verdict};
-
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_passdown")
-}
 
 fn synthetic_ghp_token() -> String {
     ["ghp_", "9876543210fedcba98765432"].concat()
@@ -52,34 +51,6 @@ fn init_git_repo(repo_dir: &Path, branch: &str) -> Result<(), Box<dyn Error>> {
         "pub fn answer() -> u32 { 42 }\n",
     )?;
     Ok(())
-}
-
-fn run_cli(args: &[&str]) -> Result<Output, Box<dyn Error>> {
-    Ok(Command::new(bin())
-        .args(args)
-        .env_remove("CURSOR_AGENT")
-        .env_remove("CURSOR_TRACE_ID")
-        .env_remove("CURSOR_VERSION")
-        .env_remove("PASSDOWN_DATA_DIR")
-        .output()?)
-}
-
-fn run_cli_stdin(args: &[&str], stdin_bytes: &[u8]) -> Result<Output, Box<dyn Error>> {
-    let mut child = Command::new(bin())
-        .args(args)
-        .env_remove("CURSOR_AGENT")
-        .env_remove("CURSOR_TRACE_ID")
-        .env_remove("CURSOR_VERSION")
-        .env_remove("PASSDOWN_DATA_DIR")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin.write_all(stdin_bytes)?;
-    }
-    Ok(child.wait_with_output()?)
 }
 
 fn assert_no_secret(label: &str, text: &str, secret: &str) -> Result<(), Box<dyn Error>> {

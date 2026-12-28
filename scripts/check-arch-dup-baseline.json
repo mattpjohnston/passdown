@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "hash": "63a3ab264ec4ebeef87b3b64f2066216040c9e93219828909cccc16e4abbab22",
+      "files": [
+        "src/hooks.rs",
+        "src/mcp.rs"
+      ],
+      "note": "starts_with_ascii_ci / starts_with_ignore_ascii_case"
+    },
+    {
+      "hash": "9082e836ed512e8b5df54ad19ad58ded3464d95ee84a6e69072e2bd928ab3daa",
+      "files": [
+        "src/hooks.rs",
+        "src/truth_check.rs"
+      ],
+      "note": "push_unique"
+    },
+    {
+      "hash": "a06507cdc7d854b34002a3e745475e675a390e31c297ebdebdb411002908b2b3",
+      "files": [
+        "src/main.rs",
+        "src/mcp.rs",
+        "src/share.rs"
+      ],
+      "note": "format_findings / format_findings_summary"
+    },
+    {
+      "hash": "f66d584ee8e496f52dfa844d821830379359208a34829069470e774b20c2a1f7",
+      "files": [
+        "src/project.rs",
+        "src/share.rs"
+      ],
+      "note": "normalize_lexically"
+    }
+  ]
+}

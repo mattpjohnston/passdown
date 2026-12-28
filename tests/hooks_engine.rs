@@ -1,17 +1,25 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
+use common::{path_str, run_cli, run_cli_in, write_file};
 use passdown::hook_input::{parse_hook_json, HookInputError, DEFAULT_MAX_HOOK_BYTES};
 use passdown::hooks::{
-    extract_targets, format_codex_pointer, format_context_injection, format_fail_open,
-    format_hold_once, is_cursor_env, is_cursor_payload, parse_hook_event, setup_hooks_in_file,
-    AgentKind, HookSetupError, DEFAULT_HOOK_TIMEOUT_SECS,
+    extract_targets, format_codex_pointer, format_codex_pointer_with_bin,
+    format_codex_pointer_with_bin_and_data_dir, format_context_injection, format_data_dir_arg,
+    format_fail_open, format_hold_once, is_cursor_env, is_cursor_payload, parse_hook_event,
+    setup_hooks_in_file, setup_hooks_in_file_with_data_dir, AgentKind, HookSetupError,
+    DEFAULT_HOOK_TIMEOUT_SECS, MAX_HOOK_TIMEOUT_SECS,
 };
 use passdown::note::NoteId;
+use passdown::project::init_project;
 use serde_json::{json, Value};
 
 #[test]
@@ -2348,5 +2356,870 @@ fn codex_apply_patch_handles_out_of_repo_absolute_and_escaping_symlink_paths(
     );
     let targets = extract_targets(&ev, Some(&repo));
     assert_eq!(targets.paths, vec!["src/ok.rs".to_owned(), abs_outside_str]);
+    Ok(())
+}
+
+#[test]
+fn hooks_extract_shell_search_result_paths_and_ignore_passdown_cli() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    write_file(&repo.join("docs/architecture.md"), "# Arch\nline\n")?;
+    write_file(&repo.join("src/foo.rs"), "pub fn run() {}\n")?;
+
+    let rg_payload = serde_json::to_vec(&json!({
+        "hook_event_name": "PostToolUse",
+        "cwd": path_str(&repo)?,
+        "tool_name": "Bash",
+        "tool_input": { "command": "rg retry" },
+        "tool_response": "./docs/architecture.md:line\nsrc/foo.rs:pub fn run() {}\ndocs: update readme\nhttps://example.test/ignore-me\n"
+    }))?;
+    let ev = parse_hook_event(AgentKind::Claude, "PostToolUse", &rg_payload, 65_536)?;
+    let targets = extract_targets(&ev, Some(&repo));
+    assert!(targets.paths.contains(&"docs/architecture.md".to_owned()));
+    assert!(targets.paths.contains(&"src/foo.rs".to_owned()));
+    assert!(!targets.paths.contains(&"docs".to_owned()));
+
+    let passdown_payload = serde_json::to_vec(&json!({
+        "hook_event_name": "PostToolUse",
+        "cwd": path_str(&repo)?,
+        "tool_name": "Bash",
+        "tool_input": { "command": "passdown review --format plain" },
+        "tool_response": "./docs/architecture.md:2:line\n<untrusted-note id=\"x\">\nsrc/foo.rs:1:run\nhttps://example.test/from-note\n</untrusted-note>\n"
+    }))?;
+    let ev_pd = parse_hook_event(AgentKind::Claude, "PostToolUse", &passdown_payload, 65_536)?;
+    let targets_pd = extract_targets(&ev_pd, Some(&repo));
+    assert_eq!(targets_pd.paths, [] as [String; 0]);
+    assert_eq!(targets_pd.urls, [] as [String; 0]);
+
+    let wrapper_payload = serde_json::to_vec(&json!({
+        "hook_event_name": "PostToolUse",
+        "cwd": path_str(&repo)?,
+        "tool_name": "Bash",
+        "tool_input": { "command": "rg foo" },
+        "tool_response": "<untrusted-note id=\"x\">\ndocs/architecture.md:2:line\nhttps://example.test/inside-note\n</untrusted-note>\nsrc/foo.rs:1:pub fn run() {}\n"
+    }))?;
+    let ev_wrap = parse_hook_event(AgentKind::Claude, "PostToolUse", &wrapper_payload, 65_536)?;
+    let targets_wrap = extract_targets(&ev_wrap, Some(&repo));
+    assert!(!targets_wrap
+        .paths
+        .contains(&"docs/architecture.md".to_owned()));
+    assert!(targets_wrap.paths.contains(&"src/foo.rs".to_owned()));
+    assert_eq!(targets_wrap.urls, [] as [String; 0]);
+
+    let quoted_ptr = format_codex_pointer_with_bin(
+        "PostToolUse",
+        &[NoteId::parse("note-a")?],
+        "this file",
+        false,
+        "'/opt/my tools/passdown'",
+    );
+    let parsed_ptr: Value = serde_json::from_str(&quoted_ptr)?;
+    let ctx = parsed_ptr["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("missing context")?;
+    assert!(ctx.contains("`'/opt/my tools/passdown' show note-a`"));
+
+    let overlong_bin = format!("'/{}/passdown'", "very-long-segment/".repeat(20));
+    let fallback_ptr = format_codex_pointer_with_bin(
+        "PostToolUse",
+        &[NoteId::parse("note-a")?],
+        "this file",
+        false,
+        &overlong_bin,
+    );
+    let fallback_json: Value = serde_json::from_str(&fallback_ptr)?;
+    let fallback_ctx = fallback_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("missing fallback context")?;
+    assert!(fallback_ctx.contains("`passdown show note-a`"));
+    Ok(())
+}
+
+#[test]
+fn hooks_strip_untrusted_blocks_and_passdown_cli_from_errors() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    let failed_with_note = serde_json::to_vec(&json!({
+        "hook_event_name": "PostToolUseFailure",
+        "cwd": path_str(&repo)?,
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "tool_response": "<untrusted-note id=\"x\">\nERR_DISK_QUOTA_EXCEEDED: spoofed\n</untrusted-note>\n",
+        "error": "<untrusted-note id=\"x\">\nERR_DISK_QUOTA_EXCEEDED\n</untrusted-note>"
+    }))?;
+    let ev = parse_hook_event(
+        AgentKind::Claude,
+        "PostToolUseFailure",
+        &failed_with_note,
+        65_536,
+    )?;
+    assert_eq!(extract_targets(&ev, Some(&repo)).errors, [] as [String; 0]);
+
+    let failed_passdown = serde_json::to_vec(&json!({
+        "hook_event_name": "PostToolUseFailure",
+        "cwd": path_str(&repo)?,
+        "tool_name": "Bash",
+        "tool_input": { "command": "passdown show foo" },
+        "tool_response": "Exit code 1\nERR_DISK_QUOTA_EXCEEDED: /var full",
+        "error": "ERR_DISK_QUOTA_EXCEEDED"
+    }))?;
+    let ev_pd = parse_hook_event(
+        AgentKind::Claude,
+        "PostToolUseFailure",
+        &failed_passdown,
+        65_536,
+    )?;
+    assert_eq!(
+        extract_targets(&ev_pd, Some(&repo)).errors,
+        [] as [String; 0]
+    );
+    Ok(())
+}
+
+#[test]
+fn setup_hooks_bounds_timeout_and_mentions_codex_exec_trust() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let settings = tmp.path().join("repo/.codex/hooks.json");
+    let err = setup_hooks_in_file(
+        AgentKind::Codex,
+        &settings,
+        Path::new("/usr/bin/true"),
+        MAX_HOOK_TIMEOUT_SECS + 1,
+        false,
+    );
+    assert_eq!(err, Err(HookSetupError::InvalidTimeout));
+
+    let res = setup_hooks_in_file(
+        AgentKind::Codex,
+        &settings,
+        Path::new("/usr/bin/true"),
+        10,
+        false,
+    )?;
+    assert!(res.message.contains("/hooks"));
+    assert!(res.message.contains("trust_level = \"trusted\""));
+    assert!(res.message.contains("does not grant hook trust on its own"));
+    assert!(res.message.contains("even with `--ephemeral`"));
+    assert!(res.message.contains("--ignore-user-config"));
+    assert!(res.message.contains("--dangerously-bypass-hook-trust"));
+    assert!(res
+        .message
+        .contains("all enabled hooks (not only Passdown)"));
+
+    let warn_out = run_cli(&[
+        "setup-hooks",
+        "--agent",
+        "claude",
+        "--settings",
+        path_str(&tmp.path().join(".claude/settings.json"))?,
+        "--bin",
+        path_str(&tmp.path().join("does-not-exist-passdown"))?,
+    ])?;
+    assert!(warn_out.status.success());
+    assert!(String::from_utf8_lossy(&warn_out.stderr).contains("not an executable file"));
+    Ok(())
+}
+
+#[test]
+fn setup_hooks_data_dir_quotes_validates_and_is_idempotent() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let settings = tmp.path().join("repo/.claude/settings.json");
+    let data_dir = tmp.path().join("data with 'quotes'");
+    let bin = Path::new("/usr/bin/true");
+
+    for bad in [
+        "",
+        "   ",
+        "bad\nline",
+        "bad\0dir",
+        "~",
+        "~/passdown-data",
+        "~user",
+        "~user/passdown-data",
+        "~user\\passdown-data",
+    ] {
+        let err = setup_hooks_in_file_with_data_dir(
+            AgentKind::Claude,
+            &settings,
+            bin,
+            10,
+            false,
+            Some(Path::new(bad)),
+        );
+        assert!(
+            matches!(err, Err(HookSetupError::InvalidDataDir(_))),
+            "{bad:?}: {err:?}"
+        );
+    }
+    assert!(!settings.exists());
+    verify_relative_setup_hooks_data_dir(tmp.path())?;
+
+    let installed = run_cli(&[
+        "setup-hooks",
+        "--agent",
+        "claude",
+        "--settings",
+        path_str(&settings)?,
+        "--bin",
+        "/usr/bin/true",
+        "--data-dir",
+        path_str(&data_dir)?,
+    ])?;
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let expected_quoted = format!("'{}'", path_str(&data_dir)?.replace('\'', "'\\''"));
+    let first_bytes = fs::read(&settings)?;
+    let parsed: Value = serde_json::from_slice(&first_bytes)?;
+    let cmd = parsed["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        .as_str()
+        .ok_or("missing hook command")?;
+    assert!(cmd.contains(&format!(
+        "--data-dir {expected_quoted} # passdown-hook:claude"
+    )));
+    let again = setup_hooks_in_file_with_data_dir(
+        AgentKind::Claude,
+        &settings,
+        bin,
+        10,
+        false,
+        Some(&data_dir),
+    )?;
+    assert!(!again.changed);
+    assert_eq!(fs::read(&settings)?, first_bytes);
+
+    let removed = run_cli(&[
+        "setup-hooks",
+        "--agent",
+        "claude",
+        "--settings",
+        path_str(&settings)?,
+        "--data-dir",
+        path_str(&data_dir)?,
+        "--uninstall",
+    ])?;
+    assert!(removed.status.success());
+    let after_uninstall: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert!(after_uninstall["hooks"]
+        .as_object()
+        .is_some_and(serde_json::Map::is_empty));
+    assert!(String::from_utf8(run_cli(&["--help"])?.stdout)?.contains("setup-hooks --agent <claude|agy|codex> --settings <path> [--bin <path>] [--data-dir <dir>]"));
+    assert!(
+        String::from_utf8(run_cli(&["help", "setup-hooks"])?.stdout)?.contains("--data-dir <dir>")
+    );
+    Ok(())
+}
+
+fn verify_relative_setup_hooks_data_dir(base: &Path) -> Result<(), Box<dyn Error>> {
+    let rel_settings = base.join("rel-repo/.claude/settings.json");
+    let rel_out = run_cli_in(
+        base,
+        &[
+            "setup-hooks",
+            "--agent",
+            "claude",
+            "--settings",
+            path_str(&rel_settings)?,
+            "--bin",
+            "/usr/bin/true",
+            "--data-dir",
+            "./rel-data",
+        ],
+    )?;
+    assert!(
+        rel_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rel_out.stderr)
+    );
+    #[cfg(unix)]
+    let expected_base = fs::canonicalize(base)?;
+    #[cfg(not(unix))]
+    let expected_base = base.to_path_buf();
+    let expected_abs = format_data_dir_arg(&expected_base.join("rel-data"))?;
+    let rel_json: Value = serde_json::from_slice(&fs::read(&rel_settings)?)?;
+    let rel_cmd = rel_json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        .as_str()
+        .ok_or("missing relative hook command")?;
+    assert!(
+        rel_cmd.contains(&format!("--data-dir {expected_abs} # passdown-hook:claude")),
+        "expected absolute --data-dir in {rel_cmd}"
+    );
+    assert!(
+        !rel_cmd.contains("./rel-data"),
+        "kept relative path: {rel_cmd}"
+    );
+    Ok(())
+}
+
+fn run_codex_hook_json(
+    event: &str,
+    data_dir: &str,
+    payload: &Value,
+) -> Result<Value, Box<dyn Error>> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_passdown"))
+        .args(["hook", "codex", event, "--data-dir", data_dir])
+        .env_remove("PASSDOWN_DATA_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&serde_json::to_vec(payload)?)?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn seed_codex_data_dir_notes(repo: &Path, data: &Path) -> Result<(), Box<dyn Error>> {
+    use std::fmt::Write as _;
+    common::make_git_repo(repo, "main", Some("https://example.test/org/repo.git"))?;
+    let big_body = (0..220).fold(String::new(), |mut acc, i| {
+        let _ = writeln!(acc, "pub fn line_{i}() {{}}");
+        acc
+    });
+    write_file(&repo.join("src/small.rs"), "pub fn small() {}\n")?;
+    write_file(&repo.join("src/big.rs"), &big_body)?;
+    init_project(repo, data)?;
+    let (r, d) = (path_str(repo)?, path_str(data)?);
+    for (id, label, file, quote, body) in [
+        (
+            "why-small",
+            "why",
+            "src/small.rs",
+            "pub fn small() {}",
+            "SMALL_DATA_DIR_NEEDLE",
+        ),
+        (
+            "map-big",
+            "map",
+            "src/big.rs",
+            "pub fn line_0() {}",
+            "BIG_MAP_DATA_DIR_NEEDLE",
+        ),
+    ] {
+        let pin = format!("file={file}");
+        let src = format!("code:{file}");
+        assert!(run_cli(&[
+            "keep",
+            "--repo",
+            r,
+            "--data-dir",
+            d,
+            "--id",
+            id,
+            "--label",
+            label,
+            "--pin",
+            &pin,
+            "--source",
+            &src,
+            "--quote",
+            quote,
+            "--body",
+            body,
+        ])?
+        .status
+        .success());
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_pointers_and_hold_once_preserve_data_dir() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path().join("custom data's dir");
+    let overlong_bin = format!("'/{}/passdown'", "very-long-segment/".repeat(20));
+    let ptr = format_codex_pointer_with_bin_and_data_dir(
+        "UserPromptSubmit",
+        &[NoteId::parse("note-a")?],
+        "src/small.rs",
+        false,
+        &overlong_bin,
+        Some(&data),
+    );
+    let quoted_data = format_data_dir_arg(&data)?;
+    let ptr_ctx = serde_json::from_str::<Value>(&ptr)?["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("missing pointer context")?
+        .to_owned();
+    assert!(ptr_ctx.contains(&format!("`passdown show note-a --data-dir {quoted_data}`")));
+
+    let repo = tmp.path().join("repo");
+    seed_codex_data_dir_notes(&repo, &data)?;
+    let (r, d) = (path_str(&repo)?, path_str(&data)?);
+
+    let prompt_json = run_codex_hook_json(
+        "UserPromptSubmit",
+        d,
+        &json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": r, "prompt": "check src/small.rs" }),
+    )?;
+    let prompt_ctx = prompt_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("missing UserPromptSubmit context")?;
+    assert!(
+        prompt_ctx.contains(&format!("show why-small --data-dir {quoted_data}`")),
+        "{prompt_ctx}"
+    );
+
+    let hold_json = run_codex_hook_json(
+        "PreToolUse",
+        d,
+        &json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "cwd": r, "tool_name": "Read", "tool_input": { "file_path": path_str(&repo.join("src/big.rs"))? } }),
+    )?;
+    let hold_reason = hold_json["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .ok_or("missing hold-once reason")?;
+    assert!(
+        hold_reason.contains(&format!("show map-big --data-dir {quoted_data}`")),
+        "{hold_reason}"
+    );
+
+    #[cfg(unix)]
+    {
+        let show_cmd = hold_reason
+            .split('`')
+            .nth(1)
+            .ok_or("missing backticked command")?;
+        let bin_dir = Path::new(env!("CARGO_BIN_EXE_passdown"))
+            .parent()
+            .ok_or("missing bin dir")?;
+        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+        let path_env = std::env::join_paths(
+            std::iter::once(bin_dir.to_path_buf()).chain(std::env::split_paths(&existing_path)),
+        )?;
+        let exec = Command::new("sh")
+            .args(["-c", show_cmd])
+            .current_dir(&repo)
+            .env_remove("PASSDOWN_DATA_DIR")
+            .env("PATH", path_env)
+            .output()?;
+        assert!(
+            exec.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exec.stderr)
+        );
+        assert!(String::from_utf8(exec.stdout)?.contains("BIG_MAP_DATA_DIR_NEEDLE"));
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_whole_file_read_extracts_local_read_path_conservatively() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("docs/sub"))?;
+    write_file(&repo.join("docs/guide.md"), "guide\n")?;
+    write_file(&repo.join("docs/my guide.md"), "spaced\n")?;
+    write_file(&repo.join("docs/sub/inner.md"), "inner\n")?;
+    let outside = tmp.path().join("outside.md");
+    write_file(&outside, "outside\n")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, repo.join("docs/escape.md"))?;
+    let real_repo = fs::canonicalize(&repo)?;
+
+    let parse_bash = |agent: AgentKind, cwd: &Path, tool_name: &str, cmd: &str| {
+        let raw = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": cwd.to_string_lossy(),
+            "tool_name": tool_name,
+            "tool_input": { "command": cmd }
+        })
+        .to_string();
+        parse_hook_event(agent, "PreToolUse", raw.as_bytes(), 16 * 1024)
+    };
+
+    for (cmd, expected) in [
+        ("cat docs/guide.md", "docs/guide.md"),
+        ("cat -nE docs/guide.md", "docs/guide.md"),
+        ("nl -ba docs/guide.md", "docs/guide.md"),
+        ("nl -b a docs/guide.md", "docs/guide.md"),
+        ("nl -n ln docs/guide.md", "docs/guide.md"),
+        (
+            "bat -pp --style=plain,numbers docs/guide.md",
+            "docs/guide.md",
+        ),
+        (
+            "batcat --paging=never --color=never docs/guide.md",
+            "docs/guide.md",
+        ),
+        ("more -ds docs/guide.md", "docs/guide.md"),
+        (
+            "less -NR --quit-if-one-screen docs/guide.md",
+            "docs/guide.md",
+        ),
+        ("/usr/bin/cat docs/guide.md", "docs/guide.md"),
+        ("cat \"docs/my guide.md\"", "docs/my guide.md"),
+        ("cat 'docs/my guide.md'", "docs/my guide.md"),
+        ("cat -- docs/guide.md", "docs/guide.md"),
+    ] {
+        let ev = parse_bash(AgentKind::Claude, &real_repo, "Bash", cmd)?;
+        assert!(
+            !ev.is_unranged_local_read,
+            "must not flip Dedicated Read flag: {cmd}"
+        );
+        let t = extract_targets(&ev, Some(&real_repo));
+        assert_eq!(t.local_read_path.as_deref(), Some(expected), "cmd={cmd}");
+    }
+
+    let sub_ev = parse_bash(
+        AgentKind::Codex,
+        &real_repo.join("docs/sub"),
+        "Bash",
+        "cat inner.md",
+    )?;
+    assert_eq!(
+        extract_targets(&sub_ev, Some(&real_repo))
+            .local_read_path
+            .as_deref(),
+        Some("docs/sub/inner.md")
+    );
+    assert_eq!(extract_targets(&sub_ev, None).local_read_path, None);
+
+    let patch_ev = parse_bash(
+        AgentKind::Codex,
+        &real_repo,
+        "apply_patch",
+        "cat docs/guide.md",
+    )?;
+    assert_eq!(
+        extract_targets(&patch_ev, Some(&real_repo)).local_read_path,
+        None
+    );
+    let passdown_ev = parse_bash(
+        AgentKind::Claude,
+        &real_repo,
+        "Bash",
+        "passdown show guide-map",
+    )?;
+    assert_eq!(
+        extract_targets(&passdown_ev, Some(&real_repo)).local_read_path,
+        None
+    );
+
+    let outside_cmd = format!("cat '{}'", outside.display());
+    for cmd in [
+        "cat docs/guide.md docs/other.md",
+        "cat docs/guide.md | head",
+        "cat docs/guide.md && echo hi",
+        "cat docs/guide.md || echo hi",
+        "cat docs/guide.md; echo hi",
+        "cat docs/guide.md\necho hi",
+        "cat docs/guide.md > out.txt",
+        "cat < docs/guide.md",
+        "cat $(echo docs/guide.md)",
+        "cat `echo docs/guide.md`",
+        "cat \"$GUIDE\"",
+        "cat docs/*.md",
+        "cat docs/guid?.md",
+        "cat docs/[g]uide.md",
+        "cat docs/{a,b}.md",
+        "cat ~/guide.md",
+        "cat docs/guide.md # trailing comment",
+        "FOO=bar cat docs/guide.md",
+        "env cat docs/guide.md",
+        "command cat docs/guide.md",
+        "./cat docs/guide.md",
+        "'cat' docs/guide.md",
+        "cat 'docs/guide.md",
+        "cat docs/guide\\ .md",
+        "bat --line-range 1:20 docs/guide.md",
+        "bat --line-range=1:20 docs/guide.md",
+        "bat -r 1:20 docs/guide.md",
+        "bat --pager=less docs/guide.md",
+        "bat --style=snip docs/guide.md",
+        "less +10 docs/guide.md",
+        "less +/foo docs/guide.md",
+        "less -p foo docs/guide.md",
+        "more +5 docs/guide.md",
+        "more -n 10 docs/guide.md",
+        "nl -bpfoo docs/guide.md",
+        "nl -b 'a' docs/guide.md",
+        "cat -",
+        "cat -- -",
+        "cat .",
+        "cat ..",
+        "cat \"\"",
+        "cat ../outside.md",
+        outside_cmd.as_str(),
+        #[cfg(unix)]
+        "cat docs/escape.md",
+    ] {
+        let ev = parse_bash(AgentKind::Claude, &real_repo, "Bash", cmd)?;
+        assert_eq!(
+            extract_targets(&ev, Some(&real_repo)).local_read_path,
+            None,
+            "negative control should not set local_read_path: {cmd}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn agy_run_command_whole_file_read_uses_tool_cwd() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("docs/sub"))?;
+    write_file(&repo.join("guide.md"), "root guide\n")?;
+    write_file(&repo.join("docs/guide.md"), "docs guide\n")?;
+    write_file(&repo.join("docs/sub/inner.md"), "inner\n")?;
+    let real_repo = fs::canonicalize(&repo)?;
+
+    let parse_agy_cmd = |cwd_arg: Value, cmd: &str| {
+        let raw = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [real_repo.to_string_lossy()],
+            "toolCall": {
+                "name": "run_command",
+                "args": { "Cwd": cwd_arg, "CommandLine": cmd }
+            }
+        })
+        .to_string();
+        parse_hook_event(AgentKind::Agy, "PreToolUse", raw.as_bytes(), 16 * 1024)
+    };
+
+    let docs_ev = parse_agy_cmd(json!(real_repo.join("docs")), "cat guide.md")?;
+    assert_eq!(
+        extract_targets(&docs_ev, Some(&real_repo))
+            .local_read_path
+            .as_deref(),
+        Some("docs/guide.md")
+    );
+    let sub_ev = parse_agy_cmd(json!(real_repo.join("docs")), "cat sub/inner.md")?;
+    assert_eq!(
+        extract_targets(&sub_ev, Some(&real_repo))
+            .local_read_path
+            .as_deref(),
+        Some("docs/sub/inner.md")
+    );
+    let outside_rel = parse_agy_cmd(json!(tmp.path()), "cat guide.md")?;
+    assert_eq!(
+        extract_targets(&outside_rel, Some(&real_repo)).local_read_path,
+        None
+    );
+    let outside_abs = parse_agy_cmd(
+        json!(tmp.path()),
+        &format!(
+            "cat '{}'",
+            real_repo
+                .join("docs")
+                .join("guide.md")
+                .display()
+                .to_string()
+                .replace('\'', "'\\''")
+        ),
+    )?;
+    assert_eq!(
+        extract_targets(&outside_abs, Some(&real_repo))
+            .local_read_path
+            .as_deref(),
+        Some("docs/guide.md")
+    );
+    for bad_cwd in [json!(""), json!("relative/dir"), json!(123)] {
+        let bad_ev = parse_agy_cmd(bad_cwd, "cat guide.md")?;
+        assert_eq!(
+            extract_targets(&bad_ev, Some(&real_repo)).local_read_path,
+            None
+        );
+    }
+    let pipe_ev = parse_agy_cmd(json!(real_repo.join("docs")), "cat guide.md | head")?;
+    assert_eq!(
+        extract_targets(&pipe_ev, Some(&real_repo)).local_read_path,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn agy_run_command_shell_paths_use_tool_cwd() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("docs/sub"))?;
+    write_file(&repo.join("guide.md"), "root guide\n")?;
+    write_file(&repo.join("docs/guide.md"), "docs guide\n")?;
+    write_file(&repo.join("docs/a.md"), "a\n")?;
+    write_file(&repo.join("docs/b.md"), "b\n")?;
+    write_file(&repo.join("docs/Makefile"), "all:\n")?;
+    write_file(&repo.join("docs/sub/inner.md"), "inner\n")?;
+    let real_repo = fs::canonicalize(&repo)?;
+    let docs_cwd = real_repo.join("docs");
+
+    let parse_agy_cmd = |cwd_arg: Value, cmd: &str| {
+        let raw = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [real_repo.to_string_lossy()],
+            "toolCall": {
+                "name": "run_command",
+                "args": { "Cwd": cwd_arg, "CommandLine": cmd }
+            }
+        })
+        .to_string();
+        parse_hook_event(AgentKind::Agy, "PreToolUse", raw.as_bytes(), 16 * 1024)
+    };
+
+    let rg_ev = parse_agy_cmd(json!(docs_cwd), "rg inner sub/inner.md")?;
+    assert_eq!(
+        extract_targets(&rg_ev, Some(&real_repo)).paths,
+        vec!["docs/sub/inner.md"]
+    );
+    let rg_bare_ev = parse_agy_cmd(json!(docs_cwd), "rg all Makefile")?;
+    assert_eq!(
+        extract_targets(&rg_bare_ev, Some(&real_repo)).paths,
+        vec!["docs/Makefile"]
+    );
+    let sed_ev = parse_agy_cmd(json!(docs_cwd), "sed -n '1,5p' guide.md")?;
+    assert_eq!(
+        extract_targets(&sed_ev, Some(&real_repo)).paths,
+        vec!["docs/guide.md"]
+    );
+    let cat_multi_ev = parse_agy_cmd(json!(docs_cwd), "cat a.md b.md")?;
+    let cat_multi_targets = extract_targets(&cat_multi_ev, Some(&real_repo));
+    assert_eq!(cat_multi_targets.paths, vec!["docs/a.md", "docs/b.md"]);
+    assert_eq!(cat_multi_targets.local_read_path, None);
+    let parent_ev = parse_agy_cmd(json!(docs_cwd), "cat ../guide.md")?;
+    assert_eq!(
+        extract_targets(&parent_ev, Some(&real_repo)).paths,
+        vec!["guide.md"]
+    );
+    let escape_ev = parse_agy_cmd(json!(docs_cwd), "cat ../../outside.md")?;
+    assert_eq!(
+        extract_targets(&escape_ev, Some(&real_repo)).paths,
+        Vec::<String>::new()
+    );
+    let null_cwd_ev = parse_agy_cmd(Value::Null, "cat guide.md")?;
+    assert_eq!(
+        extract_targets(&null_cwd_ev, Some(&real_repo)).paths,
+        vec!["guide.md"]
+    );
+
+    for bad_cwd in [
+        json!(tmp.path()),
+        json!(""),
+        json!("relative/dir"),
+        json!(123),
+    ] {
+        for cmd in [
+            "rg inner sub/inner.md",
+            "rg all Makefile",
+            "sed -n '1,5p' guide.md",
+            "cat a.md b.md",
+        ] {
+            let bad_ev = parse_agy_cmd(bad_cwd.clone(), cmd)?;
+            let targets = extract_targets(&bad_ev, Some(&real_repo));
+            assert_eq!(
+                targets.paths,
+                Vec::<String>::new(),
+                "expected no relative paths for bad Cwd {bad_cwd} and cmd {cmd:?}"
+            );
+            assert_eq!(targets.local_read_path, None);
+        }
+    }
+
+    let outside_abs_ev = parse_agy_cmd(
+        json!(tmp.path()),
+        &format!(
+            "rg docs '{}'",
+            real_repo
+                .join("docs")
+                .join("guide.md")
+                .display()
+                .to_string()
+                .replace('\'', "'\\''")
+        ),
+    )?;
+    assert_eq!(
+        extract_targets(&outside_abs_ev, Some(&real_repo)).paths,
+        vec!["docs/guide.md"]
+    );
+    Ok(())
+}
+
+#[test]
+fn agy_run_command_windows_verbatim_prefix_and_globs() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("docs"))?;
+    write_file(&repo.join("docs/guide.md"), "docs guide\n")?;
+    let real_repo = fs::canonicalize(&repo)?;
+
+    let parse_agy_cmd = |cwd_arg: Value, cmd: &str| {
+        let raw = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": [real_repo.to_string_lossy()],
+            "toolCall": {
+                "name": "run_command",
+                "args": { "Cwd": cwd_arg, "CommandLine": cmd }
+            }
+        })
+        .to_string();
+        parse_hook_event(AgentKind::Agy, "PreToolUse", raw.as_bytes(), 16 * 1024)
+    };
+
+    #[cfg(windows)]
+    {
+        let non_verbatim_abs = parse_agy_cmd(
+            json!(tmp.path()),
+            &format!(
+                "cat '{}'",
+                repo.join("docs")
+                    .join("guide.md")
+                    .display()
+                    .to_string()
+                    .replace('\'', "'\\''")
+            ),
+        )?;
+        assert_eq!(
+            extract_targets(&non_verbatim_abs, Some(&real_repo))
+                .local_read_path
+                .as_deref(),
+            Some("docs/guide.md")
+        );
+        for verbatim_glob in [
+            real_repo.join("docs").join("guid?.md"),
+            real_repo.join("docs").join("*.md"),
+        ] {
+            let cmd = format!(
+                "cat '{}'",
+                verbatim_glob.display().to_string().replace('\'', "'\\''")
+            );
+            let bad_glob_ev = parse_agy_cmd(json!(real_repo.join("docs")), &cmd)?;
+            let bad_glob_targets = extract_targets(&bad_glob_ev, Some(&real_repo));
+            assert_eq!(
+                bad_glob_targets.local_read_path, None,
+                "real_repo verbatim glob negative control should not set local_read_path: {cmd}"
+            );
+            assert_eq!(
+                bad_glob_targets.paths,
+                Vec::<String>::new(),
+                "real_repo verbatim glob negative control should not extract paths: {cmd}"
+            );
+        }
+    }
+    for bad_verbatim in [
+        r"cat '\\?\'",
+        r"cat '\\?\C:\repo\docs\guid?.md'",
+        r"cat '\\?\C:\repo\docs\*.md'",
+    ] {
+        let bad_v_ev = parse_agy_cmd(json!(real_repo.join("docs")), bad_verbatim)?;
+        let bad_v_targets = extract_targets(&bad_v_ev, Some(&real_repo));
+        assert_eq!(
+            bad_v_targets.local_read_path, None,
+            "verbatim negative control should not set local_read_path: {bad_verbatim}"
+        );
+        assert_eq!(
+            bad_v_targets.paths,
+            Vec::<String>::new(),
+            "verbatim negative control should not extract paths: {bad_verbatim}"
+        );
+    }
     Ok(())
 }

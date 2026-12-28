@@ -1,8 +1,10 @@
+mod common;
+
 use std::error::Error;
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 
+use common::{run_cli, write_file};
 use passdown::note::{
     load_note_by_id, parse_note, CalendarDate, Label, NoteError, NoteId, DIRECT_OPEN_BANNER,
 };
@@ -10,20 +12,6 @@ use passdown::render::{render_outcome, OutputFormat};
 use passdown::sanitize::{escape_wrapper_tags, sanitize_single_line, sanitize_text};
 use passdown::section::{find_section, sha256_normalized, split_sections};
 use passdown::truth_check::{check_note, Audience, CheckOptions, ExternalSnapshot, Verdict};
-
-fn run_cli(args: &[&str]) -> Result<Output, Box<dyn Error>> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_passdown"))
-        .args(args)
-        .output()?)
-}
-
-fn write_file(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(())
-}
 
 fn date(y: u16, m: u8, d: u8) -> Result<CalendarDate, Box<dyn Error>> {
     Ok(CalendarDate::new(y, m, d)?)

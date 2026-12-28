@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+
+use common::write_file;
 
 use passdown::note::{
     contains_self_output, parse_note, serialize_note, validate_quotes_against_text,
@@ -1673,4 +1677,131 @@ fn event_summary_tracks_manual_show_and_unfollowed_pointers() -> Result<(), Box<
     assert_eq!(after_reemit.pointers_emitted, 6);
     assert_eq!(after_reemit.pointers_without_show, 4);
     Ok(())
+}
+
+fn make_command_note(id: &str, token: &str, body: &str) -> Result<Note, Box<dyn Error>> {
+    Ok(Note {
+        header: NoteHeader {
+            id: NoteId::parse(id)?,
+            label: Label::Dont,
+            evidence: Evidence::Measured,
+            owner: "self".to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing: Sharing::Private,
+            created: "2026-12-26".parse::<CalendarDate>()?,
+            last_worked_on: None,
+            expires: None,
+            links: Vec::new(),
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            pinned_to: vec![PinTarget {
+                kind: PinKind::Command,
+                value: token.to_owned(),
+            }],
+            sources: vec![Source {
+                kind: SourceKind::Command,
+                location: token.to_owned(),
+                version: None,
+                file_sha256: None,
+                quotes: Vec::new(),
+                section: None,
+            }],
+        },
+        body: body.to_owned(),
+    })
+}
+
+#[test]
+fn error_matching_uses_token_bounded_lines() -> Result<(), Box<dyn Error>> {
+    let quota = make_command_note("err-quota", "ERR_DISK_QUOTA_EXCEEDED", "Clear cache.")?;
+    let short_note = make_command_note("err-short", "ERR", "Short token.")?;
+    let candidates = [quota, short_note];
+    let hits = match_notes_exact(
+        &candidates,
+        &ExactMatchQuery {
+            errors: vec!["Exit code 1\nERR_DISK_QUOTA_EXCEEDED: /var full".to_owned()],
+            ..ExactMatchQuery::default()
+        },
+    );
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].header.id.as_str(), "err-quota");
+
+    let prefix_only = [
+        make_command_note("err-prefix", "ERR_DISK", "Prefix.")?,
+        make_command_note("err-make", "make", "Generic make.")?,
+        make_command_note("err-node", "node", "Generic node.")?,
+        make_command_note("err-cargo", "cargo", "Generic cargo.")?,
+    ];
+    assert_eq!(
+        match_notes_exact(
+            &prefix_only,
+            &ExactMatchQuery {
+                errors: vec![
+                    "ERR_DISK_QUOTA_EXCEEDED: /var full".to_owned(),
+                    "help: make this binding mutable".to_owned(),
+                    "node:internal/modules/cjs/loader:123".to_owned(),
+                    "cargo-deny check failed".to_owned(),
+                ],
+                ..ExactMatchQuery::default()
+            },
+        ),
+        [] as [&Note; 0]
+    );
+    let enoent = [
+        make_command_note("err-enoent", "ENOENT", "Check path.")?,
+        make_command_note("err-e0502", "E0502", "Check borrow scope.")?,
+    ];
+    assert_eq!(
+        match_notes_exact(
+            &enoent,
+            &ExactMatchQuery {
+                errors: vec!["open failed: ENOENT: no such file".to_owned()],
+                ..ExactMatchQuery::default()
+            },
+        )
+        .len(),
+        1
+    );
+    let e0502_hits = match_notes_exact(
+        &enoent,
+        &ExactMatchQuery {
+            errors: vec!["error[E0502]: cannot borrow as mutable".to_owned()],
+            ..ExactMatchQuery::default()
+        },
+    );
+    assert_eq!(e0502_hits.len(), 1);
+    assert_eq!(e0502_hits[0].header.id.as_str(), "err-e0502");
+    Ok(())
+}
+
+#[test]
+fn corrupt_events_are_quarantined_and_preserved_on_append() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let log_path = tmp.path().join("state/events.jsonl");
+    write_file(&log_path, "{broken json line\n")?;
+    let log = EventLog::new(log_path);
+    log.append(EventEntry {
+        timestamp_unix: 100,
+        kind: EventKind::Saved,
+        note_id: None,
+        agent: None,
+        event: None,
+        detail: "ok".to_owned(),
+    })?;
+    let corrupt_backup = tmp.path().join("state/events.jsonl.corrupt");
+    assert_eq!(fs::read_to_string(&corrupt_backup)?, "{broken json line\n");
+    assert_eq!(log.summarize()?.corrupt_lines, 0);
+    Ok(())
+}
+
+#[test]
+fn missing_quote_reports_source_location_and_flag_like_note_id_rejected() {
+    assert!(NoteId::parse("-").is_err());
+    assert!(NoteId::parse("--evil").is_err());
+    assert_eq!(
+        validate_quotes_for_source("docs/runbook.md", "hello\n", None, &[]),
+        Err(NoteError::MissingQuote("docs/runbook.md".to_owned()))
+    );
 }

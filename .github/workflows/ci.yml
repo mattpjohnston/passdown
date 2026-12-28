@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -32,4 +34,5 @@ jobs:
       - name: Run repository checks
         env:
           PASSDOWN_REQUIRE_NETNS: "1"
+          CHECK_ARCH_BASE_REF: ${{ github.event.pull_request.base.sha }}
         run: ./scripts/check
