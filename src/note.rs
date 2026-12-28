@@ -513,8 +513,11 @@ pub fn validate_keep_inputs(
     let mut seen_pins = std::collections::BTreeSet::new();
     for pin in pins {
         if !seen_pins.insert((pin.kind, pin.value.trim())) {
-            return Err(NoteError::DuplicatePin(sanitize_single_line_capped(
-                &pin.value, 160,
+            return Err(NoteError::DuplicatePin(sanitize_or_redact_secret(
+                "pin",
+                &pin.value,
+                160,
+                "[redacted]",
             )));
         }
     }
@@ -526,8 +529,11 @@ pub fn validate_keep_inputs(
             loc.trim()
         };
         if !seen_sources.insert((kind, norm_loc)) {
-            return Err(NoteError::DuplicateSource(sanitize_single_line_capped(
-                loc, 160,
+            return Err(NoteError::DuplicateSource(sanitize_or_redact_secret(
+                "source",
+                loc,
+                160,
+                "[redacted]",
             )));
         }
     }

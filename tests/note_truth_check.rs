@@ -1295,3 +1295,40 @@ created = \"2026-12-20\"\n\
     assert!(err2.contains("must include file_sha256"), "err2: {err2}");
     Ok(())
 }
+
+#[test]
+fn duplicate_pin_and_source_errors_redact_secrets() {
+    use passdown::note::{validate_keep_inputs, PinKind, PinTarget, SourceKind};
+
+    let secret_pin = ["ghp_", "A1b2C3d4E5f6G7h8I9j0K1L2"].concat();
+    let pin = PinTarget {
+        kind: PinKind::Command,
+        value: secret_pin.clone(),
+    };
+    let err = validate_keep_inputs(Label::Why, &[pin.clone(), pin], &[]);
+    assert_eq!(err, Err(NoteError::DuplicatePin("[redacted]".to_owned())));
+
+    let secret_url = format!(
+        "postgres://svc:{}@db.internal/app",
+        ["RealPass", "9988"].concat()
+    );
+    let ok_pin = PinTarget {
+        kind: PinKind::File,
+        value: "src/lib.rs".to_owned(),
+    };
+    let err = validate_keep_inputs(
+        Label::Why,
+        std::slice::from_ref(&ok_pin),
+        &[
+            (SourceKind::External, secret_url.as_str()),
+            (SourceKind::External, secret_url.as_str()),
+        ],
+    );
+    assert_eq!(
+        err,
+        Err(NoteError::DuplicateSource("[redacted]".to_owned()))
+    );
+
+    let err = validate_keep_inputs(Label::Why, &[ok_pin.clone(), ok_pin], &[]);
+    assert_eq!(err, Err(NoteError::DuplicatePin("src/lib.rs".to_owned())));
+}

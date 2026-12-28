@@ -2291,3 +2291,211 @@ fn pr_check_notes_dir_symlinks_and_repo_subdir() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn pr_check_mnemonic_noprefix_combined_binary_and_truncated_hunks() -> Result<(), Box<dyn Error>> {
+    // P1 #1: diff.mnemonicPrefix pairs are stripped only when distinct.
+    let mnemonic_diff = "\
+diff --git c/src/main.rs w/src/main.rs
+--- c/src/main.rs
++++ w/src/main.rs
+@@ -1,1 +1,1 @@
+-old
++new
+diff --git i/src/new.rs w/src/new.rs
+--- /dev/null
++++ w/src/new.rs
+@@ -0,0 +1,1 @@
++added
+diff --git c/src/old.rs w/src/old.rs
+--- c/src/old.rs
++++ /dev/null
+@@ -1,1 +0,0 @@
+-gone
+diff --git c/a/real.rs w/a/real.rs
+--- c/a/real.rs
++++ w/a/real.rs
+@@ -1,1 +1,1 @@
+-x
++y
+diff --git c/a/old.rs w/b/new.rs
+similarity index 100%
+rename from a/old.rs
+rename to b/new.rs
+";
+    assert_eq!(
+        parse_unified_diff(mnemonic_diff)?,
+        vec![
+            "a/old.rs",
+            "a/real.rs",
+            "b/new.rs",
+            "src/main.rs",
+            "src/new.rs",
+            "src/old.rs",
+        ]
+    );
+
+    // P3 #12: diff.noprefix preserves real a/ and b/ directories.
+    let noprefix_diff = "\
+diff --git b/api.rs b/api.rs
+--- b/api.rs
++++ b/api.rs
+@@ -1,1 +1,1 @@
+-a
++b
+diff --git a/api.rs a/api.rs
+--- a/api.rs
++++ a/api.rs
+@@ -1,1 +1,1 @@
+-a
++b
+diff --git b/new.rs b/new.rs
+new file mode 100644
+--- /dev/null
++++ b/new.rs
+@@ -0,0 +1,1 @@
++x
+diff --git a/from.rs b/to.rs
+similarity index 100%
+rename from a/from.rs
+rename to b/to.rs
+Binary files b/bin.dat and b/bin.dat differ
+";
+    assert_eq!(
+        parse_unified_diff(noprefix_diff)?,
+        vec![
+            "a/api.rs",
+            "a/from.rs",
+            "b/api.rs",
+            "b/bin.dat",
+            "b/new.rs",
+            "b/to.rs",
+        ]
+    );
+
+    // P1 #2 & P2 #5: combined diffs ignore hunk body lines and resolve binary changes.
+    check_combined_binary_truncated_and_real_git_mnemonic()
+}
+
+fn check_combined_binary_truncated_and_real_git_mnemonic() -> Result<(), Box<dyn Error>> {
+    let combined = "\
+diff --git a/docs/old.md b/docs/new.md
+rename from docs/old.md
+rename to docs/new.md
+diff --cc src/lib.rs
+index 1111111,2222222..3333333
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@@ -1,1 -1,1 +1,3 @@@
+  ok
+++--- list item
+++--- ../sibling
+diff --combined docs/notes.md
+--- a/docs/notes.md
++++ b/docs/notes.md
+@@@@ -1,1 -1,1 -1,1 +1,2 @@@@
+   keep
++++--- ../escape
+diff --cc img.png
+Binary files differ
+diff --combined icon.png
+Binary files differ
+Binary files a/standalone.bin and b/standalone.bin differ
+Binary files a/deleted.bin and /dev/null differ
+";
+    assert_eq!(
+        parse_unified_diff(combined)?,
+        vec![
+            "deleted.bin",
+            "docs/new.md",
+            "docs/notes.md",
+            "docs/old.md",
+            "icon.png",
+            "img.png",
+            "src/lib.rs",
+            "standalone.bin",
+        ]
+    );
+
+    // P3 #13: truncated hunks fail closed at EOF and before the next diff section.
+    for truncated in [
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,5 @@\n-a\n+b\n",
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,5 @@\n-a\ndiff --git a/src/b.rs b/src/b.rs\n",
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,5 @@\n-a\ndiff --cc src/b.rs\n",
+        "diff --cc src/lib.rs\n@@@ -1,2 -1,1 +1,2 @@@\n ok\n",
+    ] {
+        let err = parse_unified_diff(truncated)
+            .err()
+            .ok_or("expected truncated hunk error")?;
+        assert!(
+            matches!(err, passdown::pr_check::PrCheckError::MalformedDiff(_)),
+            "expected MalformedDiff for {truncated:?}, got {err:?}"
+        );
+    }
+
+    // Real git -c diff.mnemonicPrefix=true diff piped to pr-check CLI matches pinned note.
+    check_real_git_mnemonic_pr_check()
+}
+
+fn check_real_git_mnemonic_pr_check() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    fs::create_dir_all(&repo)?;
+    let initial = "pub fn entry() {}\n";
+    write_file(&repo.join("src/main.rs"), initial)?;
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "Test"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/stage3-mnemonic.git",
+        ],
+        vec!["add", "."],
+        vec!["commit", "-m", "init"],
+    ] {
+        let status = Command::new("git").current_dir(&repo).args(args).status()?;
+        assert!(status.success());
+    }
+    let paths = init_project(&repo, &data)?;
+    write_note_file(
+        &paths.notes_dir,
+        &build_code_note(
+            "mnemonic-pin",
+            "src/main.rs",
+            initial,
+            "pub fn entry()",
+            Sharing::Private,
+            Status::Active,
+            "Keep entry stable.",
+        )?,
+    )?;
+    write_file(&repo.join("src/main.rs"), "pub fn entry_changed() {}\n")?;
+    let diff_out = Command::new("git")
+        .current_dir(&repo)
+        .args(["-c", "diff.mnemonicPrefix=true", "diff"])
+        .output()?;
+    assert!(diff_out.status.success());
+    let pr_out = run_pr_check_cmd(
+        &repo,
+        &[
+            "--data-dir",
+            path_str(&data)?,
+            "--diff",
+            "-",
+            "--today",
+            TODAY,
+            "--format",
+            "json",
+        ],
+        &diff_out.stdout,
+    )?;
+    assert_eq!(pr_out.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&pr_out.stdout)?;
+    assert_eq!(json["changed_files"], json!(["src/main.rs"]));
+    assert_eq!(json["affected_count"], json!(1));
+    assert_eq!(json["broken_count"], json!(1));
+    Ok(())
+}

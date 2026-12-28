@@ -192,6 +192,20 @@ fn secrets_scan_is_linear_on_repeated_token_and_raw_strings() {
             "quadratic blowup on {pattern:?}: small={d_small:?}, large={d_large:?}"
         );
     }
+
+    // P2 #9: 1 MiB repeated `password=` chain ending in `xxx` must stay linear.
+    let unit = "password=";
+    let count = (1024 * 1024 - 3) / unit.len();
+    let mut chain = unit.repeat(count);
+    chain.push_str("xxx");
+    let start = Instant::now();
+    let hits = scan_text("body", &chain);
+    let elapsed = start.elapsed();
+    assert!(hits.is_empty(), "expected placeholder chain to be clean");
+    assert!(
+        elapsed <= std::time::Duration::from_secs(2),
+        "quadratic placeholder chain blowup: 1 MiB took {elapsed:?}"
+    );
 }
 
 #[test]
