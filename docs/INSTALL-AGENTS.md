@@ -132,7 +132,7 @@ The workflow loads `.passdown/guards` and `.passdown/notes` from `github.event.p
 1. A PR cannot bypass policy by deleting or weakening guards or notes on its own branch.
 2. Checking out `github.event.pull_request.base.sha` (with `edited` included in `pull_request.types`) works for any target branch name and re-runs if a PR is retargeted.
 3. Running on `pull_request` (never `pull_request_target`) with `permissions: contents: read`, `persist-credentials: false`, and `git --attr-source=HEAD^1` (falling back to `$BASE_SHA`) avoids exposing write tokens or secrets and prevents PR `.gitattributes` rules such as `-diff` from suppressing diff hunks.
-4. Passing explicit `--notes-dir` and `--guards-dir` runs on an uninitialized CI checkout without calling `passdown init`. `pr-check --notes-dir` ignores `PASSDOWN_DATA_DIR`, while `guard check --repo . --guards-dir` still resolves a data directory path (`PASSDOWN_DATA_DIR`, `XDG_DATA_HOME`, or `HOME`) to check initialization even though it writes nothing without `--record-stats`.
+4. Passing explicit `--notes-dir` and `--guards-dir` runs on an uninitialized CI checkout without calling `passdown init`. Neither `pr-check --notes-dir` nor `guard check --repo . --guards-dir` (without `--record-stats`) requires or resolves `PASSDOWN_DATA_DIR`, `XDG_DATA_HOME`, or `HOME`.
 
 Because `pr-check` evaluates notes from the base commit, any edit to a cited file fails the check even when the quote or section stays intact (`pointers_only` or `file_changed_since`), and updating or withdrawing that note in the same PR will not clear the check. Update or withdraw the note in a prior PR, or pass `--warn-only` to `passdown pr-check` if you want advisory note checks while keeping `guard check` blocking.
 

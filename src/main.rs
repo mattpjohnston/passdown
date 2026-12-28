@@ -13,9 +13,9 @@ use serde_json::{json, Value};
 
 use passdown::guards::{
     check_diff_with_guards_in_repo, load_guard_from_path, load_guard_stats, load_guards_dir,
-    private_guards_dir, run_admission_gate, save_guard, scan_guard, update_guard_stats,
-    AdmissionReport, Guard, GuardCondition, GuardError, GuardLanguage, GuardMode, GuardOutcome,
-    GuardStats,
+    private_guards_dir, reset_guard_stats, run_admission_gate, save_guard, scan_guard,
+    update_guard_stats, AdmissionReport, Guard, GuardCondition, GuardError, GuardLanguage,
+    GuardMode, GuardOutcome, GuardStats,
 };
 use passdown::handover::{
     render_agents_index_plain, render_handover_plain, run_agents_index as exec_agents_index,
@@ -5019,7 +5019,7 @@ fn print_guard_subcommand_help(sub: &str) -> CliResult<()> {
         "test" => "Usage: passdown guard test <id-or-path> [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n",
         "check" => "Usage: passdown guard check --diff <path>|- [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--record-stats] [--format plain|json]\n",
         "promote" => "Usage: passdown guard promote <id> [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n",
-        "record" => "Usage: passdown guard record <id> --outcome <accepted|overridden> [--repo <dir>] [--data-dir <dir>]\n",
+        "record" => "Usage: passdown guard record <id> (--outcome <accepted|overridden> | --reset) [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n",
         "list" => "Usage: passdown guard list [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n",
         other => {
             return Err(usage_err(format!(
@@ -5038,9 +5038,10 @@ fn resolve_guards_context(
     guards_dir: Option<&Path>,
     repo: Option<&Path>,
     data_dir: Option<&Path>,
+    need_state_dir: bool,
 ) -> CliResult<(PathBuf, bool, Option<PathBuf>)> {
     if let Some(dir) = guards_dir {
-        let state_dir = if repo.is_some() || data_dir.is_some() {
+        let state_dir = if need_state_dir && (repo.is_some() || data_dir.is_some()) {
             let repo_dir = resolve_repo_dir(repo)?;
             let data_root = resolve_data_root(data_dir)?;
             load_project(&repo_dir, &data_root)
@@ -5408,6 +5409,7 @@ fn run_guard_test(args: &[String]) -> CliResult<()> {
             pos.guards_dir.as_deref(),
             pos.repo.as_deref(),
             pos.data_dir.as_deref(),
+            false,
         )?;
         let guards = load_clean_guards(&dir, req)?;
         let guard = guards
@@ -5532,8 +5534,12 @@ fn run_guard_check(args: &[String]) -> CliResult<()> {
         read_text_file_bounded(Path::new(&diff_src), MAX_DIFF_BYTES, "diff file")?
     };
 
-    let (dir, require_exists, state_dir) =
-        resolve_guards_context(guards_dir.as_deref(), repo.as_deref(), data_dir.as_deref())?;
+    let (dir, require_exists, state_dir) = resolve_guards_context(
+        guards_dir.as_deref(),
+        repo.as_deref(),
+        data_dir.as_deref(),
+        record_stats,
+    )?;
     if record_stats && state_dir.is_none() {
         return Err(usage_err(
             "--record-stats requires an initialized project (--repo/--data-dir)",
@@ -5676,6 +5682,7 @@ fn run_guard_promote(args: &[String]) -> CliResult<()> {
         pos.guards_dir.as_deref(),
         pos.repo.as_deref(),
         pos.data_dir.as_deref(),
+        true,
     )?;
     let guards = load_clean_guards(&dir, req)?;
     let mut guard = guards
@@ -5715,6 +5722,8 @@ fn run_guard_promote(args: &[String]) -> CliResult<()> {
 fn run_guard_record(args: &[String]) -> CliResult<()> {
     let (mut id_raw, mut outcome_raw) = (None, None);
     let (mut repo, mut data_dir) = (None, None);
+    let mut reset = false;
+    let mut format = StatusFormat::Plain;
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = split_flag_inline(arg);
@@ -5724,8 +5733,13 @@ fn run_guard_record(args: &[String]) -> CliResult<()> {
         }
         match arg.as_str() {
             "--outcome" => outcome_raw = Some(next_arg(args, &mut i, "--outcome")?.to_owned()),
+            "--reset" => reset = true,
             "--repo" => repo = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
             "--data-dir" => data_dir = Some(PathBuf::from(next_arg(args, &mut i, "--data-dir")?)),
+            "--format" => {
+                format =
+                    parse_plain_json_format(next_arg(args, &mut i, "--format")?, "guard record")?;
+            }
             other if !other.starts_with('-') && id_raw.is_none() => id_raw = Some(other.to_owned()),
             other => {
                 return Err(usage_err(format!(
@@ -5739,26 +5753,69 @@ fn run_guard_record(args: &[String]) -> CliResult<()> {
         .ok_or_else(|| usage_err("missing <id> for `guard record`"))?
         .parse::<NoteId>()
         .map_err(|e| usage_err(e.to_string()))?;
-    let outcome = match outcome_raw.as_deref() {
-        Some("accepted") => GuardOutcome::Accepted,
-        Some("overridden") => GuardOutcome::Overridden,
+    if reset && outcome_raw.is_some() {
+        return Err(usage_err("--reset cannot be combined with --outcome"));
+    }
+    let safe_id = redact_if_secret("id", id.as_str());
+    let repo_dir = resolve_repo_dir(repo.as_deref())?;
+    let data_root = resolve_data_root(data_dir.as_deref())?;
+    let (_, _, paths) = require_project(&repo_dir, &data_root)?;
+    if reset {
+        let (_, removed) = reset_guard_stats(&paths.state_dir, &id).map_err(guard_err)?;
+        return match format {
+            StatusFormat::Json => {
+                let text = serde_json::to_string(&json!({
+                    "id": safe_id,
+                    "reset": true,
+                    "removed": removed,
+                }))
+                .map_err(|err| (ExitCode::from(1), format!("json error: {err}")))?;
+                write_stdout(&format!("{text}\n"))
+            }
+            StatusFormat::Plain => {
+                let msg = if removed {
+                    format!("Reset guard stats for {safe_id}\n")
+                } else {
+                    format!("No recorded guard stats for {safe_id}\n")
+                };
+                write_stdout(&msg)
+            }
+        };
+    }
+    let (outcome, outcome_label) = match outcome_raw.as_deref() {
+        Some("accepted") => (GuardOutcome::Accepted, "accepted"),
+        Some("overridden") => (GuardOutcome::Overridden, "overridden"),
         Some(other) => {
             return Err(usage_err(format!(
                 "invalid --outcome {other:?}; expected accepted or overridden"
             )));
         }
-        None => return Err(usage_err("missing --outcome <accepted|overridden>")),
+        None => {
+            return Err(usage_err(
+                "missing --outcome <accepted|overridden> or --reset",
+            ));
+        }
     };
-    let repo_dir = resolve_repo_dir(repo.as_deref())?;
-    let data_root = resolve_data_root(data_dir.as_deref())?;
-    let (_, _, paths) = require_project(&repo_dir, &data_root)?;
     let stats =
         update_guard_stats(&paths.state_dir, &[], Some((&id, outcome))).map_err(guard_err)?;
     let counters = stats.guards.get(id.as_str()).cloned().unwrap_or_default();
-    write_stdout(&format!(
-        "Recorded {id}: fired={} accepted={} overridden={}\n",
-        counters.fired, counters.accepted, counters.overridden
-    ))
+    match format {
+        StatusFormat::Json => {
+            let text = serde_json::to_string(&json!({
+                "id": safe_id,
+                "outcome": outcome_label,
+                "fired": counters.fired,
+                "accepted": counters.accepted,
+                "overridden": counters.overridden,
+            }))
+            .map_err(|err| (ExitCode::from(1), format!("json error: {err}")))?;
+            write_stdout(&format!("{text}\n"))
+        }
+        StatusFormat::Plain => write_stdout(&format!(
+            "Recorded {safe_id}: fired={} accepted={} overridden={}\n",
+            counters.fired, counters.accepted, counters.overridden
+        )),
+    }
 }
 
 fn emit_guard_list(
@@ -5857,8 +5914,12 @@ fn run_guard_list(args: &[String]) -> CliResult<()> {
         }
         i += 1;
     }
-    let (dir, req, state_dir) =
-        resolve_guards_context(guards_dir.as_deref(), repo.as_deref(), data_dir.as_deref())?;
+    let (dir, req, state_dir) = resolve_guards_context(
+        guards_dir.as_deref(),
+        repo.as_deref(),
+        data_dir.as_deref(),
+        true,
+    )?;
     let loaded = load_guards_dir(&dir, req).map_err(guard_err)?;
     let stats: GuardStats = match state_dir.as_deref() {
         Some(sdir) => load_guard_stats(sdir).map_err(guard_err)?,

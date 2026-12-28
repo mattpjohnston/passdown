@@ -789,6 +789,13 @@ fn read_stats(norm_state: &Path) -> Result<GuardStats, GuardError> {
     serde_json::from_slice(&bytes).map_err(|e| GuardError::StatsJson(e.to_string()))
 }
 
+fn write_stats(state_dir: &Path, stats: &GuardStats) -> Result<(), GuardError> {
+    let mut bytes =
+        serde_json::to_vec_pretty(stats).map_err(|e| GuardError::StatsJson(e.to_string()))?;
+    bytes.push(b'\n');
+    write_atomic_private(&state_dir.join(GUARD_STATS_FILE_NAME), &bytes)
+}
+
 /// Atomically increment local aggregate counters under the project lock.
 ///
 /// # Errors
@@ -813,11 +820,27 @@ pub fn update_guard_stats(
             GuardOutcome::Overridden => entry.overridden = entry.overridden.saturating_add(1),
         }
     }
-    let mut bytes =
-        serde_json::to_vec_pretty(&stats).map_err(|e| GuardError::StatsJson(e.to_string()))?;
-    bytes.push(b'\n');
-    write_atomic_private(&state_dir.join(GUARD_STATS_FILE_NAME), &bytes)?;
+    write_stats(&state_dir, &stats)?;
     Ok(stats)
+}
+
+/// Atomically remove a guard's counter entry from `<state_dir>/guard_stats.json`
+/// under the project lock.
+///
+/// Returns the updated stats and whether an entry was removed.
+///
+/// # Errors
+///
+/// Returns [`GuardError`] on lock, symlink, parse, or write failure.
+pub fn reset_guard_stats(state_dir: &Path, id: &NoteId) -> Result<(GuardStats, bool), GuardError> {
+    let state_dir = checked_state_dir(state_dir)?;
+    let _lock = ProjectLock::acquire(&state_dir, GUARD_LOCK_TIMEOUT)?;
+    let mut stats = read_stats(&state_dir)?;
+    let removed = stats.guards.remove(id.as_str()).is_some();
+    if removed {
+        write_stats(&state_dir, &stats)?;
+    }
+    Ok((stats, removed))
 }
 
 // ---------------------------------------------------------------------------
@@ -1648,6 +1671,7 @@ impl DiffHunk {
 struct DiffFile {
     path: String,
     hunks: Vec<DiffHunk>,
+    is_binary: bool,
 }
 
 fn split_diff_lines(text: &str) -> Vec<&str> {
@@ -1658,10 +1682,16 @@ fn split_diff_lines(text: &str) -> Vec<&str> {
 }
 
 fn parse_diff_hunks(diff_text: &str) -> Result<(Vec<String>, Vec<DiffFile>), GuardError> {
-    let changed_files =
+    let mut changed_files =
         parse_unified_diff(diff_text).map_err(|e| GuardError::MalformedDiff(e.to_string()))?;
-    let (mut files, mut cur_path, mut cur_hunk) = (Vec::new(), None, None::<DiffHunk>);
+    let mut files = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_git_new_path: Option<String> = None;
+    let mut cur_is_deleted = false;
+    let mut in_binary_patch = false;
+    let mut cur_hunk: Option<DiffHunk> = None;
     let (mut old_rem, mut new_rem) = (0usize, 0usize);
+    let mut changed_dirty = false;
 
     for line in split_diff_lines(diff_text) {
         if old_rem > 0 || new_rem > 0 {
@@ -1688,6 +1718,9 @@ fn parse_diff_hunks(diff_text: &str) -> Result<(Vec<String>, Vec<DiffFile>), Gua
             }
             continue;
         }
+        if in_binary_patch && !line.starts_with("diff --git ") {
+            continue;
+        }
         if let Some((old_s, old_c, new_s, new_c)) = parse_hunk_hdr(line) {
             flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
             if cur_path.is_some() {
@@ -1702,28 +1735,180 @@ fn parse_diff_hunks(diff_text: &str) -> Result<(Vec<String>, Vec<DiffFile>), Gua
                 old_rem = old_c;
                 new_rem = new_c;
             }
-        } else if line.starts_with("diff --git ") {
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
             flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
             cur_path = None;
+            cur_is_deleted = false;
+            in_binary_patch = false;
+            cur_git_new_path = parse_diff_git_new_path(rest)?;
+        } else if line.starts_with("deleted file mode ") {
+            cur_is_deleted = true;
+        } else if let Some(rest) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            let decoded = decode_diff_path(rest.trim())?;
+            cur_git_new_path = normalize_diff_rel_path(&decoded, false)?;
         } else if let Some(rest) = line.strip_prefix("+++ ") {
             flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
             let decoded = decode_diff_path(rest.split('\t').next().unwrap_or(rest).trim())?;
-            cur_path = if decoded == "/dev/null" {
-                None
-            } else {
-                let rel = decoded
-                    .strip_prefix("b/")
-                    .or_else(|| decoded.strip_prefix("a/"))
-                    .unwrap_or(&decoded);
-                Some(
-                    validate_changed_path(rel)
-                        .map_err(|e| GuardError::UnsafePath(e.to_string()))?,
-                )
-            };
+            cur_path = normalize_diff_rel_path(&decoded, true)?;
+        } else if let Some(rest) = line
+            .strip_prefix("Binary files ")
+            .and_then(|s| s.strip_suffix(" differ"))
+        {
+            flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
+            if let Some(path) = resolve_binary_diff_path(rest, cur_git_new_path.as_deref())? {
+                mark_binary_file(&mut files, &mut changed_files, &mut changed_dirty, &path);
+            }
+        } else if line == "GIT binary patch" {
+            flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
+            in_binary_patch = true;
+            if !cur_is_deleted {
+                let path = cur_path
+                    .clone()
+                    .or_else(|| cur_git_new_path.clone())
+                    .ok_or_else(|| {
+                        GuardError::MalformedDiff("binary patch missing file header".to_owned())
+                    })?;
+                mark_binary_file(&mut files, &mut changed_files, &mut changed_dirty, &path);
+            }
         }
     }
     flush_hunk(&mut files, cur_path.as_deref(), cur_hunk.take());
+    if changed_dirty {
+        changed_files.sort();
+        changed_files.dedup();
+    }
     Ok((changed_files, files))
+}
+
+fn normalize_diff_rel_path(decoded: &str, strip_ab: bool) -> Result<Option<String>, GuardError> {
+    if decoded == "/dev/null" {
+        return Ok(None);
+    }
+    let rel = if strip_ab {
+        decoded
+            .strip_prefix("b/")
+            .or_else(|| decoded.strip_prefix("a/"))
+            .unwrap_or(decoded)
+    } else {
+        decoded
+    };
+    validate_changed_path(rel)
+        .map(Some)
+        .map_err(|e| GuardError::UnsafePath(e.to_string()))
+}
+
+fn scan_quoted_token(input: &str) -> Result<(&str, &str), GuardError> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return Err(GuardError::MalformedDiff(
+            "expected quoted diff path".to_owned(),
+        ));
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = i.saturating_add(2),
+            b'"' => {
+                let (Some(tok), Some(tail)) = (input.get(..=i), input.get(i + 1..)) else {
+                    return Err(GuardError::MalformedDiff(
+                        "invalid UTF-8 boundary in quoted diff path".to_owned(),
+                    ));
+                };
+                return Ok((tok, tail));
+            }
+            _ => i += 1,
+        }
+    }
+    Err(GuardError::MalformedDiff(
+        "unterminated quote in diff path".to_owned(),
+    ))
+}
+
+fn split_unquoted_pair<'a>(text: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
+    let prefix = sep.strip_suffix("b/")?;
+    let candidates: Vec<usize> = text.match_indices(sep).map(|(idx, _)| idx).collect();
+    if candidates.len() == 1 {
+        let idx = candidates[0];
+        return Some((text.get(..idx)?, text.get(idx + prefix.len()..)?));
+    }
+    for idx in candidates {
+        let old_tok = text.get(..idx)?;
+        let new_tok = text.get(idx + prefix.len()..)?;
+        let old_rel = old_tok.strip_prefix("a/").unwrap_or(old_tok);
+        let new_rel = new_tok.strip_prefix("b/").unwrap_or(new_tok);
+        if old_rel == new_rel {
+            return Some((old_tok, new_tok));
+        }
+    }
+    None
+}
+
+fn parse_diff_git_new_path(rest: &str) -> Result<Option<String>, GuardError> {
+    let trimmed = rest.trim_start();
+    let new_raw = if trimmed.starts_with('"') {
+        let (_, tail) = scan_quoted_token(trimmed)?;
+        tail.trim_start()
+    } else if let Some(q) = trimmed.find(" \"") {
+        trimmed.get(q + 1..).unwrap_or("")
+    } else if let Some((_, new_tok)) = split_unquoted_pair(trimmed, " b/") {
+        new_tok
+    } else {
+        return Ok(None);
+    };
+    let decoded = decode_diff_path(new_raw.trim())?;
+    normalize_diff_rel_path(&decoded, true)
+}
+
+fn resolve_binary_diff_path(
+    rest: &str,
+    git_new_path: Option<&str>,
+) -> Result<Option<String>, GuardError> {
+    if rest.ends_with(" and /dev/null") {
+        return Ok(None);
+    }
+    let new_raw = if let Some(after_null) = rest.strip_prefix("/dev/null and ") {
+        after_null
+    } else if rest.starts_with('"') {
+        let (_, tail) = scan_quoted_token(rest)?;
+        tail.strip_prefix(" and ")
+            .ok_or_else(|| GuardError::MalformedDiff("malformed binary diff header".to_owned()))?
+    } else if let Some(idx) = rest.find(" and \"") {
+        rest.get(idx + " and ".len()..).unwrap_or("")
+    } else if let Some((_, new_tok)) = split_unquoted_pair(rest, " and b/") {
+        new_tok
+    } else if let Some(fallback) = git_new_path {
+        return Ok(Some(fallback.to_owned()));
+    } else {
+        return Err(GuardError::MalformedDiff(
+            "ambiguous or malformed binary diff header".to_owned(),
+        ));
+    };
+    let decoded = decode_diff_path(new_raw.trim())?;
+    normalize_diff_rel_path(&decoded, true)
+}
+
+fn mark_binary_file(
+    files: &mut Vec<DiffFile>,
+    changed_files: &mut Vec<String>,
+    changed_dirty: &mut bool,
+    path: &str,
+) {
+    if let Some(existing) = files.iter_mut().find(|f| f.path == path) {
+        existing.is_binary = true;
+    } else {
+        files.push(DiffFile {
+            path: path.to_owned(),
+            hunks: Vec::new(),
+            is_binary: true,
+        });
+    }
+    if !changed_files.iter().any(|p| p == path) {
+        changed_files.push(path.to_owned());
+        *changed_dirty = true;
+    }
 }
 
 fn decode_diff_path(raw: &str) -> Result<String, GuardError> {
@@ -1786,6 +1971,7 @@ fn flush_hunk(files: &mut Vec<DiffFile>, path: Option<&str>, hunk: Option<DiffHu
         files.push(DiffFile {
             path: p.to_owned(),
             hunks: vec![h],
+            is_binary: false,
         });
     }
 }
@@ -1976,6 +2162,21 @@ fn evaluate_guard(
     for file in files {
         if !guard.paths.iter().any(|g| glob_matches(g, &file.path)) {
             continue;
+        }
+        if file.is_binary {
+            findings.push(GuardFinding {
+                guard_id: guard.id.as_str().to_owned(),
+                note_id: guard.note_id.as_str().to_owned(),
+                mode: guard.mode,
+                path: file.path.clone(),
+                line: 0,
+                match_kind: "binary_diff",
+                reason: sanitize_single_line_capped(
+                    &format!("binary diff cannot be inspected offline: {}", guard.reason),
+                    240,
+                ),
+                evidence: sanitize_single_line_capped(&guard.evidence, 240),
+            });
         }
         let lang = guard.language.resolve(&file.path);
         let pat_toks = lex_code_from_state(&guard.pattern, lang, false, LexState::default()).tokens;

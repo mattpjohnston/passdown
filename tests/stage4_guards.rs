@@ -14,12 +14,11 @@ use serde_json::Value;
 
 use passdown::guards::{
     check_diff_with_guards, check_diff_with_guards_in_repo, glob_matches,
-    hash_normalized_code_lines, load_guard_stats, load_guards_dir, parse_guard, run_admission_gate,
-    save_guard, scan_guard, serialize_guard, validate_guard, validate_path_glob, Guard,
-    GuardCondition, GuardLanguage, GuardMode, MAX_GUARD_BYTES,
+    hash_normalized_code_lines, load_guard_stats, load_guards_dir, parse_guard, reset_guard_stats,
+    run_admission_gate, save_guard, scan_guard, serialize_guard, update_guard_stats,
+    validate_guard, validate_path_glob, Guard, GuardCondition, GuardLanguage, GuardMode,
+    GuardOutcome, MAX_GUARD_BYTES,
 };
-#[cfg(unix)]
-use passdown::guards::{update_guard_stats, GuardOutcome};
 use passdown::note::{
     serialize_note, CalendarDate, Evidence, Label, Note, NoteHeader, NoteId, PinKind, PinTarget,
     Sharing, Source, SourceKind, Status,
@@ -2205,15 +2204,22 @@ fn git_attr_source_blocks_pr_gitattributes_diff_bypass() -> Result<(), Box<dyn E
         )
     };
 
-    // Without --attr-source, PR `.gitattributes` hides the hunk and guard check exits 0.
-    assert_eq!(check_diff(bypass_s)?.status.code(), Some(0));
+    // Without --attr-source, PR `.gitattributes` `-diff` turns the hunk into a
+    // binary summary, which `guard check` now fails closed on as `binary_diff`.
+    let suppressed = check_diff(bypass_s)?;
+    assert_eq!(suppressed.status.code(), Some(1));
+    let suppressed_json: Value = serde_json::from_slice(&suppressed.stdout)?;
+    assert_eq!(suppressed_json["block_count"], 1);
+    assert_eq!(suppressed_json["findings"][0]["guard_id"], "no-rmdir");
+    assert_eq!(suppressed_json["findings"][0]["match_kind"], "binary_diff");
 
-    // With --attr-source=<base>, guard check catches the violation and exits 1.
+    // With --attr-source=<base>, guard check inspects the real text hunk and matches the pattern.
     let caught = check_diff(protect_s)?;
     assert_eq!(caught.status.code(), Some(1));
     let caught_json: Value = serde_json::from_slice(&caught.stdout)?;
     assert_eq!(caught_json["block_count"], 1);
     assert_eq!(caught_json["findings"][0]["guard_id"], "no-rmdir");
+    assert_eq!(caught_json["findings"][0]["match_kind"], "pattern");
     Ok(())
 }
 
@@ -2509,4 +2515,449 @@ fn snapshot_tree_detects_symlink_mutations() -> Result<(), Box<dyn Error>> {
         "retargeting a symlink must change the snapshot"
     );
     Ok(())
+}
+
+#[test]
+fn binary_diffs_fail_closed_for_guarded_paths_only() -> Result<(), Box<dyn Error>> {
+    let mut block_guard = sample_rust_guard("no-rmdir", "dont-rmdir")?;
+    block_guard.mode = GuardMode::Block;
+    let warn_guard = sample_rust_guard("warn-rmdir", "dont-rmdir")?;
+
+    // Standard `Binary files` summary on a guarded path respects Block vs Warn.
+    let mod_diff = "diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 100644\nBinary files a/src/lib.rs and b/src/lib.rs differ\n";
+    let block_rep = check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], mod_diff)?;
+    assert_eq!(block_rep.block_count, 1);
+    assert_eq!(block_rep.warn_count, 0);
+    assert!(block_rep.should_fail());
+    assert_eq!(block_rep.findings[0].match_kind, "binary_diff");
+    assert_eq!(block_rep.findings[0].path, "src/lib.rs");
+    assert_eq!(block_rep.findings[0].line, 0);
+    assert!(block_rep.findings[0].reason.contains("binary diff"));
+
+    let warn_rep = check_diff_with_guards(&[warn_guard], vec![], mod_diff)?;
+    assert_eq!(warn_rep.block_count, 0);
+    assert_eq!(warn_rep.warn_count, 1);
+    assert!(!warn_rep.should_fail());
+    assert_eq!(warn_rep.findings[0].match_kind, "binary_diff");
+
+    // Non-matching binary file produces zero findings.
+    let asset_diff = "diff --git a/assets/logo.png b/assets/logo.png\nindex 1111111..2222222 100644\nBinary files a/assets/logo.png and b/assets/logo.png differ\n";
+    assert_no_findings(&block_guard, asset_diff)?;
+
+    // New binary file from /dev/null is flagged (with or without `diff --git`).
+    let new_diff = "diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\nindex 0000000..1111111\nBinary files /dev/null and b/src/new.rs differ\n";
+    let new_rep = check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], new_diff)?;
+    assert_eq!(new_rep.block_count, 1);
+    assert_eq!(new_rep.findings[0].path, "src/new.rs");
+    let bare_new = "Binary files /dev/null and b/src/bare.rs differ\n";
+    let bare_rep = check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], bare_new)?;
+    assert_eq!(bare_rep.block_count, 1);
+    assert_eq!(bare_rep.changed_files, vec!["src/bare.rs"]);
+
+    // Deleted binary files are ignored (matches text `+++ /dev/null` behavior).
+    let del_summary = "diff --git a/src/old.rs b/src/old.rs\ndeleted file mode 100644\nindex 1111111..0000000\nBinary files a/src/old.rs and /dev/null differ\n";
+    assert_no_findings(&block_guard, del_summary)?;
+    let del_patch = "diff --git a/src/old.rs b/src/old.rs\ndeleted file mode 100644\nindex 1111111..0000000\nGIT binary patch\nliteral 0\nHcmV?d00001\n";
+    assert_no_findings(&block_guard, del_patch)?;
+
+    // `GIT binary patch` flags guarded file and resets cleanly for subsequent text hunks.
+    let patch_then_text = "diff --git a/src/bin.rs b/src/bin.rs\nnew file mode 100644\nindex 0000000..1111111\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n\ndiff --git a/src/text.rs b/src/text.rs\n--- a/src/text.rs\n+++ b/src/text.rs\n@@ -0,0 +1,1 @@\n+let _ = fs::remove_dir_all(target);\n";
+    let combo_rep =
+        check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], patch_then_text)?;
+    assert_eq!(combo_rep.block_count, 2);
+    assert_eq!(combo_rep.findings[0].path, "src/bin.rs");
+    assert_eq!(combo_rep.findings[0].match_kind, "binary_diff");
+    assert_eq!(combo_rep.findings[1].path, "src/text.rs");
+    assert_eq!(combo_rep.findings[1].match_kind, "pattern");
+
+    // Quoted/renamed binary diff uses the destination path.
+    let renamed = "diff --git a/docs/raw.bin b/src/my file.rs\nsimilarity index 50%\nrename from docs/raw.bin\nrename to src/my file.rs\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n";
+    let ren_rep = check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], renamed)?;
+    assert_eq!(ren_rep.block_count, 1);
+    assert_eq!(ren_rep.findings[0].path, "src/my file.rs");
+
+    // Literal marker text inside a normal hunk must not trigger `binary_diff`.
+    let text_hunk = single_file_diff(
+        "src/lib.rs",
+        &[],
+        &["let msg = \"Binary files a/src/lib.rs and b/src/lib.rs differ\";"],
+    );
+    assert_no_findings(&block_guard, &text_hunk)?;
+
+    // Unsafe traversal path inside `Binary files` fails closed.
+    assert!(check_diff_with_guards(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        "Binary files a/src/ok.rs and b/../evil.rs differ\n"
+    )
+    .is_err());
+
+    // Quoted `Binary files` path with spaces is decoded and matched.
+    let quoted_bin = "diff --git \"a/src/a and b.rs\" \"b/src/a and b.rs\"\nBinary files \"a/src/a and b.rs\" and \"b/src/a and b.rs\" differ\n";
+    let quoted_rep = check_diff_with_guards(&[block_guard], vec![], quoted_bin)?;
+    assert_eq!(quoted_rep.block_count, 1);
+    assert_eq!(quoted_rep.findings[0].path, "src/a and b.rs");
+    Ok(())
+}
+
+#[test]
+fn binary_diffs_from_real_git_and_secret_paths_fail_closed_and_redact() -> Result<(), Box<dyn Error>>
+{
+    let mut block_guard = sample_rust_guard("no-rmdir", "dont-rmdir")?;
+    block_guard.mode = GuardMode::Block;
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src"))?;
+    let _ = git_ok(&repo, &["init", "-b", "main"])?;
+    let _ = git_ok(&repo, &["config", "user.name", "Test User"])?;
+    let _ = git_ok(&repo, &["config", "user.email", "test@example.com"])?;
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n")?;
+    let _ = git_ok(&repo, &["add", "."])?;
+    let _ = git_ok(&repo, &["commit", "-m", "init"])?;
+    fs::write(repo.join("src/lib.rs"), b"pub fn ok() {}\0\n")?;
+    let guards_dir = tmp.path().join("guards");
+    save_guard(&guards_dir, &block_guard, false)?;
+    let (repo_s, gd_s) = (
+        repo.to_str().ok_or("repo")?,
+        guards_dir.to_str().ok_or("guards")?,
+    );
+    for git_args in [vec!["diff"], vec!["diff", "--binary"]] {
+        let diff_bytes = git_ok(&repo, &git_args)?;
+        let out = run_cli(
+            &[
+                "guard",
+                "check",
+                "--repo",
+                repo_s,
+                "--guards-dir",
+                gd_s,
+                "--diff",
+                "-",
+                "--format",
+                "json",
+            ],
+            Some(&diff_bytes),
+        )?;
+        assert_eq!(out.status.code(), Some(1), "{git_args:?}");
+        let json: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(json["block_count"], 1, "{git_args:?}: {json}");
+        assert_eq!(json["findings"][0]["match_kind"], "binary_diff");
+    }
+
+    // Secret-bearing path in a binary diff is redacted in both plain and JSON output.
+    let secret = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1L2");
+    let secret_diff = format!("Binary files /dev/null and b/src/{secret}.rs differ\n");
+    for fmt in ["plain", "json"] {
+        let out = run_cli(
+            &[
+                "guard",
+                "check",
+                "--guards-dir",
+                gd_s,
+                "--diff",
+                "-",
+                "--format",
+                fmt,
+            ],
+            Some(secret_diff.as_bytes()),
+        )?;
+        assert_eq!(out.status.code(), Some(1), "{fmt}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(&secret) && !stderr.contains(&secret),
+            "secret leaked in {fmt}: stdout={stdout} stderr={stderr}"
+        );
+        assert!(stdout.contains("[redacted]"), "{fmt}: {stdout}");
+    }
+    Ok(())
+}
+
+#[test]
+fn guard_check_with_guards_dir_ignores_all_data_dir_env_vars() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("uninit-repo");
+    make_git_repo(&repo)?;
+    fs::create_dir_all(repo.join("scripts"))?;
+    fs::write(
+        repo.join("scripts/run.py"),
+        "\"\"\"\ndoc\n\"\"\"\nos.system(cmd)\n",
+    )?;
+    let guards_dir = tmp.path().join("guards");
+    save_guard(&guards_dir, &python_guard()?, false)?;
+    let diff_path = tmp.path().join("pr.diff");
+    fs::write(
+        &diff_path,
+        "--- a/scripts/run.py\n+++ b/scripts/run.py\n@@ -3 +3,2 @@\n \"\"\"\n+os.system(cmd)\n",
+    )?;
+    let clean_diff = tmp.path().join("clean.diff");
+    fs::write(
+        &clean_diff,
+        single_file_diff("scripts/run.py", &[], &["x = 1"]),
+    )?;
+
+    let run_env_free = |diff: &Path| -> Result<Output, Box<dyn Error>> {
+        let mut cmd = Command::new(bin());
+        cmd.args([
+            "guard",
+            "check",
+            "--repo",
+            repo.to_str().ok_or("repo")?,
+            "--guards-dir",
+            guards_dir.to_str().ok_or("guards")?,
+            "--diff",
+            diff.to_str().ok_or("diff")?,
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        for var in [
+            "PASSDOWN_DATA_DIR",
+            "XDG_DATA_HOME",
+            "HOME",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
+            cmd.env_remove(var);
+        }
+        Ok(cmd.spawn()?.wait_with_output()?)
+    };
+
+    let clean_out = run_env_free(&clean_diff)?;
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+
+    let hit_out = run_env_free(&diff_path)?;
+    assert_eq!(
+        hit_out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&hit_out.stderr)
+    );
+    let hit_json: Value = serde_json::from_slice(&hit_out.stdout)?;
+    assert_eq!(hit_json["block_count"], 1);
+    assert_eq!(hit_json["findings"][0]["match_kind"], "pattern");
+    assert_eq!(hit_json["findings"][0]["line"], 4);
+    Ok(())
+}
+
+fn status_json(repo_s: &str, data_s: &str) -> Result<Value, Box<dyn Error>> {
+    Ok(serde_json::from_slice(
+        &run_cli(
+            &[
+                "status",
+                "--repo",
+                repo_s,
+                "--data-dir",
+                data_s,
+                "--format",
+                "json",
+            ],
+            None,
+        )?
+        .stdout,
+    )?)
+}
+
+fn check_guard_record_reset_idempotence_and_errors(
+    repo_s: &str,
+    data_s: &str,
+) -> Result<(), Box<dyn Error>> {
+    let second_json: Value = serde_json::from_slice(
+        &run_cli(
+            &[
+                "guard",
+                "record",
+                "stale-guard",
+                "--reset",
+                "--repo",
+                repo_s,
+                "--data-dir",
+                data_s,
+                "--format",
+                "json",
+            ],
+            None,
+        )?
+        .stdout,
+    )?;
+    assert_eq!(
+        second_json,
+        serde_json::json!({ "id": "stale-guard", "reset": true, "removed": false })
+    );
+    let second_plain = run_cli(
+        &[
+            "guard",
+            "record",
+            "stale-guard",
+            "--reset",
+            "--repo",
+            repo_s,
+            "--data-dir",
+            data_s,
+        ],
+        None,
+    )?;
+    assert_eq!(second_plain.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&second_plain.stdout).contains("No recorded guard stats"));
+
+    let outcome_json: Value = serde_json::from_slice(
+        &run_cli(
+            &[
+                "guard",
+                "record",
+                "keep-guard",
+                "--outcome",
+                "accepted",
+                "--repo",
+                repo_s,
+                "--data-dir",
+                data_s,
+                "--format",
+                "json",
+            ],
+            None,
+        )?
+        .stdout,
+    )?;
+    assert_eq!(
+        outcome_json,
+        serde_json::json!({
+            "id": "keep-guard",
+            "outcome": "accepted",
+            "fired": 1,
+            "accepted": 2,
+            "overridden": 0,
+        })
+    );
+    check_guard_record_errors(repo_s, data_s)
+}
+
+fn check_guard_record_errors(repo_s: &str, data_s: &str) -> Result<(), Box<dyn Error>> {
+    let conflict = [
+        "guard",
+        "record",
+        "keep-guard",
+        "--outcome",
+        "accepted",
+        "--reset",
+        "--repo",
+        repo_s,
+        "--data-dir",
+        data_s,
+    ];
+    let missing = [
+        "guard",
+        "record",
+        "keep-guard",
+        "--repo",
+        repo_s,
+        "--data-dir",
+        data_s,
+    ];
+    assert_eq!(run_cli(&conflict, None)?.status.code(), Some(2));
+    assert_eq!(run_cli(&missing, None)?.status.code(), Some(2));
+
+    let secret = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1L2");
+    let secret_args = [
+        "guard",
+        "record",
+        &secret,
+        "--reset",
+        "--repo",
+        repo_s,
+        "--data-dir",
+        data_s,
+    ];
+    let secret_out = run_cli(&secret_args, None)?;
+    assert_eq!(secret_out.status.code(), Some(2));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&secret_out.stdout),
+        String::from_utf8_lossy(&secret_out.stderr)
+    );
+    assert!(!combined.contains(&secret), "secret leaked: {combined}");
+    assert!(combined.contains("[redacted]"), "{combined}");
+    Ok(())
+}
+
+#[test]
+fn guard_record_reset_clears_status_warning_and_is_idempotent() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    make_git_repo(&repo)?;
+    let paths = init_project(&repo, &data)?;
+    let stale_id = NoteId::parse("stale-guard")?;
+    let keep_id = NoteId::parse("keep-guard")?;
+
+    // Missing stats file: reset returns (empty, false) without creating the file.
+    let (empty_stats, removed_missing) = reset_guard_stats(&paths.state_dir, &stale_id)?;
+    assert!(!removed_missing);
+    assert!(empty_stats.guards.is_empty());
+    assert!(!paths.state_dir.join("guard_stats.json").exists());
+
+    // Record outcomes for two guards; stale-guard has overridden > accepted.
+    let _ = update_guard_stats(
+        &paths.state_dir,
+        &[stale_id.clone(), keep_id.clone()],
+        Some((&stale_id, GuardOutcome::Overridden)),
+    )?;
+    let _ = update_guard_stats(
+        &paths.state_dir,
+        &[],
+        Some((&keep_id, GuardOutcome::Accepted)),
+    )?;
+
+    let (repo_s, data_s) = (repo.to_str().ok_or("repo")?, data.to_str().ok_or("data")?);
+    assert_eq!(
+        status_json(repo_s, data_s)?["guards_needing_review"][0]["id"],
+        "stale-guard"
+    );
+
+    // CLI --reset removes only stale-guard and returns JSON metadata.
+    let reset_out = run_cli(
+        &[
+            "guard",
+            "record",
+            "stale-guard",
+            "--reset",
+            "--repo",
+            repo_s,
+            "--data-dir",
+            data_s,
+            "--format",
+            "json",
+        ],
+        None,
+    )?;
+    assert_eq!(reset_out.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reset_out.stdout)?,
+        serde_json::json!({ "id": "stale-guard", "reset": true, "removed": true })
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(paths.state_dir.join("guard_stats.json"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let after_stats = load_guard_stats(&paths.state_dir)?;
+    assert!(!after_stats.guards.contains_key("stale-guard"));
+    assert_eq!(after_stats.guards["keep-guard"].accepted, 1);
+    assert_eq!(
+        status_json(repo_s, data_s)?["guards_needing_review"],
+        serde_json::json!([])
+    );
+
+    check_guard_record_reset_idempotence_and_errors(repo_s, data_s)
 }
