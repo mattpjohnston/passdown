@@ -25,7 +25,7 @@ Passdown is a standalone, offline Rust CLI that passes what one coding agent lea
 
 ## Checks and tooling
 
-Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib only, for the blast-radius check and `scripts/hook-probes/`).
+Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib only, for `scripts/check-arch`, `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, and `packaging/homebrew/render-tap.py`).
 
 Run the full repository check suite (same command as CI):
 
@@ -42,12 +42,13 @@ PASSDOWN_REQUIRE_NETNS=1 ./scripts/project-check --run --probe
 ```
 
 `./scripts/check` runs:
-1. `bash -n` syntax checks on shell scripts
+1. `bash -n` syntax checks on shell scripts (`scripts/check`, `scripts/check_no_network.sh`, `packaging/install.sh`, `scripts/check-arch`, `scripts/test-check-arch`)
 2. `cargo fmt --check`
 3. `cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings`
 4. `cargo deny check`
 5. `cargo test --locked --workspace`
 6. `scripts/check_no_network.sh` (static, AST Clippy, and runtime netns isolation check)
-7. `python3 -m py_compile` and `unittest` for `scripts/check_pr_blast_radius.py` (with `scripts/test_check_pr_blast_radius.py`) and `scripts/hook-probes/`
+7. `scripts/check-arch` and `scripts/test-check-arch` (architecture and duplicate-code gates)
+8. `python3 -m py_compile` and `unittest` for `scripts/check_pr_blast_radius.py` (with `scripts/test_check_pr_blast_radius.py`), `scripts/hook-probes/`, and `packaging/homebrew/render-tap.py` (with `packaging/homebrew/test_render_tap.py`)
 
 Note: `Cargo.toml` keeps `publish = false` until a crates.io release is explicitly approved.

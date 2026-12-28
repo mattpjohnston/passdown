@@ -204,7 +204,7 @@ fn assert_hub_html_safe_and_complete(html: &str) {
     assert!(!html.contains("SHOULD_NOT_APPEAR_WHEN_WRONG"));
 
     assert!(html.contains("id=\"overview\""));
-    assert!(html.contains("<dl class=\"stats-grid\">"));
+    assert!(html.contains("<dl class=\"stats-grid overview-grid\">"));
     assert!(html.contains(
         "<div class=\"stat-card tone-neutral\"><dt class=\"stat-label\">Total notes</dt><dd class=\"stat-value\">8</dd></div>"
     ));
@@ -215,7 +215,7 @@ fn assert_hub_html_safe_and_complete(html: &str) {
         "<div class=\"stat-card tone-info\"><dt class=\"stat-label\">Unchecked</dt><dd class=\"stat-value\">2</dd></div>"
     ));
     assert!(html.contains(
-        "<div class=\"stat-card tone-warn\"><dt class=\"stat-label\">Needs attention</dt><dd class=\"stat-value\">2</dd></div>"
+        "<div class=\"stat-card tone-warn\"><dt class=\"stat-label\">Notes needing attention</dt><dd class=\"stat-value\">2</dd></div>"
     ));
     assert!(html.contains(
         "<div class=\"stat-card tone-danger\"><dt class=\"stat-label\">Wrong</dt><dd class=\"stat-value\">1</dd></div>"
@@ -227,14 +227,18 @@ fn assert_hub_html_safe_and_complete(html: &str) {
         "<div class=\"stat-card tone-warn\"><dt class=\"stat-label\">Corrupt files</dt><dd class=\"stat-value\">1</dd></div>"
     ));
     assert!(html.contains(
+        "<div class=\"stat-card tone-neutral\"><dt class=\"stat-label\">Guards needing review</dt><dd class=\"stat-value\">0</dd></div>"
+    ));
+    assert!(html.contains(
         "2 stale, changed, or secret-blocked &middot; 1 wrong &middot; 1 corrupt file(s)."
     ));
     // Title and header show repo basename alongside project ID.
     assert!(html.contains("<h1>repo</h1>"));
     assert!(html.contains("<title>Passdown hub: repo ("));
+    assert!(html.contains("<span class=\"nowrap\">Checked <code>"));
     // Accessibility landmarks and table captions.
     assert!(html.contains("<main id=\"main-content\" class=\"container\" tabindex=\"-1\">"));
-    assert!(html.contains("role=\"region\" aria-label=\"Private review queue\""));
+    assert!(html.contains("role=\"region\" aria-label=\"Private review queue table\""));
     assert!(html.contains("role=\"region\" aria-label=\"Hook activity by agent and event\""));
     assert!(html.contains("<caption class=\"table-caption\">"));
     assert!(html.contains("<a href=\"#top\">Back to top</a>"));
@@ -259,14 +263,18 @@ fn assert_hub_html_safe_and_complete(html: &str) {
     assert!(!html.contains("gone-note"));
 
     // UncheckedHow and FileChangedSince do not claim "Verified note text".
-    assert!(html.contains("<summary>Unchecked note text</summary><pre>Run the build script.</pre>"));
     assert!(html.contains(
-        "<summary>Note text (file changed since)</summary><pre>Changed outside Intro section.</pre>"
+        "<summary aria-label=\"Verified note text for valid-note\">Verified note text</summary>"
     ));
-    assert!(!html.contains("<summary>Verified note text</summary><pre>Run the build script.</pre>"));
-    assert!(!html.contains(
-        "<summary>Verified note text</summary><pre>Changed outside Intro section.</pre>"
+    assert!(html.contains(
+        "<summary aria-label=\"Unchecked note text for cmd-note\">Unchecked note text</summary><pre>Run the build script.</pre>"
     ));
+    assert!(html.contains(
+        "<summary aria-label=\"Note text (file changed since) for changed-note\">Note text (file changed since)</summary><pre>Changed outside Intro section.</pre>"
+    ));
+    assert!(!html.contains("aria-label=\"Verified note text for cmd-note\""));
+    assert!(!html.contains("aria-label=\"Verified note text for changed-note\""));
+    assert!(html.contains("2 need attention before sharing"));
 
     assert!(html.contains("id=\"needs-attention\""));
     assert!(html.contains("broken.md"));
@@ -655,7 +663,8 @@ fn open_hub_redacts_secret_note_id_branch_and_event_names() -> Result<(), Box<dy
     assert!(!rendered.contains(&branch_secret));
     assert!(!rendered.contains(&agent_secret));
     assert!(!rendered.contains(&event_secret));
-    assert!(rendered.contains("<td><code>[redacted]</code></td>"));
+    assert!(rendered.contains("<td data-label=\"Agent\"><code>[redacted]</code></td>"));
+    assert!(rendered.contains("<td data-label=\"Event\"><code>[redacted]</code></td>"));
     assert!(rendered.contains("Branch <code>[redacted]</code>"));
     Ok(())
 }
@@ -1097,7 +1106,8 @@ fn stage3_telemetry_status_mcp_show_and_hub_surface_warning_signals() -> Result<
         "<code>[redacted]</code>",
         "<div class=\"stat-card tone-warn\"><dt class=\"stat-label\">Pointers without show</dt><dd class=\"stat-value\">1</dd></div>",
         "<div class=\"stat-card tone-warn\"><dt class=\"stat-label\">Guards overridden &gt; accepted</dt><dd class=\"stat-value\">4</dd></div>",
-        "<div class=\"stat-card tone-warn\"><dt class=\"stat-label\">Needs attention</dt><dd class=\"stat-value\">4</dd></div>",
+        "<div class=\"stat-card tone-neutral\"><dt class=\"stat-label\">Notes needing attention</dt><dd class=\"stat-value\">0</dd></div>",
+        "<div class=\"stat-card tone-warn\"><dt class=\"stat-label\">Guards needing review</dt><dd class=\"stat-value\">4</dd></div>",
     ] {
         assert!(html.contains(needle), "missing {needle:?}");
     }
@@ -1579,5 +1589,86 @@ fn hub_empty_uses_neutral_tones_and_hides_secret_repo_name() -> Result<(), Box<d
     assert!(html.contains(".table-wrap + .meta { margin-top: 0.65rem; }"));
     assert!(html.contains("white-space: nowrap;"));
     assert!(html.contains("th.nowrap, td.nowrap, td.nowrap code"));
+    assert!(html.contains("justify-content: flex-end;"));
+    assert!(html.contains(".stats-grid.overview-grid"));
+    assert!(html.contains("th.id-col, td.id-col"));
+    assert!(html.contains(".hook-table td.num"));
+    assert!(html.contains(".nowrap { white-space: nowrap; }"));
+    Ok(())
+}
+
+#[test]
+fn open_hub_singular_attention_grammar_and_hook_table_cards() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    let checked_day: CalendarDate = TODAY.parse()?;
+    let stale_note = Note {
+        header: NoteHeader {
+            id: NoteId::parse("one-stale-note")?,
+            label: Label::Why,
+            evidence: Evidence::Measured,
+            owner: "self".to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing: Sharing::Private,
+            created: checked_day,
+            last_worked_on: None,
+            expires: None,
+            links: Vec::new(),
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            pinned_to: vec![PinTarget {
+                kind: PinKind::File,
+                value: "src/missing.rs".to_owned(),
+            }],
+            sources: vec![Source {
+                kind: SourceKind::Code,
+                location: "src/missing.rs".to_owned(),
+                version: None,
+                file_sha256: Some("0".repeat(64)),
+                quotes: vec!["line".to_owned()],
+                section: None,
+            }],
+        },
+        body: "Should stay hidden.".to_owned(),
+    };
+    let repo_info = RepoInfo {
+        worktree_root: repo,
+        git_dir: tmp.path().join(".git"),
+        common_dir: tmp.path().join(".git"),
+        branch: Some("main".to_owned()),
+        remote_url: None,
+        project_id: "0123456789abcdef".to_owned(),
+    };
+    let events = [EventEntry {
+        timestamp_unix: 1,
+        kind: EventKind::HookSeen,
+        note_id: None,
+        agent: Some("claude".to_owned()),
+        event: Some("PostToolUseFailure".to_owned()),
+        detail: "ok".to_owned(),
+    }];
+    let html = render_hub_html(&HubOptions {
+        repo: &repo_info,
+        notes: &[stale_note],
+        corrupt: &[],
+        events: &events,
+        event_summary: &EventSummary {
+            total: 1,
+            hook_seen: 1,
+            ..EventSummary::default()
+        },
+        today: checked_day,
+    });
+    assert!(html.contains("0 ready to review &middot; 1 needs attention before sharing &middot; 0 blocked by secret check."));
+    assert!(html.contains("class=\"table-wrap hook-wrap\""));
+    assert!(html.contains("<table class=\"hook-table\">"));
+    assert!(html.contains(
+        "<tr><td data-label=\"Agent\"><code>claude</code></td><td data-label=\"Event\"><code>PostToolUseFailure</code></td><td class=\"num\" data-label=\"Hook seen\">1</td><td class=\"num\" data-label=\"Silent\">0</td></tr>"
+    ));
+    assert!(html.contains("<td class=\"id-col\" data-label=\"ID\">"));
+    assert!(!html.contains("Should stay hidden."));
     Ok(())
 }

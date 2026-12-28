@@ -231,13 +231,13 @@ fn write_document_head(out: &mut String, opts: &HubOptions<'_>) {
         let _ = writeln!(out, "<h1>{name}</h1>");
         let _ = writeln!(
             out,
-            "<p class=\"meta\">Project <code>{project_id}</code> &middot; Branch <code>{branch}</code> &middot; Checked <code>{today}</code></p>"
+            "<p class=\"meta\">Project <code>{project_id}</code> &middot; Branch <code>{branch}</code> &middot; <span class=\"nowrap\">Checked <code>{today}</code></span></p>"
         );
     } else {
         let _ = writeln!(out, "<h1>Project {project_id}</h1>");
         let _ = writeln!(
             out,
-            "<p class=\"meta\">Branch <code>{branch}</code> &middot; Checked <code>{today}</code></p>"
+            "<p class=\"meta\">Branch <code>{branch}</code> &middot; <span class=\"nowrap\">Checked <code>{today}</code></span></p>"
         );
     }
     out.push_str("</div>\n");
@@ -306,18 +306,18 @@ fn write_overview_section(
 ) {
     let mut verified = 0usize;
     let mut unchecked = 0usize;
-    let mut attention_count = guards_review_count;
+    let mut note_attention_count = 0usize;
     let mut wrong = 0usize;
     let mut withdrawn = 0usize;
     for item in evaluated {
         if item.note.header.status == Status::Withdrawn {
             withdrawn += 1;
         } else if item.has_secrets {
-            attention_count += 1;
+            note_attention_count += 1;
         } else if item.note.header.status == Status::Wrong {
             wrong += 1;
         } else if item_needs_attention(item) {
-            attention_count += 1;
+            note_attention_count += 1;
         } else if item.is_offline_external
             || matches!(item.outcome.verdict, Verdict::UncheckedHow { .. })
         {
@@ -325,7 +325,7 @@ fn write_overview_section(
         } else if matches!(item.outcome.verdict, Verdict::Valid) {
             verified += 1;
         } else {
-            attention_count += 1;
+            note_attention_count += 1;
         }
     }
     let corrupt = opts.corrupt.len();
@@ -335,7 +335,10 @@ fn write_overview_section(
         "<section id=\"overview\" aria-labelledby=\"overview-heading\" class=\"panel\">\n",
     );
     out.push_str("<h2 id=\"overview-heading\">Overview</h2>\n");
-    out.push_str("<dl class=\"stats-grid\">\n");
+    out.push_str(
+        "<p class=\"section-note\">Note counts exclude corrupt files and guards. Needs attention below combines stale, changed, or secret-blocked notes, wrong notes, corrupt files, and guards needing review.</p>\n",
+    );
+    out.push_str("<dl class=\"stats-grid overview-grid\">\n");
     write_stat_card(out, "Total notes", total, "neutral");
     write_stat_card(
         out,
@@ -351,9 +354,9 @@ fn write_overview_section(
     );
     write_stat_card(
         out,
-        "Needs attention",
-        attention_count,
-        if attention_count > 0 {
+        "Notes needing attention",
+        note_attention_count,
+        if note_attention_count > 0 {
             "warn"
         } else {
             "neutral"
@@ -376,6 +379,16 @@ fn write_overview_section(
         "Corrupt files",
         corrupt,
         if corrupt > 0 { "warn" } else { "neutral" },
+    );
+    write_stat_card(
+        out,
+        "Guards needing review",
+        guards_review_count,
+        if guards_review_count > 0 {
+            "warn"
+        } else {
+            "neutral"
+        },
     );
     out.push_str("</dl>\n</section>\n");
 }
@@ -524,15 +537,20 @@ fn write_private_review_section(out: &mut String, evaluated: &[EvaluatedNote<'_>
     if candidates.is_empty() {
         out.push_str("<p class=\"empty-state\">No active private notes await review.</p>\n");
     } else {
+        let need_verb = if attention_count == 1 {
+            "needs"
+        } else {
+            "need"
+        };
         let _ = writeln!(
             out,
-            "<p class=\"queue-summary\">{ready_count} ready to review &middot; {attention_count} need attention before sharing &middot; {blocked_count} blocked by secret check.</p>"
+            "<p class=\"queue-summary\">{ready_count} ready to review &middot; {attention_count} {need_verb} attention before sharing &middot; {blocked_count} blocked by secret check.</p>"
         );
         out.push_str(
-            "<div class=\"table-wrap review-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Private review queue\">\n<table class=\"review-table\">\n<caption class=\"table-caption\">Active private notes, verification state, secret scan result, and pin targets</caption>\n<thead><tr>",
+            "<div class=\"table-wrap review-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Private review queue table\">\n<table class=\"review-table\">\n<caption class=\"table-caption\">Active private notes, verification state, secret scan result, and pin targets</caption>\n<thead><tr>",
         );
         out.push_str(
-            "<th scope=\"col\" class=\"nowrap\">ID</th><th scope=\"col\" class=\"nowrap\">Label</th><th scope=\"col\" class=\"nowrap\">Evidence</th>",
+            "<th scope=\"col\" class=\"id-col\">ID</th><th scope=\"col\" class=\"nowrap\">Label</th><th scope=\"col\" class=\"nowrap\">Evidence</th>",
         );
         out.push_str(
             "<th scope=\"col\" class=\"nowrap\">Verdict</th><th scope=\"col\" class=\"nowrap\">Scan</th><th scope=\"col\" class=\"pins-col\">Pins</th>",
@@ -569,7 +587,7 @@ fn write_private_review_section(out: &mut String, evaluated: &[EvaluatedNote<'_>
             };
             let _ = writeln!(
                 out,
-                "<tr><td class=\"nowrap\" data-label=\"ID\"><a class=\"note-link\" href=\"#{}\"><code>{id}</code></a></td><td class=\"nowrap\" data-label=\"Label\">{label}</td><td class=\"nowrap\" data-label=\"Evidence\">{evidence}</td><td class=\"nowrap\" data-label=\"Verdict\"><span class=\"badge {verdict_class}\">{verdict_text}</span></td><td class=\"nowrap\" data-label=\"Scan\"><span class=\"badge {scan_class}\">{scan_label}</span></td><td class=\"pins-col\" data-label=\"Pins\"><span class=\"cell-value\">{pins}</span></td></tr>",
+                "<tr><td class=\"id-col\" data-label=\"ID\"><a class=\"note-link\" href=\"#{}\"><code>{id}</code></a></td><td class=\"nowrap\" data-label=\"Label\">{label}</td><td class=\"nowrap\" data-label=\"Evidence\">{evidence}</td><td class=\"nowrap\" data-label=\"Verdict\"><span class=\"badge {verdict_class}\">{verdict_text}</span></td><td class=\"nowrap\" data-label=\"Scan\"><span class=\"badge {scan_class}\">{scan_label}</span></td><td class=\"pins-col\" data-label=\"Pins\"><span class=\"cell-value\">{pins}</span></td></tr>",
                 item.anchor_id
             );
         }
@@ -799,7 +817,7 @@ fn write_note_card(
                 let summary = preview_summary_label(&item.outcome.verdict);
                 let _ = writeln!(
                     out,
-                    "<details class=\"note-preview\"><summary>{summary}</summary><pre>{}</pre></details>",
+                    "<details class=\"note-preview\"><summary aria-label=\"{summary} for {id}\">{summary}</summary><pre>{}</pre></details>",
                     escape_html(&preview)
                 );
             }
@@ -944,14 +962,14 @@ fn write_hook_activity_table(out: &mut String, events: &[EventEntry]) {
         out.push_str("<p class=\"empty-state\">No hook seen or silent events recorded yet.</p>\n");
     } else {
         out.push_str(
-            "<div class=\"table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Hook activity by agent and event\">\n<table>\n<caption class=\"table-caption\">Hook seen and silent counts grouped by agent and hook event</caption>\n<thead><tr>",
+            "<div class=\"table-wrap hook-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Hook activity by agent and event\">\n<table class=\"hook-table\">\n<caption class=\"table-caption\">Hook seen and silent counts grouped by agent and hook event</caption>\n<thead><tr>",
         );
         out.push_str("<th scope=\"col\">Agent</th><th scope=\"col\">Event</th><th scope=\"col\" class=\"num\">Hook seen</th><th scope=\"col\" class=\"num\">Silent</th>");
         out.push_str("</tr></thead>\n<tbody>\n");
         for ((agent, event), (seen, silent)) in by_hook {
             let _ = writeln!(
                 out,
-                "<tr><td><code>{}</code></td><td><code>{}</code></td><td class=\"num\">{seen}</td><td class=\"num\">{silent}</td></tr>",
+                "<tr><td data-label=\"Agent\"><code>{}</code></td><td data-label=\"Event\"><code>{}</code></td><td class=\"num\" data-label=\"Hook seen\">{seen}</td><td class=\"num\" data-label=\"Silent\">{silent}</td></tr>",
                 escape_html_single_line(&agent),
                 escape_html_single_line(&event),
             );
@@ -1158,6 +1176,7 @@ const HUB_CSS: &str = r"
   code, pre { font-family: var(--font-mono); font-size: 0.87em; }
   code, .reason, .meta, td { overflow-wrap: anywhere; }
   .hub-header .meta code:last-child { white-space: nowrap; }
+  .nowrap { white-space: nowrap; }
   .meta, .section-note, .empty-state, .queue-summary { color: var(--muted); font-size: 0.88rem; }
   .section-note { margin-bottom: 0.9rem; }
   .queue-summary { margin-bottom: 0.65rem; font-weight: 500; color: var(--text); }
@@ -1194,12 +1213,14 @@ const HUB_CSS: &str = r"
     gap: 0.75rem;
     margin-top: 0.75rem;
   }
+  .stats-grid.overview-grid,
   .stats-grid.gaps-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
   .stat-card {
     display: flex;
     flex-direction: column-reverse;
+    justify-content: flex-end;
     gap: 0.15rem;
     padding: 0.85rem 1rem;
     border-radius: 0.5rem;
@@ -1243,9 +1264,17 @@ const HUB_CSS: &str = r"
     min-width: 0;
   }
   .attention-link, .note-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
+    max-width: 100%;
     color: var(--accent);
     text-decoration: none;
     font-weight: 600;
+  }
+  .attention-link code, .note-link code {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .attention-link:hover, .note-link:hover { text-decoration: underline; }
   .tone-ok { border-inline-start: 3px solid var(--ok); }
@@ -1302,6 +1331,8 @@ const HUB_CSS: &str = r"
     vertical-align: top;
   }
   th.nowrap, td.nowrap, td.nowrap code { white-space: nowrap; overflow-wrap: normal; }
+  th.id-col, td.id-col { width: 16rem; max-width: 16rem; overflow-wrap: anywhere; }
+  td.id-col code { white-space: normal; overflow-wrap: anywhere; }
   th.pins-col, td.pins-col { min-width: 14rem; overflow-wrap: anywhere; }
   th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   th { color: var(--muted); font-weight: 600; }
@@ -1343,6 +1374,7 @@ const HUB_CSS: &str = r"
     background: var(--surface);
   }
   @media (max-width: 720px) {
+    .stats-grid.overview-grid,
     .stats-grid.gaps-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
@@ -1355,17 +1387,24 @@ const HUB_CSS: &str = r"
     .attention-row {
       grid-template-columns: 1fr;
     }
-    .review-wrap {
+    .review-wrap,
+    .hook-wrap {
       overflow-x: visible;
     }
-    .review-table thead {
+    .review-table thead,
+    .hook-table thead {
       display: none;
     }
     .review-table,
     .review-table caption,
     .review-table tbody,
     .review-table tr,
-    .review-table td {
+    .review-table td,
+    .hook-table,
+    .hook-table caption,
+    .hook-table tbody,
+    .hook-table tr,
+    .hook-table td {
       display: block;
       width: 100%;
     }
@@ -1377,36 +1416,49 @@ const HUB_CSS: &str = r"
       justify-self: start;
       width: fit-content;
     }
-    .review-table tr {
+    .review-table tr,
+    .hook-table tr {
       margin-bottom: 0.75rem;
       padding: 0.65rem 0.85rem;
       border: 1px solid var(--border);
       border-radius: 0.5rem;
       background: var(--surface-subtle);
     }
-    .review-table tr:last-child {
+    .review-table tr:last-child,
+    .hook-table tr:last-child {
       margin-bottom: 0;
     }
-    .review-table td {
+    .review-table td,
+    .hook-table td {
       display: grid;
-      grid-template-columns: 5.5rem minmax(0, 1fr);
+      grid-template-columns: 5.75rem minmax(0, 1fr);
       gap: 0.5rem;
       align-items: start;
       padding: 0.25rem 0;
       border-bottom: 0;
     }
-    .review-table td::before {
+    .review-table td::before,
+    .hook-table td::before {
       content: attr(data-label);
       color: var(--muted);
       font-size: 0.78rem;
       font-weight: 600;
     }
+    .review-table td.id-col,
     .review-table td.nowrap,
     .review-table td.nowrap code,
-    .review-table td.pins-col {
+    .review-table td.id-col code,
+    .review-table td.pins-col,
+    .hook-table td,
+    .hook-table td code {
+      width: auto;
+      max-width: none;
       white-space: normal;
       overflow-wrap: anywhere;
       min-width: 0;
+    }
+    .hook-table td.num {
+      text-align: left;
     }
   }
   @media (prefers-reduced-motion: reduce) {

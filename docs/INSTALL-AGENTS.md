@@ -27,7 +27,7 @@ Or build the release binary in place:
 cargo build --release --locked
 ```
 
-Packaging definitions for `v0.1.0` with verified SHA-256 digests live in `packaging/homebrew/passdown.rb` (Homebrew, mirroring `mattpjohnston/homebrew-tap`) and `packaging/PKGBUILD` (Arch Linux/Omarchy, verified against the `v0.1.0` source tarball).
+Packaging definitions for `v0.1.0` with verified SHA-256 digests live in `packaging/homebrew/passdown.rb` (Homebrew, mirroring `mattpjohnston/homebrew-tap`; rendered from release checksums by `packaging/homebrew/render-tap.py` during `.github/workflows/release.yml` and tested by `packaging/homebrew/test_render_tap.py`) and `packaging/PKGBUILD` (Arch Linux/Omarchy, verified against the `v0.1.0` source tarball).
 
 ## 2. Verify the binary
 
@@ -97,7 +97,7 @@ Pass `--data-dir <dir>` when using a custom data directory. See `integrations/sk
 | `passdown handover --from <owner>` | Preview SHA-256 digest to transfer (`--to <new-owner>`) or `--archive` notes across private, repo-shared, and optional external layers; apply only with `--confirm <digest>` |
 | `passdown agents-index` | Preview, `--check`, or `--write` the bounded team-shared `how`-note index in `AGENTS.md` (team layers only; private notes excluded) |
 | `passdown pr-check` | Offline unified-diff check against affected notes |
-| `passdown guard <subcmd>` | Add, test, check, promote (`promote <id> --guards-dir <dir>`), record, or list syntax-aware guards |
+| `passdown guard <subcmd>` | Add, test, check (reports `match_kind: "binary_diff"` in the guard's mode on binary diffs touching guarded paths: `block` fails, `warn` warns), promote (`promote <id> --guards-dir <dir>`), record (`--outcome <accepted\|overridden>` or `--reset`), or list syntax-aware guards |
 | `passdown setup-hooks` | Install or `--uninstall` hooks for `claude`, `agy`, or `codex` (supports `--data-dir <dir>` and `--timeout <1..600>`) |
 | `passdown status` | Inspect initialization, counts, corrupt files, events, and hook diagnostics |
 | `passdown open` | Write self-contained static HTML hub (`0600` on Unix; never launches a browser) |
@@ -105,8 +105,8 @@ Pass `--data-dir <dir>` when using a custom data directory. See `integrations/sk
 
 ## 7. Exit codes
 
-- `0`: success (all `self-test` checks passed, no blocking findings, `passdown status` even on an uninitialized repository — inspect `initialized` in `status --format json` — or `passdown hook` failing open).
-- `1`: operational/runtime failure, failed `self-test` check, corrupt files, `agents-index --check` drift, `handover` digest mismatch, unsafe path rejected by `passdown guard add`, or blocking findings from `pr-check` / `guard check` (unless `--warn-only` is set on `pr-check`).
+- `0`: success (all `self-test` checks passed, no blocking findings, `passdown status` even on an uninitialized repository or when corrupt note files are present — inspect `initialized`, `corrupt_count`, and `corrupt_files` in `status --format json` — or `passdown hook` failing open).
+- `1`: operational/runtime failure, failed `self-test` check, corrupt files on operational commands such as `guard list` (not `status`, which exits `0` and reports `corrupt_count` / `corrupt_files`), `agents-index --check` drift, `handover` digest mismatch, unsafe path rejected by `passdown guard add`, or blocking findings from `pr-check` / `guard check` (unless `--warn-only` is set on `pr-check`).
 - `2`: CLI usage error, invalid flag/argument, uninitialized repository (for commands that require an initialized project; `passdown status` exits `0` with `initialized: false`), `share` digest mismatch, or rejected policy/validation input.
 
 `passdown hook` always fails open with exit code `0` on bad arguments, malformed JSON, oversized stdin, invalid UTF-8, or corrupt state so agent sessions are not stalled.
@@ -135,5 +135,7 @@ The workflow loads `.passdown/guards` and `.passdown/notes` from `github.event.p
 4. Passing explicit `--notes-dir` and `--guards-dir` runs on an uninitialized CI checkout without calling `passdown init`. Neither `pr-check --notes-dir` nor `guard check --repo . --guards-dir` (without `--record-stats`) requires or resolves `PASSDOWN_DATA_DIR`, `XDG_DATA_HOME`, or `HOME`.
 
 Because `pr-check` evaluates notes from the base commit, any edit to a cited file fails the check even when the quote or section stays intact (`pointers_only` or `file_changed_since`), and updating or withdrawing that note in the same PR will not clear the check. Update or withdraw the note in a prior PR, or pass `--warn-only` to `passdown pr-check` if you want advisory note checks while keeping `guard check` blocking.
+
+`passdown guard check` reports `match_kind: "binary_diff"` (with `"binary diff cannot be inspected offline: ..."`) on binary diffs touching guarded paths because binary content cannot be inspected offline; it uses the guard's own mode (`block` guards fail the check with exit `1`, while `warn` guards emit a warning and exit `0`).
 
 Protect `.github/workflows/passdown-pr-check.yml` with branch rulesets or CODEOWNERS review so a PR cannot weaken the check definition itself.
