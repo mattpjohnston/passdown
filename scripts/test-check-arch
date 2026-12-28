@@ -77,9 +77,14 @@ def write_json(path: str, payload: object) -> None:
         f.write("\n")
 
 
-def run_dup_check(root: str, baseline_path: str) -> subprocess.CompletedProcess[str]:
+def run_dup_check(
+    root: str, baseline_path: str, base_ref: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    cmd = [CHECK_ARCH, "--check-duplicates", root, baseline_path]
+    if base_ref is not None:
+        cmd.extend(["--base-ref", base_ref])
     return subprocess.run(
-        [CHECK_ARCH, "--check-duplicates", root, baseline_path],
+        cmd,
         text=True,
         capture_output=True,
         check=False,
@@ -1543,6 +1548,908 @@ def test_single_package_layout_and_common_helper_priority() -> None:
         )
 
 
+def test_base_ref_shrink_only_enforcement() -> None:
+    alt_helper = """fn alt_helper(x: u32) -> u32 {
+    let a = x.saturating_add(7);
+    let b = a.saturating_mul(3);
+    let c = b.saturating_sub(5);
+    c ^ 0x33
+}
+"""
+    alt_digest = digest_of(
+        [
+            "fn", "$fn", "(", "$v0", ":", "u32", ")", "->", "u32", "{",
+            "let", "$v1", "=", "$v0", ".", "saturating_add", "(", "7", ")", ";",
+            "let", "$v2", "=", "$v1", ".", "saturating_mul", "(", "3", ")", ";",
+            "let", "$v3", "=", "$v2", ".", "saturating_sub", "(", "5", ")", ";",
+            "$v3", "^", "0x33", "}",
+        ]
+    )
+
+    def git(cwd: str, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", cwd, *args],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        git(tmp, "init", "-q")
+        git(tmp, "config", "user.email", "test@example.test")
+        git(tmp, "config", "user.name", "Test")
+        write_tree(
+            tmp,
+            {
+                "Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n',
+                "src/a.rs": SIX_LINE_HELPER,
+                "src/b.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        git(tmp, "add", ".")
+        git(tmp, "commit", "-q", "-m", "initial without baseline")
+        bootstrap_sha = git(tmp, "rev-parse", "HEAD")
+
+        baseline = os.path.join(tmp, "scripts/check-arch-dup-baseline.json")
+        os.makedirs(os.path.dirname(baseline), exist_ok=True)
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": ["src/a.rs", "src/b.rs"],
+                    }
+                ],
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline, base_ref=bootstrap_sha),
+            "bootstrap passes when baseline does not yet exist on base ref",
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline, base_ref="nonexistent-ref-12345"),
+            "invalid base ref fails loudly",
+            ["base ref"],
+        )
+
+        git(tmp, "add", ".")
+        git(tmp, "commit", "-q", "-m", "add initial baseline")
+        base_sha = git(tmp, "rev-parse", "HEAD")
+
+        assert_pass(
+            run_dup_check(tmp, baseline, base_ref=base_sha),
+            "unchanged baseline matches base ref",
+        )
+
+        write_tree(tmp, {"src/c.rs": alt_helper, "src/d.rs": alt_helper})
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {"hash": HELPER_DIGEST, "files": ["src/a.rs", "src/b.rs"]},
+                    {"hash": alt_digest, "files": ["src/c.rs", "src/d.rs"]},
+                ],
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline, base_ref=base_sha),
+            "adding new digest entry rejected against base ref",
+            [alt_digest, "shrink-only"],
+        )
+
+        os.remove(os.path.join(tmp, "src/b.rs"))
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {"hash": alt_digest, "files": ["src/c.rs", "src/d.rs"]},
+                ],
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline, base_ref=base_sha),
+            "replacing existing digest with new digest rejected against base ref",
+            [alt_digest, "shrink-only"],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "src/b.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+                "src/c.rs": SIX_LINE_HELPER,
+            },
+        )
+        os.remove(os.path.join(tmp, "src/d.rs"))
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": ["src/a.rs", "src/b.rs", "src/c.rs"],
+                    }
+                ],
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline, base_ref=base_sha),
+            "adding new file to existing baseline entry rejected against base ref",
+            ["src/c.rs", "shrink-only"],
+        )
+
+        os.remove(os.path.join(tmp, "src/c.rs"))
+        write_tree(
+            tmp,
+            {
+                "src/b.rs": SIX_LINE_HELPER + "\n" + SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": ["src/a.rs", "src/b.rs"],
+                        "counts": {"src/b.rs": 2},
+                    }
+                ],
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline, base_ref=base_sha),
+            "increasing allowed count in baselined file rejected against base ref",
+            ["src/b.rs", "shrink-only"],
+        )
+
+        os.remove(os.path.join(tmp, "src/b.rs"))
+        write_json(baseline, EMPTY_BASELINE)
+        assert_pass(
+            run_dup_check(tmp, baseline, base_ref=base_sha),
+            "shrinking baseline to empty passes against base ref",
+        )
+
+
+def test_raw_identifiers_normalisation() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn write_a(s: &Item, r#path: &Path) -> u32 {
+    let r#value = s.r#path.r#len().saturating_add(r#path.len());
+    let step = r#value.saturating_mul(2);
+    step.saturating_sub(3) ^ 0x55
+}
+""",
+                "tests/two.rs": """fn write_b(item: &Item, path: &Path) -> u32 {
+    let value = item.path.len().saturating_add(path.len());
+    let step = value.saturating_mul(2);
+    step.saturating_sub(3) ^ 0x55
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "raw non-keyword identifier r#path matches ordinary path",
+            ["tests/two.rs:1 (fn write_b) duplicates tests/one.rs:1 (fn write_a)"],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn kw_bind_a(r#type: u32) -> u32 {
+    let a = r#type.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+                "tests/two.rs": """fn kw_bind_b(kind: u32) -> u32 {
+    let a = kind.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "raw keyword identifier r#type normalises as binding",
+            ["tests/two.rs:1 (fn kw_bind_b) duplicates tests/one.rs:1 (fn kw_bind_a)"],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn field_a(s: &S) -> u32 {
+    let a = s.r#type.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+                "tests/two.rs": """fn field_b(s: &S) -> u32 {
+    let a = s.r#match.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "distinct raw keyword field names r#type vs r#match stay distinct",
+        )
+
+
+def test_match_arm_continuation_and_scrutinee_if_else() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn arm_if_else_a(opt: Option<u32>, flag: bool) -> u32 {
+    match opt {
+        Some(x) => if flag { x.saturating_add(1) } else { x.saturating_add(2) },
+        None => 0,
+    }
+}
+""",
+                "tests/two.rs": """fn arm_if_else_b(opt: Option<u32>, flag: bool) -> u32 {
+    match opt {
+        Some(val) => if flag { val.saturating_add(1) } else { val.saturating_add(2) },
+        None => 0,
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match arm with if/else preserves arm binding across else",
+            ["tests/two.rs:1 (fn arm_if_else_b) duplicates tests/one.rs:1 (fn arm_if_else_a)"],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn arm_if_else_shadow_a(opt: Option<u32>, flag: bool, x: u32) -> u32 {
+    match opt {
+        Some(x) => if flag { x.saturating_add(1) } else { x.saturating_add(2) },
+        None => x,
+    }
+}
+""",
+                "tests/two.rs": """fn arm_if_else_shadow_b(opt: Option<u32>, flag: bool, fallback: u32) -> u32 {
+    match opt {
+        Some(val) => if flag { val.saturating_add(1) } else { fallback.saturating_add(2) },
+        None => fallback,
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "match arm if/else shadowing outer param stays distinct from outer param in else branch",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn arm_chain_a(opt: Option<u32>) -> Option<u32> {
+    match opt {
+        Some(x) => Some({ x.saturating_add(1) }.saturating_mul(x) + x),
+        None => None,
+    }
+}
+""",
+                "tests/two.rs": """fn arm_chain_b(opt: Option<u32>) -> Option<u32> {
+    match opt {
+        Some(item) => Some({ item.saturating_add(1) }.saturating_mul(item) + item),
+        None => None,
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match arm with chained block methods and binary op keeps binding",
+            ["tests/two.rs:1 (fn arm_chain_b) duplicates tests/one.rs:1 (fn arm_chain_a)"],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn scrutinee_if_a(flag: bool, a: Option<u32>, b: Option<u32>) -> u32 {
+    match if flag { a } else { b } {
+        Some(x) => x.saturating_add(1).saturating_mul(2),
+        None => 0,
+    }
+}
+""",
+                "tests/two.rs": """fn scrutinee_if_b(flag: bool, a: Option<u32>, b: Option<u32>) -> u32 {
+    match if flag { a } else { b } {
+        Some(val) => val.saturating_add(1).saturating_mul(2),
+        None => 0,
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match scrutinee with if/else still parses match arms",
+            ["tests/two.rs:1 (fn scrutinee_if_b) duplicates tests/one.rs:1 (fn scrutinee_if_a)"],
+        )
+
+
+def test_closure_generic_return_type_with_comma() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn closure_ret_a(items: &[u32]) -> Vec<Result<u32, String>> {
+    items.iter().map(|x: &u32| -> Result<u32, String> {
+        Ok(x.saturating_add(1).saturating_mul(2))
+    }).collect()
+}
+""",
+                "tests/two.rs": """fn closure_ret_b(values: &[u32]) -> Vec<Result<u32, String>> {
+    values.iter().map(|elem: &u32| -> Result<u32, String> {
+        Ok(elem.saturating_add(1).saturating_mul(2))
+    }).collect()
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "closure with generic return type containing comma keeps param normalisation",
+            ["tests/two.rs:1 (fn closure_ret_b) duplicates tests/one.rs:1 (fn closure_ret_a)"],
+        )
+
+
+def test_struct_literals_in_match_and_matches_guards() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn guard_struct_a(opt: Option<Point>, a: u32) -> u32 {
+    match opt {
+        Some(p) if p == Point { a, ..Point::zero() } => p.v.saturating_add(1),
+        _ => 0,
+    }
+}
+""",
+                "tests/two.rs": """fn guard_struct_b(opt: Option<Point>, b: u32) -> u32 {
+    match opt {
+        Some(p) if p == Point { b, ..Point::zero() } => p.v.saturating_add(1),
+        _ => 0,
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "struct literal shorthand in match guard preserves distinct field names",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn guard_if_let_struct_a(opt: Option<u32>, a: u32) -> u32 {
+    match opt {
+        Some(x) if let Some(y) = check(Point { a, ..Point::zero() }) && y > x => y.saturating_add(1),
+        _ => 0,
+    }
+}
+""",
+                "tests/two.rs": """fn guard_if_let_struct_b(opt: Option<u32>, a: u32) -> u32 {
+    match opt {
+        Some(v) if let Some(found) = check(Point { a, ..Point::zero() }) && found > v => found.saturating_add(1),
+        _ => 0,
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "if let guard with struct literal preserves guard binding across =>",
+            [
+                "tests/two.rs:1 (fn guard_if_let_struct_b) duplicates tests/one.rs:1 (fn guard_if_let_struct_a)"
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn matches_guard_a(opt: Option<Point>, a: u32) -> bool {
+    let ok = matches!(opt, Some(p) if p == Point { a, ..Point::zero() });
+    ok && a > 0
+}
+""",
+                "tests/two.rs": """fn matches_guard_b(opt: Option<Point>, b: u32) -> bool {
+    let ok = matches!(opt, Some(p) if p == Point { b, ..Point::zero() });
+    ok && b > 0
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "struct literal shorthand in matches! guard preserves distinct field names",
+        )
+
+
+def test_generic_params_lifetimes_and_anonymous_lifetime_elision() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn read_a<'a, T: AsRef<Path>>(input: &'a T) -> Option<&'a T> {
+    let _ = input.as_ref().file_name()?;
+    let marker: Option<&'a T> = Some(input);
+    marker
+}
+""",
+                "tests/two.rs": """fn read_b<'p, P: AsRef<Path>>(path: &'p P) -> Option<&'p P> {
+    let _ = path.as_ref().file_name()?;
+    let result: Option<&'p P> = Some(path);
+    result
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "alpha-normalised generic type params and lifetimes match",
+            ["tests/two.rs:1 (fn read_b) duplicates tests/one.rs:1 (fn read_a)"],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn path_a(p: &'_ Path) -> Result<&'_ str, Box<dyn Error>> {
+    let s = p.to_str().ok_or_else(|| format!("non-UTF-8 path: {}", p.display()))?;
+    Ok(s)
+}
+""",
+                "tests/two.rs": """fn path_b(path: &Path) -> Result<&str, Box<dyn Error>> {
+    let text = path.to_str().ok_or_else(|| format!("non-UTF-8 path: {}", path.display()))?;
+    Ok(text)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "anonymous lifetime &'_ T matches elided &T",
+            ["tests/two.rs:1 (fn path_b) duplicates tests/one.rs:1 (fn path_a)"],
+        )
+
+
+def test_singleton_tuples_and_macro_commas() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn tuple_one(x: u32) -> (u32,) {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    (c,)
+}
+""",
+                "tests/two.rs": """fn scalar_one(x: u32) -> (u32) {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    (c)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "singleton tuple (c,) does not collide with parenthesised scalar (c)",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn macro_comma_a(x: u32) -> u32 {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    custom_macro!(b,)
+}
+""",
+                "tests/two.rs": """fn macro_comma_b(x: u32) -> u32 {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    custom_macro!(b)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "trailing comma inside macro invocation is preserved",
+        )
+
+
+def test_opaque_macro_tokens_preserved() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn tag_a(value: u32) -> &'static str {
+    let a = value.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let _ = b.saturating_sub(3);
+    stringify!(value)
+}
+""",
+                "tests/two.rs": """fn tag_b(result: u32) -> &'static str {
+    let a = result.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let _ = b.saturating_sub(3);
+    stringify!(result)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "stringify!(value) and stringify!(result) stay distinct",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn list_a(value: u32, extra: u32) -> Vec<u32> {
+    let first = value.saturating_add(1);
+    let second = extra.saturating_mul(2);
+    vec![first, second, value, extra]
+}
+""",
+                "tests/two.rs": """fn list_b(item: u32, other: u32) -> Vec<u32> {
+    let a = item.saturating_add(1);
+    let b = other.saturating_mul(2);
+    vec![a, b, item, other]
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "vec! normalises expression bindings",
+            ["tests/two.rs:1 (fn list_b) duplicates tests/one.rs:1 (fn list_a)"],
+        )
+
+
+def test_per_file_baseline_occurrence_counts() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": ["tests/a.rs", "tests/b.rs"],
+                    }
+                ],
+            },
+        )
+        write_tree(
+            tmp,
+            {
+                "tests/a.rs": SIX_LINE_HELPER,
+                "tests/b.rs": SIX_LINE_HELPER + "\n" + SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "second copy in already-baselined file fails without explicit count",
+            ["tests/b.rs:8 (fn helper_two) duplicates tests/a.rs:1 (fn helper_one)"],
+        )
+
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": ["tests/a.rs", "tests/b.rs"],
+                        "counts": {"tests/b.rs": 2},
+                    }
+                ],
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "explicit count of 2 allows two copies in baselined file",
+        )
+
+        write_tree(tmp, {"tests/b.rs": SIX_LINE_HELPER})
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "shrinking copies below recorded count fails as stale baseline count",
+            [HELPER_DIGEST, "tests/b.rs", "delete"],
+        )
+
+        bad_count_cases = [
+            ("bool count", {"tests/b.rs": True}),
+            ("count 1", {"tests/b.rs": 1}),
+            ("unknown file", {"tests/c.rs": 2}),
+        ]
+        for label, counts in bad_count_cases:
+            write_json(
+                baseline,
+                {
+                    "version": 1,
+                    "entries": [
+                        {
+                            "hash": HELPER_DIGEST,
+                            "files": ["tests/a.rs", "tests/b.rs"],
+                            "counts": counts,
+                        }
+                    ],
+                },
+            )
+            assert_fail(
+                run_dup_check(tmp, baseline),
+                f"malformed counts ({label})",
+                ["counts"],
+            )
+
+
+def test_workspace_exclude_without_members_configured_targets_and_path_attrs() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\n\n[workspace]\nexclude = ["vendor/third_party"]\n',
+                "src/lib.rs": SIX_LINE_HELPER,
+                "vendor/third_party/src/dup.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "workspace.exclude applies even without workspace.members",
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\n',
+                "src/a.rs": SIX_LINE_HELPER,
+                "src/B.RS": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "case-insensitive .RS extension scanned",
+            ["src/a.rs:1 (fn helper_one) duplicates src/B.RS:1 (fn helper_two)"],
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/a"]\n',
+                "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.1.0"\n\n[[test]]\nname = "custom"\npath = "../../extra_tests/custom.rs"\n',
+                "crates/a/src/lib.rs": SIX_LINE_HELPER,
+                "extra_tests/custom.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "configured Cargo target path outside member directory scanned",
+            ["extra_tests/custom.rs:1 (fn helper_two) duplicates crates/a/src/lib.rs:1 (fn helper_one)"],
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/a"]\n',
+                "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.1.0"\n',
+                "crates/a/src/lib.rs": '#[path = "../../../shared/ext_mod.rs"]\nmod ext_mod;\n\n' + SIX_LINE_HELPER,
+                "shared/ext_mod.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "#[path] module reference outside workspace member scanned",
+            ["shared/ext_mod.rs:1 (fn helper_two) duplicates crates/a/src/lib.rs:4 (fn helper_one)"],
+        )
+
+
+def test_param_attrs_recursive_methods_turbofish_and_braced_macros() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn attr_a(#[allow(unused)] unused: u32) -> u32 {
+    let a = unused.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+                "tests/two.rs": """fn attr_b(#[allow(unused)] val: u32) -> u32 {
+    let a = val.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "parameter attribute #[...] does not steal variable bindings",
+            ["tests/two.rs:1 (fn attr_b) duplicates tests/one.rs:1 (fn attr_a)"],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """struct S;
+impl S {
+    fn walk_a(&self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let next = n - 1;
+        self.walk_a(next) + Self::walk_a(self, next)
+    }
+}
+""",
+                "tests/two.rs": """struct S;
+impl S {
+    fn walk_b(&self, count: u32) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        let prev = count - 1;
+        self.walk_b(prev) + Self::walk_b(self, prev)
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "recursive inherent self.method and Self::method normalise",
+            ["tests/two.rs:3 (fn walk_b) duplicates tests/one.rs:3 (fn walk_a)"],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn tf_a<T: Copy>(n: u32, v: T) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let next = n - 1;
+    tf_a::<T>(next, v) + n
+}
+""",
+                "tests/two.rs": """fn tf_b<U: Copy>(count: u32, item: U) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let prev = count - 1;
+    tf_b::<U>(prev, item) + count
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "recursive turbofish self-call normalises",
+            ["tests/two.rs:1 (fn tf_b) duplicates tests/one.rs:1 (fn tf_a)"],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "tests/one.rs": """fn braced_a(opt: Option<u32>, label: &str) -> String {
+    if matches! { opt, Some(x) if x > 0 } {
+        format! { "ok:{label}" }
+    } else {
+        format! { "none:{label}" }
+    }
+}
+""",
+                "tests/two.rs": """fn braced_b(maybe: Option<u32>, name: &str) -> String {
+    if matches! { maybe, Some(v) if v > 0 } {
+        format! { "ok:{name}" }
+    } else {
+        format! { "none:{name}" }
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "braced format!{} and matches!{} normalise identically",
+            ["tests/two.rs:1 (fn braced_b) duplicates tests/one.rs:1 (fn braced_a)"],
+        )
+
+
+def test_repo_check_script_wires_arch_and_single_operand_bash_n() -> None:
+    check_path = os.path.join(SCRIPT_DIR, "check")
+    with open(check_path, "r", encoding="utf-8") as f:
+        lines = [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
+
+    for line in lines:
+        if line.startswith("bash -n "):
+            operands = line.split()[2:]
+            if len(operands) != 1:
+                raise AssertionError(
+                    f"scripts/check must pass one file per 'bash -n' invocation, got: {line!r}"
+                )
+
+    for required in (
+        "bash -n scripts/check-arch",
+        "bash -n scripts/test-check-arch",
+        "bash scripts/check-arch",
+        "bash scripts/test-check-arch",
+    ):
+        if required not in lines:
+            raise AssertionError(f"scripts/check missing required line {required!r}")
+
+
 def main() -> None:
     tests = [
         test_clean_tree_short_same_file_strings_operators_and_padding,
@@ -1556,6 +2463,18 @@ def main() -> None:
         test_baseline_stale_and_new_copy_behaviour,
         test_missing_and_malformed_baselines_fail_loudly,
         test_single_package_layout_and_common_helper_priority,
+        test_base_ref_shrink_only_enforcement,
+        test_raw_identifiers_normalisation,
+        test_match_arm_continuation_and_scrutinee_if_else,
+        test_closure_generic_return_type_with_comma,
+        test_struct_literals_in_match_and_matches_guards,
+        test_generic_params_lifetimes_and_anonymous_lifetime_elision,
+        test_singleton_tuples_and_macro_commas,
+        test_opaque_macro_tokens_preserved,
+        test_per_file_baseline_occurrence_counts,
+        test_workspace_exclude_without_members_configured_targets_and_path_attrs,
+        test_param_attrs_recursive_methods_turbofish_and_braced_macros,
+        test_repo_check_script_wires_arch_and_single_operand_bash_n,
     ]
     for fn in tests:
         fn()
