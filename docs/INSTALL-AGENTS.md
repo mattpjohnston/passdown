@@ -4,7 +4,18 @@ Passdown is a standalone Rust CLI that stores pinned, quote-backed project notes
 
 ## 1. Build and install
 
-Build from a trusted source checkout (Rust >= 1.89):
+Install via Homebrew (macOS and Linux, arm64 and x86-64):
+
+```sh
+brew install mattpjohnston/tap/passdown
+```
+
+Or use the release binary installers for `v0.1.0` (verified via HTTPS and SHA-256):
+
+- Linux and macOS: `packaging/install.sh` (downloads from `https://github.com/mattpjohnston/passdown/releases/download/v0.1.0/`).
+- Windows: `packaging/install.ps1` (`v0.1.0` Windows binaries are unsigned; Authenticode signing is planned for `0.1.1`).
+
+Or build from a trusted source checkout (Rust >= 1.89):
 
 ```sh
 cargo install --path . --locked
@@ -16,7 +27,7 @@ Or build the release binary in place:
 cargo build --release --locked
 ```
 
-Release installers live in `packaging/install.sh` (Linux/macOS) and `packaging/install.ps1` (Windows). Packaging templates live in `packaging/homebrew/passdown.rb` (Homebrew) and `packaging/PKGBUILD` (Arch Linux/Omarchy); their all-zero SHA-256 values fail closed until replaced with published release archive checksums.
+Packaging definitions for `v0.1.0` with verified SHA-256 digests live in `packaging/homebrew/passdown.rb` (Homebrew, mirroring `mattpjohnston/homebrew-tap`) and `packaging/PKGBUILD` (Arch Linux/Omarchy, verified against the `v0.1.0` source tarball).
 
 ## 2. Verify the binary
 
@@ -26,6 +37,8 @@ Run the isolated self-test before modifying any repository or agent configuratio
 passdown --version
 passdown self-test --format json
 ```
+
+The release installers write to `~/.local/bin` (Linux/macOS) and `%LOCALAPPDATA%\Programs\passdown\bin` (Windows) without modifying `PATH`. Add that directory to `PATH` or run the full-path command printed by the installer.
 
 `self-test` runs 8 end-to-end checks inside a temporary `0700` directory and deletes it on exit. It never reads or writes `PASSDOWN_DATA_DIR`, `XDG_DATA_HOME`, the current working directory, or agent settings files.
 
