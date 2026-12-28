@@ -22,15 +22,15 @@ passdown - pass what one coding agent learns to the next
 Usage:
   passdown init [--repo <dir>] [--data-dir <dir>]
   passdown keep --label <why|dont|how|map|handoff> --pin <kind>=<value> --source <kind>:<loc> (--body <text> | --body-file <path>) [options]
-  passdown show [--] <note-path-or-id> [options]
-  passdown search [--] \"<query>\" [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]
-  passdown wrong [--] <id> [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>]
-  passdown withdraw [--] <id> [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>]
+  passdown show [options] [--] <note-path-or-id>
+  passdown search [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--] \"<query>\"
+  passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>
+  passdown withdraw [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>
   passdown review [--repo <dir>] [--data-dir <dir>] [--dismiss <id>] [--today <YYYY-MM-DD>] [--format plain|json]
-  passdown share [--] <id> [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--allow-expired]
+  passdown share [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--allow-expired] [--] <id>
   passdown handover --from <owner> (--to <new-owner> | --archive) [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--format plain|json]
-  passdown agents-index [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--write] [--check] [--format plain|json]
-  passdown pr-check [--repo <dir>] [--data-dir <dir>] [--notes-dir <dir>] [--diff <path>|-] [--changed-file <path>]... [--today <YYYY-MM-DD>] [--warn-only] [--format plain|json]
+  passdown agents-index [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--write | --check] [--format plain|json]
+  passdown pr-check [--repo <dir>] [--data-dir <dir>] [--notes-dir <dir>] (--diff <path>|- | --changed-file <path>...) [--today <YYYY-MM-DD>] [--warn-only] [--format plain|json]
   passdown guard <add|test|check|promote|record|list> [options]
   passdown status [--format plain|json] [--repo <dir>] [--data-dir <dir>]
   passdown hook <claude|agy|codex> <event> [--data-dir <dir>] [--today <YYYY-MM-DD>] [--blind-review] [--max-bytes <N>]
@@ -160,16 +160,16 @@ pub(crate) fn print_subcommand_help(cmd: &str) -> CliResult<()> {
     let text = match cmd {
         "init" => "Usage: passdown init [--repo <dir>] [--data-dir <dir>]\n",
         "keep" => "Usage: passdown keep --label <why|dont|how|map|handoff> --pin <kind>=<value> --source <kind>:<loc> (--body <text> | --body-file <path>) [--id <id>] [--quote <text>]... [--section <heading>] [--source-version <loc>=<ver>]... [--evidence measured|reported|inferred] [--owner <name>] [--author <name>] [--expires <YYYY-MM-DD>] [--last-worked-on <YYYY-MM-DD>] [--trigger-phrase <phrase>]... [--not-read <entry>]... [--replace-wrong] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n",
-        "show" => "Usage: passdown show [--] <note-path-or-id> [--repo <dir> | --no-repo] [--notes-dir <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--now-unix <secs>] [--format framed|plain|json] [--audience self|team] [--blind-review] [--external-text <loc>=<path>]... [--external-version <loc>=<ver>]...\n",
-        "search" => "Usage: passdown search [--] \"<query>\" [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n",
-        "wrong" => "Usage: passdown wrong [--] <id> [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>]\n",
-        "withdraw" => "Usage: passdown withdraw [--] <id> [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>]\n",
+        "show" => "Usage: passdown show [--repo <dir> | --no-repo] [--notes-dir <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--now-unix <secs>] [--format framed|plain|json] [--audience self|team] [--blind-review] [--external-text <loc>=<path>]... [--external-version <loc>=<ver>]... [--] <note-path-or-id>\n",
+        "search" => "Usage: passdown search [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--] \"<query>\"\n",
+        "wrong" => "Usage: passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",
+        "withdraw" => "Usage: passdown withdraw [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",
         "review" => "Usage: passdown review [--repo <dir>] [--data-dir <dir>] [--dismiss <id>] [--today <YYYY-MM-DD>] [--format plain|json]\n",
-        "share" => "Usage: passdown share [--] <id> [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--allow-expired]\n",
+        "share" => "Usage: passdown share [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--allow-expired] [--] <id>\n",
         "handover" => "Usage: passdown handover --from <owner> (--to <new-owner> | --archive) [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--format plain|json]\n",
-        "agents-index" => "Usage: passdown agents-index [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--write] [--check] [--format plain|json]\n  Reads team-shared layers only (.passdown/notes/ and optional external repo); private notes are excluded.\n",
-        "pr-check" => "Usage: passdown pr-check [--repo <dir>] [--data-dir <dir>] [--notes-dir <dir>] [--diff <path>|-] [--changed-file <path>]... [--today <YYYY-MM-DD>] [--warn-only] [--format plain|json]\n",
-        "guard" => "Usage: passdown guard <add|test|check|promote|record|list> [options]\n",
+        "agents-index" => "Usage: passdown agents-index [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--write | --check] [--format plain|json]\n  Reads team-shared layers only (.passdown/notes/ and optional external repo); private notes are excluded.\n",
+        "pr-check" => "Usage: passdown pr-check [--repo <dir>] [--data-dir <dir>] [--notes-dir <dir>] (--diff <path>|- | --changed-file <path>...) [--today <YYYY-MM-DD>] [--warn-only] [--format plain|json]\n",
+        "guard" => return crate::cli::guard::print_guard_help(),
         "status" => "Usage: passdown status [--format plain|json] [--repo <dir>] [--data-dir <dir>]\n",
         "hook" => "Usage: passdown hook <claude|agy|codex> <event> [--data-dir <dir>] [--today <YYYY-MM-DD>] [--blind-review] [--max-bytes <N>]\n",
         "setup-hooks" => "Usage: passdown setup-hooks --agent <claude|agy|codex> --settings <path> [--bin <path>] [--data-dir <dir>] [--timeout <1..600>] [--uninstall]\n",

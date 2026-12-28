@@ -1,6 +1,6 @@
 use super::{
     current_utc_date, load_hooks_seen_markers, next_checked_arg_inline, parse_date_arg,
-    parse_plain_json_format, reject_inline_value, require_project, resolve_data_root,
+    parse_plain_json_format, project_err, reject_inline_value, require_project, resolve_data_root,
     resolve_repo_dir, split_flag_inline, store_err, usage_err, write_stderr_warning, write_stdout,
     CliResult, Parsed, StatusFormat,
 };
@@ -44,7 +44,7 @@ pub(crate) fn run_status(args: &[String]) -> CliResult<()> {
     let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
 
     let Some((repo, cfg, paths)) =
-        load_project(&repo_dir, &data_dir).map_err(|err| usage_err(err.to_string()))?
+        load_project(&repo_dir, &data_dir).map_err(|err| project_err(&err))?
     else {
         return render_uninitialized_status(parsed.format);
     };

@@ -1152,3 +1152,657 @@ fn mcp_wrong_withdraw_refusal_wording_and_status_parity() -> Result<(), Box<dyn 
     assert!(status_json["hooks"].get("codex").is_some());
     Ok(())
 }
+
+fn run_cli_args(
+    args: &[&str],
+    stdin_data: Option<&str>,
+) -> Result<std::process::Output, Box<dyn Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_passdown"));
+    cmd.args(args)
+        .env_remove("PASSDOWN_DATA_DIR")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(input) = stdin_data {
+        let mut stdin = child.stdin.take().ok_or("missing child stdin")?;
+        stdin.write_all(input.as_bytes())?;
+        drop(stdin);
+    }
+    Ok(child.wait_with_output()?)
+}
+
+#[test]
+fn mcp_redacts_secrets_in_unknown_method_and_tool_errors() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let secret = synthetic_gh_token();
+    let long_secret_method = format!("{}/{secret}", "prefix_".repeat(25));
+    let mut client = spawn_mcp(&repo, &data)?;
+
+    client.send_json_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": secret }))?;
+    let method_err = client.read_json_line()?;
+    assert_eq!(method_err["error"]["code"], -32601);
+    let method_msg = method_err["error"]["message"]
+        .as_str()
+        .ok_or("missing method error message")?;
+    assert!(method_msg.contains("[redacted]"), "{method_msg}");
+    assert!(!method_msg.contains(&secret), "{method_msg}");
+
+    client.send_json_line(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": long_secret_method
+    }))?;
+    let long_err = client.read_json_line()?;
+    assert_eq!(long_err["error"]["code"], -32601);
+    let long_msg = long_err["error"]["message"]
+        .as_str()
+        .ok_or("missing long method error message")?;
+    assert!(long_msg.contains("[redacted]"), "{long_msg}");
+    assert!(!long_msg.contains(&secret), "{long_msg}");
+
+    client.send_json_line(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": { "name": secret, "arguments": {} }
+    }))?;
+    let tool_err = client.read_json_line()?;
+    assert_eq!(tool_err["error"]["code"], -32602);
+    let tool_msg = tool_err["error"]["message"]
+        .as_str()
+        .ok_or("missing tool error message")?;
+    assert!(tool_msg.contains("[redacted]"), "{tool_msg}");
+    assert!(!tool_msg.contains(&secret), "{tool_msg}");
+
+    let (status, stderr) = client.finish_eof()?;
+    assert!(status.success());
+    assert!(!stderr.contains(&secret));
+    Ok(())
+}
+
+#[test]
+fn mcp_truncate_reply_recomputes_wrapper_state_and_avoids_split_tags() {
+    let first_open = "<untrusted-note id=\"1\">\n";
+    let first_close = "\n</untrusted-note>\n";
+    let pad_len = 16_320 - first_open.len() - first_close.len();
+    let balanced_prefix = format!("{first_open}{}{first_close}", "a".repeat(pad_len));
+    assert_eq!(balanced_prefix.len(), 16_320);
+
+    // Opening tag starts right at byte 16,320 (the framed budget boundary):
+    // must NOT emit an unmatched </untrusted-note> or split the opening tag.
+    let at_16320 = format!(
+        "{balanced_prefix}<untrusted-note id=\"2\">\n{}",
+        "b".repeat(200)
+    );
+    let out1 = truncate_reply(&at_16320, MAX_MCP_REPLY_BYTES);
+    assert!(out1.len() <= MAX_MCP_REPLY_BYTES);
+    assert_eq!(out1.matches("<untrusted-note").count(), 1, "{out1}");
+    assert_eq!(out1.matches("</untrusted-note>").count(), 1, "{out1}");
+
+    // Short second opening tag fits inside the 16,338 plain prefix, but is dropped
+    // once framed_budget=16,320 is used: wrapper state must be recomputed at 16,320.
+    let short_open = format!("{balanced_prefix}<untrusted-note>{}", "b".repeat(200));
+    let out2 = truncate_reply(&short_open, MAX_MCP_REPLY_BYTES);
+    assert!(out2.len() <= MAX_MCP_REPLY_BYTES);
+    assert_eq!(out2.matches("<untrusted-note").count(), 1, "{out2}");
+    assert_eq!(out2.matches("</untrusted-note>").count(), 1, "{out2}");
+
+    // Opening tag straddling byte 16,338 is dropped completely without splitting.
+    let pad_split_open = 16_330 - first_open.len() - first_close.len();
+    let split_open = format!(
+        "{first_open}{}{first_close}<untrusted-note id=\"2\">\n{}",
+        "a".repeat(pad_split_open),
+        "b".repeat(200)
+    );
+    let out3 = truncate_reply(&split_open, MAX_MCP_REPLY_BYTES);
+    assert!(out3.len() <= MAX_MCP_REPLY_BYTES);
+    assert_eq!(out3.matches("<untrusted-note").count(), 1, "{out3}");
+    assert_eq!(out3.matches("</untrusted-note>").count(), 1, "{out3}");
+
+    // Closing tag straddling byte 16,338 backs up cleanly and emits a single closing tag.
+    let pad_split_close = 16_330 - first_open.len();
+    let split_close = format!(
+        "{first_open}{}\n</untrusted-note>\n{}",
+        "a".repeat(pad_split_close - 1),
+        "b".repeat(200)
+    );
+    let out4 = truncate_reply(&split_close, MAX_MCP_REPLY_BYTES);
+    assert!(out4.len() <= MAX_MCP_REPLY_BYTES);
+    assert_eq!(out4.matches("<untrusted-note").count(), 1, "{out4}");
+    assert_eq!(out4.matches("</untrusted-note>").count(), 1, "{out4}");
+
+    // Tight caps remain valid UTF-8 and never emit an unclosed or unmatched tag.
+    let tight_input =
+        "<untrusted-note>hello</untrusted-note> trailing text past the cap and well beyond 65 bytes";
+    assert!(tight_input.len() > 65);
+    for cap in [30, 46, 47, 63, 64, 65, 81] {
+        let tiny = truncate_reply(tight_input, cap);
+        assert!(tiny.len() <= cap, "cap={cap} len={}", tiny.len());
+        assert_eq!(
+            tiny.matches("<untrusted-note").count(),
+            tiny.matches("</untrusted-note>").count(),
+            "cap={cap} tiny={tiny:?}"
+        );
+        if cap == 63 || cap == 64 {
+            assert_eq!(
+                tiny.matches("<untrusted-note").count(),
+                0,
+                "cap={cap} tiny={tiny:?}"
+            );
+        }
+        if cap == 81 {
+            assert_eq!(
+                tiny.matches("<untrusted-note").count(),
+                1,
+                "cap={cap} tiny={tiny:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mcp_enforces_request_id_and_envelope_rules() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let mut client = spawn_mcp(&repo, &data)?;
+
+    // Invalid request IDs (including null and floats) are rejected with -32600.
+    for raw in [
+        r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":0.5,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":1.0,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+    ] {
+        client.send_line(raw)?;
+        let resp = client.read_json_line()?;
+        assert_eq!(resp["id"], Value::Null, "{raw}: {resp}");
+        assert_eq!(resp["error"]["code"], -32600, "{raw}: {resp}");
+    }
+
+    // Invalid envelopes missing `id` MUST still return -32600 (not be treated as notifications).
+    for raw in [
+        "{}",
+        r#"{"jsonrpc":"2.0"}"#,
+        r#"{"method":"ping"}"#,
+        r#"{"jsonrpc":"1.0","method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","method":123}"#,
+    ] {
+        client.send_line(raw)?;
+        let resp = client.read_json_line()?;
+        assert_eq!(resp["id"], Value::Null, "{raw}: {resp}");
+        assert_eq!(resp["error"]["code"], -32600, "{raw}: {resp}");
+    }
+
+    // Valid integer (negative, zero) and string IDs succeed and echo back unchanged.
+    for id in [json!(-1), json!(0), json!("req-str")] {
+        client.send_json_line(&json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }))?;
+        let resp = client.read_json_line()?;
+        assert_eq!(resp["id"], id);
+        assert_eq!(resp["result"], json!({}));
+    }
+
+    // Valid notifications omit `id` and emit no response (even with non-object params).
+    client.send_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
+    client.send_line(r#"{"jsonrpc":"2.0","method":"notifications/test","params":123}"#)?;
+    client.send_json_line(&json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" }))?;
+    let next = client.read_json_line()?;
+    assert_eq!(next["id"], 99);
+    assert_eq!(next["result"], json!({}));
+
+    let (status, stderr) = client.finish_eof()?;
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    Ok(())
+}
+
+#[test]
+fn mcp_rejects_oversized_initial_content_length_header() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+
+    // Single Content-Length line padded with 17,000 spaces must be rejected before parsing.
+    let mut padded = spawn_mcp(&repo, &data)?;
+    let stdin = padded.stdin.as_mut().ok_or("missing stdin")?;
+    let spaces = " ".repeat(17_000);
+    write!(stdin, "Content-Length:{spaces}2\r\n\r\n{{}}")?;
+    stdin.flush()?;
+    let resp = padded.read_content_length()?;
+    assert_eq!(resp["error"]["code"], -32600);
+    let (status, stderr) = padded.finish_eof()?;
+    assert!(status.success());
+    assert_eq!(stderr, "");
+
+    // Leading whitespace pushing the initial header line to 16,385 bytes is also rejected.
+    let mut leading = spawn_mcp(&repo, &data)?;
+    let lead_in = leading.stdin.as_mut().ok_or("missing stdin")?;
+    let prefix = " ".repeat(16_385 - "Content-Length: 2".len());
+    write!(lead_in, "{prefix}Content-Length: 2\r\n\r\n{{}}")?;
+    lead_in.flush()?;
+    let lead_resp = leading.read_content_length()?;
+    assert_eq!(lead_resp["error"]["code"], -32600);
+    let (l_status, l_stderr) = leading.finish_eof()?;
+    assert!(l_status.success());
+    assert_eq!(l_stderr, "");
+
+    // Exact 16,384-byte Content-Length header line is still accepted.
+    let ping = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" }))?;
+    let mut exact = spawn_mcp(&repo, &data)?;
+    let ex_in = exact.stdin.as_mut().ok_or("missing stdin")?;
+    let len_str = ping.len().to_string();
+    let pad = 16_384 - "Content-Length: ".len() - len_str.len();
+    write!(
+        ex_in,
+        "Content-Length: {}{len_str}\r\n\r\n",
+        " ".repeat(pad)
+    )?;
+    ex_in.write_all(&ping)?;
+    ex_in.flush()?;
+    let ex_resp = exact.read_content_length()?;
+    assert_eq!(ex_resp["id"], 7);
+    assert_eq!(ex_resp["result"], json!({}));
+    let (e_status, e_stderr) = exact.finish_eof()?;
+    assert!(e_status.success());
+    assert_eq!(e_stderr, "");
+    Ok(())
+}
+
+#[test]
+fn cli_keep_and_guard_redact_secrets_in_errors() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let repo_s = path_str(&repo)?;
+    let data_s = path_str(&data)?;
+    let secret = synthetic_gh_token();
+    let secret_flag = format!("--{secret}=1");
+    let unknown_inline = format!("--unknown={secret}");
+    let pattern_inline = format!("--pattern={secret}");
+    let bad_example_inline = format!("--bad-example={secret}");
+    let bad_variant_inline = format!("--bad-variant=let x = \"{secret}\";");
+    let repo_inline = format!("--repo={repo_s}");
+    let data_inline = format!("--data-dir={data_s}");
+    let outcome_inline = format!("--outcome={secret}");
+    let flag_like_secret = format!("--x={secret}");
+    let format_inline = format!("--format={secret}");
+    let audience_inline = format!("--audience={secret}");
+    let missing_diff_inline = format!("--diff=/nonexist/{secret}");
+
+    let cases: Vec<(Vec<&str>, Option<&str>, i32, &str)> = vec![
+        (vec!["keep", "--label", &secret], None, 2, "[redacted]"),
+        (
+            vec!["keep", "--label", &flag_like_secret],
+            None,
+            2,
+            "[redacted]",
+        ),
+        (vec!["keep", "--evidence", &secret], None, 2, "[redacted]"),
+        (vec!["guard", &secret], None, 2, "[redacted]"),
+        (vec!["guard", "help", &secret], None, 2, "[redacted]"),
+        (
+            vec!["guard", "add", "--id", &pattern_inline],
+            None,
+            2,
+            "[redacted]",
+        ),
+        (
+            vec!["guard", "add", &unknown_inline],
+            None,
+            2,
+            "unknown argument \"--unknown\"",
+        ),
+        (vec!["guard", "add", &secret_flag], None, 2, "[redacted]"),
+        (
+            vec![
+                "guard",
+                "add",
+                "--id=sec-guard",
+                "--note-id=n1",
+                "--path=src/*.rs",
+                &pattern_inline,
+                &bad_example_inline,
+                &bad_variant_inline,
+                "--reason=avoid",
+                "--evidence=measured",
+                &repo_inline,
+                &data_inline,
+            ],
+            None,
+            2,
+            "secret detected",
+        ),
+        (
+            vec!["guard", "check", "--diff=-", &unknown_inline],
+            Some(""),
+            2,
+            "unknown argument \"--unknown\"",
+        ),
+        (
+            vec!["guard", "check", "--diff=-", &format_inline],
+            Some(""),
+            2,
+            "[redacted]",
+        ),
+        (
+            vec!["guard", "check", &missing_diff_inline],
+            None,
+            1,
+            "[redacted]",
+        ),
+        (
+            vec!["guard", "record", "demo", "--outcome", &flag_like_secret],
+            None,
+            2,
+            "[redacted]",
+        ),
+        (
+            vec![
+                "guard",
+                "record",
+                "demo",
+                &outcome_inline,
+                &repo_inline,
+                &data_inline,
+            ],
+            None,
+            2,
+            "[redacted]",
+        ),
+        (vec!["guard", "list", &secret_flag], None, 2, "[redacted]"),
+        (vec!["guard", "list", &format_inline], None, 2, "[redacted]"),
+        (
+            vec!["guard", "list", "--format", &secret],
+            None,
+            2,
+            "[redacted]",
+        ),
+        (vec!["show", "foo", &format_inline], None, 2, "[redacted]"),
+        (vec!["show", "foo", &audience_inline], None, 2, "[redacted]"),
+    ];
+
+    for (args, stdin_data, expected_code, expected_marker) in cases {
+        let out = run_cli_args(&args, stdin_data)?;
+        assert_eq!(out.status.code(), Some(expected_code), "args={args:?}");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains(&secret),
+            "secret leaked for args={args:?}: {combined}"
+        );
+        assert!(
+            combined.contains(expected_marker),
+            "expected {expected_marker:?} for args={args:?}: {combined}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_project_io_errors_consistently_exit_1() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("README.md"), "# readme\n")?;
+    let bad_repo = repo.join("README.md").join("sub");
+    let bad_repo_s = path_str(&bad_repo)?;
+    let data_s = path_str(&data)?;
+
+    let notes_dir = tmp.path().join("notes-extra");
+    fs::create_dir_all(&notes_dir)?;
+    let notes_s = path_str(&notes_dir)?;
+    for args in [
+        vec!["status", "--repo", bad_repo_s, "--data-dir", data_s],
+        vec!["search", "foo", "--repo", bad_repo_s, "--data-dir", data_s],
+        vec!["show", "foo", "--repo", bad_repo_s, "--data-dir", data_s],
+        vec![
+            "pr-check",
+            "--repo",
+            bad_repo_s,
+            "--data-dir",
+            data_s,
+            "--notes-dir",
+            notes_s,
+            "--changed-file",
+            "README.md",
+        ],
+        vec!["guard", "list", "--repo", bad_repo_s, "--data-dir", data_s],
+    ] {
+        let out = run_cli_args(&args, None)?;
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Plain non-repo directory keeps usage/uninitialized exit codes.
+    let non_repo = tmp.path().join("plain-dir");
+    fs::create_dir_all(&non_repo)?;
+    let non_repo_s = path_str(&non_repo)?;
+    let st = run_cli_args(
+        &["status", "--repo", non_repo_s, "--data-dir", data_s],
+        None,
+    )?;
+    assert_eq!(st.status.code(), Some(0));
+    let se = run_cli_args(
+        &["search", "foo", "--repo", non_repo_s, "--data-dir", data_s],
+        None,
+    )?;
+    assert_eq!(se.status.code(), Some(2));
+    let sh = run_cli_args(
+        &["show", "foo", "--repo", non_repo_s, "--data-dir", data_s],
+        None,
+    )?;
+    assert_eq!(sh.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn cli_guard_inline_flags_and_help_usage_lines() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let repo_s = path_str(&repo)?;
+    let data_s = path_str(&data)?;
+    write_file(&repo.join("src/lib.rs"), "pub fn ok() {}\n")?;
+
+    // Save a dont note so `guard add` passes validation and admission.
+    let keep_out = run_cli_args(
+        &[
+            "keep",
+            "--id=no-legacy-flip",
+            "--label=dont",
+            "--pin=file=src/lib.rs",
+            "--source=code:src/lib.rs",
+            "--quote=pub fn ok() {}",
+            "--body=Do not call legacy_flip().",
+            &format!("--repo={repo_s}"),
+            &format!("--data-dir={data_s}"),
+            &format!("--today={TODAY}"),
+        ],
+        None,
+    )?;
+    assert!(
+        keep_out.status.success(),
+        "keep failed: {}",
+        String::from_utf8_lossy(&keep_out.stderr)
+    );
+
+    let add_out = run_cli_args(
+        &[
+            "guard",
+            "add",
+            "--id=no-legacy-flip",
+            "--note-id=no-legacy-flip",
+            "--path=src/*.rs",
+            "--language=rust",
+            "--pattern=legacy_flip(",
+            "--bad-example=legacy_flip();",
+            "--bad-variant=let x = 1; legacy_flip();",
+            "--safe-example=ok();",
+            "--reason=breaks invariant",
+            "--evidence=measured",
+            &format!("--repo={repo_s}"),
+            &format!("--data-dir={data_s}"),
+            &format!("--today={TODAY}"),
+            "--format=json",
+        ],
+        None,
+    )?;
+    assert!(
+        add_out.status.success(),
+        "guard add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    let guards_dir = data
+        .join("projects")
+        .join(discover_repo(&repo)?.ok_or("missing repo")?.project_id)
+        .join("guards");
+    let guards_s = path_str(&guards_dir)?;
+
+    let test_out = run_cli_args(
+        &[
+            "guard",
+            "test",
+            "no-legacy-flip",
+            &format!("--guards-dir={guards_s}"),
+            "--format=json",
+        ],
+        None,
+    )?;
+    assert!(test_out.status.success(), "guard test failed");
+
+    let check_out = run_cli_args(
+        &[
+            "guard",
+            "check",
+            &format!("--guards-dir={guards_s}"),
+            "--diff=-",
+            "--format=json",
+        ],
+        Some(""),
+    )?;
+    assert!(check_out.status.success(), "guard check failed");
+
+    let promote_out = run_cli_args(
+        &[
+            "guard",
+            "promote",
+            "no-legacy-flip",
+            &format!("--guards-dir={guards_s}"),
+            "--format=json",
+        ],
+        None,
+    )?;
+    assert!(promote_out.status.success(), "guard promote failed");
+
+    let rec_out = run_cli_args(
+        &[
+            "guard",
+            "record",
+            "no-legacy-flip",
+            "--outcome=accepted",
+            &format!("--repo={repo_s}"),
+            &format!("--data-dir={data_s}"),
+            "--format=json",
+        ],
+        None,
+    )?;
+    assert!(
+        rec_out.status.success(),
+        "guard record failed: {}",
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+
+    let reset_out = run_cli_args(
+        &[
+            "guard",
+            "record",
+            "no-legacy-flip",
+            "--reset",
+            "--format=json",
+            &format!("--repo={repo_s}"),
+            &format!("--data-dir={data_s}"),
+        ],
+        None,
+    )?;
+    assert!(reset_out.status.success(), "guard record --reset failed");
+    let reset_json: Value = serde_json::from_slice(&reset_out.stdout)?;
+    assert_eq!(reset_json["reset"], true);
+
+    let bad_reset = run_cli_args(
+        &[
+            "guard",
+            "record",
+            "no-legacy-flip",
+            "--reset=true",
+            &format!("--repo={repo_s}"),
+            &format!("--data-dir={data_s}"),
+        ],
+        None,
+    )?;
+    assert_eq!(bad_reset.status.code(), Some(2));
+
+    let list_out = run_cli_args(
+        &[
+            "guard",
+            "list",
+            &format!("--guards-dir={guards_s}"),
+            "--format=json",
+        ],
+        None,
+    )?;
+    assert!(list_out.status.success(), "guard list failed");
+
+    // Verify `guard --help` and `help guard` list all 6 subcommand usage lines.
+    for args in [vec!["guard", "--help"], vec!["help", "guard"]] {
+        let help_out = run_cli_args(&args, None)?;
+        assert!(help_out.status.success());
+        let text = String::from_utf8_lossy(&help_out.stdout);
+        assert!(text.contains("Usage: passdown guard <add|test|check|promote|record|list>"));
+        for sub in ["add", "test", "check", "promote", "record", "list"] {
+            assert!(
+                text.contains(&format!("Usage: passdown guard {sub} ")),
+                "missing {sub} in {args:?}: {text}"
+            );
+        }
+    }
+
+    // Verify top-level and subcommand help express mutual exclusion, required input, and [--] order.
+    let main_help = String::from_utf8(run_cli_args(&["--help"], None)?.stdout)?;
+    assert!(main_help.contains("[--write | --check]"), "{main_help}");
+    assert!(
+        main_help.contains("(--diff <path>|- | --changed-file <path>...)"),
+        "{main_help}"
+    );
+    assert!(
+        main_help.contains("passdown show [options] [--] <note-path-or-id>"),
+        "{main_help}"
+    );
+    for (cmd, expected_tail) in [
+        ("show", "[--] <note-path-or-id>"),
+        ("search", "[--] \"<query>\""),
+        ("wrong", "[--] <id>"),
+        ("withdraw", "[--] <id>"),
+        ("share", "[--] <id>"),
+        ("agents-index", "[--write | --check]"),
+        ("pr-check", "(--diff <path>|- | --changed-file <path>...)"),
+    ] {
+        let out = run_cli_args(&["help", cmd], None)?;
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(expected_tail),
+            "help {cmd} missing {expected_tail:?}: {text}"
+        );
+    }
+    Ok(())
+}

@@ -13,7 +13,9 @@ use passdown::note::{
 };
 use passdown::project::{discover_repo, init_project};
 use passdown::sanitize::sanitize_single_line_capped;
-use passdown::secrets::{format_findings_summary, scan_note, scan_text, Finding, Severity};
+use passdown::secrets::{
+    format_findings_summary, sanitize_or_redact_secret, scan_note, scan_text, Finding, Severity,
+};
 use passdown::section::{normalize_line_endings, sha256_hex};
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore, StoreError};
 use passdown::truth_check::MAX_SOURCE_BYTES;
@@ -781,9 +783,12 @@ fn parse_label_arg(raw: &str) -> CliResult<Label> {
         "how" => Ok(Label::How),
         "map" => Ok(Label::Map),
         "handoff" => Ok(Label::Handoff),
-        other => Err(usage_err(format!(
-            "invalid --label {other:?}; expected why, dont, how, map, or handoff"
-        ))),
+        other => {
+            let safe = sanitize_or_redact_secret("label", other, 120, "[redacted]");
+            Err(usage_err(format!(
+                "invalid --label {safe:?}; expected why, dont, how, map, or handoff"
+            )))
+        }
     }
 }
 
@@ -792,9 +797,12 @@ fn parse_evidence_arg(raw: &str) -> CliResult<Evidence> {
         "measured" => Ok(Evidence::Measured),
         "reported" => Ok(Evidence::Reported),
         "inferred" => Ok(Evidence::Inferred),
-        other => Err(usage_err(format!(
-            "invalid --evidence {other:?}; expected measured, reported, or inferred"
-        ))),
+        other => {
+            let safe = sanitize_or_redact_secret("evidence", other, 120, "[redacted]");
+            Err(usage_err(format!(
+                "invalid --evidence {safe:?}; expected measured, reported, or inferred"
+            )))
+        }
     }
 }
 
