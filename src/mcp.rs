@@ -160,22 +160,28 @@ pub fn truncate_reply(input: &str, max_bytes: usize) -> String {
         return clean;
     }
 
-    let plain_budget = max_bytes.saturating_sub(TRUNCATION_NOTICE.len());
-    let plain_end = floor_utf8_boundary(&clean, plain_budget);
-    let prefix = clean.get(..plain_end).unwrap_or("");
-    let notice = if has_unclosed_wrapper_tag(prefix) {
-        FRAMED_TRUNCATION_NOTICE
-    } else {
-        TRUNCATION_NOTICE
-    };
-
-    if notice.len() >= max_bytes {
-        let end = floor_utf8_boundary(notice, max_bytes);
-        return notice.get(..end).unwrap_or("").to_owned();
+    if TRUNCATION_NOTICE.len() >= max_bytes {
+        let end = floor_utf8_boundary(TRUNCATION_NOTICE, max_bytes);
+        return TRUNCATION_NOTICE.get(..end).unwrap_or("").to_owned();
     }
 
-    let budget = max_bytes - notice.len();
-    let end = floor_utf8_boundary(&clean, budget);
+    let plain_end = safe_wrapper_cut(&clean, max_bytes - TRUNCATION_NOTICE.len());
+    let (end, notice) = if has_unclosed_wrapper_tag(clean.get(..plain_end).unwrap_or("")) {
+        if FRAMED_TRUNCATION_NOTICE.len() >= max_bytes {
+            (0, TRUNCATION_NOTICE)
+        } else {
+            let framed_end = safe_wrapper_cut(&clean, max_bytes - FRAMED_TRUNCATION_NOTICE.len());
+            let final_notice = if has_unclosed_wrapper_tag(clean.get(..framed_end).unwrap_or("")) {
+                FRAMED_TRUNCATION_NOTICE
+            } else {
+                TRUNCATION_NOTICE
+            };
+            (framed_end, final_notice)
+        }
+    } else {
+        (plain_end, TRUNCATION_NOTICE)
+    };
+
     let mut out = String::with_capacity(end + notice.len());
     out.push_str(clean.get(..end).unwrap_or(""));
     out.push_str(notice);
@@ -193,33 +199,80 @@ fn floor_utf8_boundary(text: &str, max_bytes: usize) -> usize {
     idx
 }
 
-fn has_unclosed_wrapper_tag(text: &str) -> bool {
+fn wrapper_tag_span(text: &str, lt_pos: usize) -> Option<(usize, isize)> {
     const TAG: &str = "untrusted-note";
-    let mut depth = 0isize;
-    for (idx, ch) in text.char_indices() {
-        if ch != '<' {
-            continue;
+    let rest = text.get(lt_pos + 1..)?;
+    let rest_offset = lt_pos + 1;
+    let after_ws = rest.trim_start_matches(char::is_whitespace);
+    let after_ws_offset = rest_offset + (rest.len() - after_ws.len());
+    if let Some(after_slash) = after_ws.strip_prefix('/') {
+        let tag_start = after_slash.trim_start_matches(char::is_whitespace);
+        let tag_offset = after_ws_offset + 1 + (after_slash.len() - tag_start.len());
+        if !starts_with_ascii_ci(tag_start, TAG) {
+            return None;
         }
-        let Some(rest) = text.get(idx + 1..) else {
-            continue;
-        };
-        let after_ws = rest.trim_start_matches(char::is_whitespace);
-        if let Some(after_slash) = after_ws.strip_prefix('/') {
-            let tag_start = after_slash.trim_start_matches(char::is_whitespace);
-            if starts_with_ascii_ci(tag_start, TAG)
-                && tag_start.get(TAG.len()..).is_some_and(|tail| {
-                    tail.trim_start_matches(char::is_whitespace)
-                        .starts_with('>')
-                })
-            {
-                depth -= 1;
+        let tail = tag_start.get(TAG.len()..)?;
+        let after_tail_ws = tail.trim_start_matches(char::is_whitespace);
+        if after_tail_ws.starts_with('>') {
+            let gt_offset = tag_offset + TAG.len() + (tail.len() - after_tail_ws.len());
+            return Some((gt_offset + 1, -1));
+        }
+        None
+    } else {
+        if !starts_with_ascii_ci(after_ws, TAG) {
+            return None;
+        }
+        let tail = after_ws.get(TAG.len()..)?;
+        if !(tail.starts_with(char::is_whitespace) || tail.starts_with('>')) {
+            return None;
+        }
+        let tail_offset = after_ws_offset + TAG.len();
+        let mut in_quote: Option<char> = None;
+        for (rel, ch) in tail.char_indices() {
+            if let Some(q) = in_quote {
+                if ch == q {
+                    in_quote = None;
+                }
+                continue;
             }
-        } else if starts_with_ascii_ci(after_ws, TAG)
-            && after_ws
-                .get(TAG.len()..)
-                .is_some_and(|tail| tail.starts_with(char::is_whitespace) || tail.starts_with('>'))
-        {
-            depth += 1;
+            match ch {
+                '"' | '\'' => in_quote = Some(ch),
+                '<' => return None,
+                '>' => return Some((tail_offset + rel + 1, 1)),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+fn safe_wrapper_cut(text: &str, max_bytes: usize) -> usize {
+    let end = floor_utf8_boundary(text, max_bytes);
+    let mut cursor = 0usize;
+    while let Some(rel) = text.get(cursor..end).and_then(|s| s.find('<')) {
+        let lt_pos = cursor + rel;
+        if let Some((tag_end, _)) = wrapper_tag_span(text, lt_pos) {
+            if tag_end > end {
+                return lt_pos;
+            }
+            cursor = tag_end;
+        } else {
+            cursor = lt_pos + 1;
+        }
+    }
+    end
+}
+
+fn has_unclosed_wrapper_tag(text: &str) -> bool {
+    let mut depth = 0isize;
+    let mut cursor = 0usize;
+    while let Some(rel) = text.get(cursor..).and_then(|s| s.find('<')) {
+        let lt_pos = cursor + rel;
+        if let Some((tag_end, delta)) = wrapper_tag_span(text, lt_pos) {
+            depth = (depth + delta).max(0);
+            cursor = tag_end;
+        } else {
+            cursor = lt_pos + 1;
         }
     }
     depth > 0
@@ -273,6 +326,11 @@ fn read_content_length_frame<R: BufRead>(
     max_bytes: usize,
 ) -> io::Result<Result<Option<IncomingFrame>, FrameError>> {
     let mut header_bytes = first_line.len();
+    if header_bytes > MAX_HEADER_BYTES {
+        return Ok(Err(FrameError::InvalidHeader {
+            message: "headers exceed maximum total size".to_owned(),
+        }));
+    }
     let mut content_length: Option<usize> = None;
 
     if let Err(err) = parse_header_line(first_line, &mut content_length, max_bytes) {
@@ -522,42 +580,31 @@ fn handle_jsonrpc_object(obj: &Map<String, Value>, config: &McpConfig) -> Option
     let has_id = obj.contains_key("id");
     let id = match obj.get("id") {
         None => Value::Null,
-        Some(v @ (Value::String(_) | Value::Number(_) | Value::Null)) => v.clone(),
+        Some(v @ Value::String(_)) => v.clone(),
+        Some(v @ Value::Number(n)) if n.is_i64() || n.is_u64() => v.clone(),
         Some(_) => {
             return Some(jsonrpc_error(
                 Value::Null,
                 -32600,
-                "invalid request: id must be string, number, or null",
+                "invalid request: id must be a string or integer",
             ));
         }
     };
 
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return has_id.then(|| {
-            jsonrpc_error(
-                id,
-                -32600,
-                "invalid request: jsonrpc version must be \"2.0\"",
-            )
-        });
+        return Some(jsonrpc_error(
+            id,
+            -32600,
+            "invalid request: jsonrpc version must be \"2.0\"",
+        ));
     }
 
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return has_id.then(|| jsonrpc_error(id, -32600, "invalid request: missing method string"));
-    };
-
-    let params = match obj.get("params") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(map)) => Some(map),
-        Some(_) => {
-            return has_id.then(|| {
-                jsonrpc_error(
-                    id,
-                    -32602,
-                    "invalid params: expected JSON object when present",
-                )
-            });
-        }
+        return Some(jsonrpc_error(
+            id,
+            -32600,
+            "invalid request: missing method string",
+        ));
     };
 
     // Notifications omit `id` and never receive a response.
@@ -565,13 +612,25 @@ fn handle_jsonrpc_object(obj: &Map<String, Value>, config: &McpConfig) -> Option
         return None;
     }
 
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Some(jsonrpc_error(
+                id,
+                -32602,
+                "invalid params: expected JSON object when present",
+            ));
+        }
+    };
+
     match method {
         "initialize" => Some(handle_initialize(id, params)),
         "ping" => Some(jsonrpc_result(id, json!({}))),
         "tools/list" => Some(jsonrpc_result(id, json!({ "tools": tool_definitions() }))),
         "tools/call" => Some(handle_tools_call(id, params, config)),
         other => {
-            let safe = sanitize_single_line_capped(other, 120);
+            let safe = sanitize_or_redact_secret("method", other, 120, "[redacted]");
             Some(jsonrpc_error(
                 id,
                 -32601,
@@ -629,7 +688,7 @@ fn handle_tools_call(id: Value, params: Option<&Map<String, Value>>, config: &Mc
         "passdown_wrong" => call_mark_status(args, config, false),
         "passdown_withdraw" => call_mark_status(args, config, true),
         other => {
-            let safe = sanitize_single_line_capped(other, 120);
+            let safe = sanitize_or_redact_secret("tool", other, 120, "[redacted]");
             return jsonrpc_error(id, -32602, &format!("unknown tool: {safe}"));
         }
     };

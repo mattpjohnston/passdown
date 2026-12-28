@@ -6,6 +6,7 @@ use passdown::project::{
 };
 use passdown::render::OutputFormat;
 use passdown::sanitize::sanitize_single_line_capped;
+use passdown::secrets::{has_secret_text, sanitize_or_redact_secret};
 use passdown::store::{write_atomic, EventEntry, EventLog, StoreError};
 use passdown::truth_check::Audience;
 use passdown::{read_bounded, HookInputError};
@@ -16,6 +17,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
+
 pub(crate) mod guard;
 pub(crate) mod hooks_cmd;
 pub(crate) mod init_keep;
@@ -152,11 +154,11 @@ pub(crate) fn require_project(
     repo_dir: &Path,
     data_dir: &Path,
 ) -> CliResult<(RepoInfo, ProjectConfig, ProjectPaths)> {
-    match load_project(repo_dir, data_dir).map_err(|err| usage_err(err.to_string()))? {
+    match load_project(repo_dir, data_dir).map_err(|err| project_err(&err))? {
         Some(found) => Ok(found),
         None => {
             if discover_repo(repo_dir)
-                .map_err(|err| usage_err(err.to_string()))?
+                .map_err(|err| project_err(&err))?
                 .is_none()
             {
                 Err(usage_err(
@@ -199,7 +201,7 @@ pub(crate) fn next_arg<'a>(
         .ok_or_else(|| usage_err(format!("missing value for {flag}")))
 }
 
-pub(crate) fn next_checked_arg<'a>(
+fn next_checked_arg<'a>(
     args: &'a [String],
     index: &mut usize,
     flag: &str,
@@ -207,9 +209,16 @@ pub(crate) fn next_checked_arg<'a>(
 ) -> CliResult<&'a str> {
     let val = next_arg(args, index, flag)?;
     if val.starts_with('-') && !(allow_single_dash && val == "-") {
-        return Err(usage_err(format!(
-            "missing value for {flag} (got flag-like value {val:?}; use `{flag}={val}` if intentional)"
-        )));
+        return Err(usage_err(if has_secret_text("arg", val) {
+            format!(
+                "missing value for {flag} (got flag-like value \"[redacted]\"; use `{flag}=<value>` if intentional)"
+            )
+        } else {
+            let safe = sanitize_single_line_capped(val, 120);
+            format!(
+                "missing value for {flag} (got flag-like value {safe:?}; use `{flag}={safe}` if intentional)"
+            )
+        }));
     }
     Ok(val)
 }
@@ -224,9 +233,12 @@ pub(crate) fn parse_format(raw: &str) -> CliResult<OutputFormat> {
         "framed" => Ok(OutputFormat::Framed),
         "plain" => Ok(OutputFormat::Plain),
         "json" => Ok(OutputFormat::Json),
-        other => Err(usage_err(format!(
-            "invalid --format {other:?}; expected framed, plain, or json"
-        ))),
+        other => {
+            let safe = sanitize_or_redact_secret("format", other, 120, "[redacted]");
+            Err(usage_err(format!(
+                "invalid --format {safe:?}; expected framed, plain, or json"
+            )))
+        }
     }
 }
 
@@ -234,9 +246,12 @@ pub(crate) fn parse_audience(raw: &str) -> CliResult<Audience> {
     match raw {
         "self" => Ok(Audience::SelfAuthor),
         "team" => Ok(Audience::Team),
-        other => Err(usage_err(format!(
-            "invalid --audience {other:?}; expected self or team"
-        ))),
+        other => {
+            let safe = sanitize_or_redact_secret("audience", other, 120, "[redacted]");
+            Err(usage_err(format!(
+                "invalid --audience {safe:?}; expected self or team"
+            )))
+        }
     }
 }
 
@@ -288,7 +303,7 @@ pub(crate) fn read_text_file_bounded(
     max_bytes: usize,
     label: &str,
 ) -> CliResult<String> {
-    let display = sanitize_single_line_capped(&path.display().to_string(), 160);
+    let display = sanitize_or_redact_secret("path", &path.display().to_string(), 160, "[redacted]");
     let file = fs::File::open(path)
         .map_err(|err| io_err(format!("failed to read {label} {display}: {err}")))?;
     let bytes = read_bounded(file, max_bytes).map_err(|err| match err {
@@ -305,9 +320,12 @@ pub(crate) fn parse_plain_json_format(raw: &str, cmd_name: &str) -> CliResult<St
     match raw {
         "plain" => Ok(StatusFormat::Plain),
         "json" => Ok(StatusFormat::Json),
-        other => Err(usage_err(format!(
-            "invalid --format {other:?} for `passdown {cmd_name}`; expected plain or json"
-        ))),
+        other => {
+            let safe = sanitize_or_redact_secret("format", other, 120, "[redacted]");
+            Err(usage_err(format!(
+                "invalid --format {safe:?} for `passdown {cmd_name}`; expected plain or json"
+            )))
+        }
     }
 }
 

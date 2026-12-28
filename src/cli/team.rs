@@ -1,8 +1,9 @@
 use super::{
     current_unix_secs, current_utc_date, io_err, log_event_best_effort, next_arg_inline,
-    next_checked_arg_inline, parse_date_arg, parse_plain_json_format, read_text_file_bounded,
-    reject_inline_value, require_project, resolve_data_root, resolve_repo_dir, split_flag_inline,
-    store_err, usage_err, write_stdout, CliError, CliResult, Parsed, StatusFormat,
+    next_checked_arg_inline, parse_date_arg, parse_plain_json_format, project_err,
+    read_text_file_bounded, reject_inline_value, require_project, resolve_data_root,
+    resolve_repo_dir, split_flag_inline, store_err, usage_err, write_stdout, CliError, CliResult,
+    Parsed, StatusFormat,
 };
 use crate::print_subcommand_help;
 use passdown::handover::{
@@ -525,7 +526,7 @@ fn load_pr_check_notes(
     repo_dir: &Path,
 ) -> CliResult<(passdown::store::LoadReport, PathBuf)> {
     let eval_root = discover_repo(repo_dir)
-        .map_err(|err| usage_err(err.to_string()))?
+        .map_err(|err| project_err(&err))?
         .map_or_else(|| repo_dir.to_path_buf(), |info| info.worktree_root);
 
     if let Some(notes_dir) = &parsed.notes_dir {
@@ -542,7 +543,7 @@ fn load_pr_check_notes(
         }
         let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
         if let Some((repo, cfg, paths)) =
-            load_project(&eval_root, &data_dir).map_err(|err| usage_err(err.to_string()))?
+            load_project(&eval_root, &data_dir).map_err(|err| project_err(&err))?
         {
             let store = NoteStore::new(paths.notes_dir, paths.state_dir);
             let mut extra_dirs =

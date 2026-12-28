@@ -1,7 +1,8 @@
 use super::{
-    current_utc_date, next_arg, parse_date_arg, parse_plain_json_format, read_text_file_bounded,
-    reject_inline_value, require_project, resolve_data_root, resolve_repo_dir, split_flag_inline,
-    usage_err, write_stdout, CliError, CliResult, Parsed, StatusFormat,
+    current_utc_date, next_arg_inline, next_checked_arg_inline, parse_date_arg,
+    parse_plain_json_format, project_err, read_text_file_bounded, reject_inline_value,
+    require_project, resolve_data_root, resolve_repo_dir, split_flag_inline, usage_err,
+    write_stdout, CliError, CliResult, Parsed, StatusFormat,
 };
 use crate::print_subcommand_help;
 use passdown::guards::{
@@ -28,6 +29,29 @@ use std::process::ExitCode;
 // 13. passdown guard
 // ---------------------------------------------------------------------------
 
+const GUARD_USAGE_ADD: &str = "Usage: passdown guard add (--from <path> | --id <id> --note-id <id> --path <glob>... --pattern <text> --bad-example <text> --bad-variant <text> --reason <text> --evidence <text>) [--language <lang>] [--safe-example <text>]... [--reverted-hunk-hash <hash>]... [--also-contains <pattern>]... [--unless-contains <pattern>]... [--required-path <glob>]... [--owner <name>] [--created <YYYY-MM-DD>] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--allow-personal] [--format plain|json]\n";
+const GUARD_USAGE_TEST: &str = "Usage: passdown guard test <id-or-path> [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n";
+const GUARD_USAGE_CHECK: &str = "Usage: passdown guard check --diff <path>|- [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--record-stats] [--format plain|json]\n";
+const GUARD_USAGE_PROMOTE: &str = "Usage: passdown guard promote <id> [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n";
+const GUARD_USAGE_RECORD: &str = "Usage: passdown guard record <id> (--outcome <accepted|overridden> | --reset) [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n";
+const GUARD_USAGE_LIST: &str = "Usage: passdown guard list [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n";
+
+pub(crate) fn print_guard_help() -> CliResult<()> {
+    let mut out =
+        String::from("Usage: passdown guard <add|test|check|promote|record|list> [options]\n\n");
+    for line in [
+        GUARD_USAGE_ADD,
+        GUARD_USAGE_TEST,
+        GUARD_USAGE_CHECK,
+        GUARD_USAGE_PROMOTE,
+        GUARD_USAGE_RECORD,
+        GUARD_USAGE_LIST,
+    ] {
+        out.push_str(line);
+    }
+    write_stdout(&out)
+}
+
 pub(crate) fn run_guard(args: &[String]) -> CliResult<()> {
     match args {
         [flag] if matches!(flag.as_str(), "--help" | "-h" | "help") => {
@@ -35,10 +59,13 @@ pub(crate) fn run_guard(args: &[String]) -> CliResult<()> {
         }
         [help, sub] if help == "help" => print_guard_subcommand_help(sub),
         [help, sub, extra, ..] if help == "help" => Err(usage_err(format!(
-            "unexpected argument {extra:?} for guard help {sub}"
+            "unexpected argument {:?} for guard help {}",
+            sanitize_or_redact_secret("arg", extra, 120, "[redacted]"),
+            sanitize_or_redact_secret("subcommand", sub, 120, "[redacted]")
         ))),
         [flag, extra, ..] if matches!(flag.as_str(), "--help" | "-h") => Err(usage_err(format!(
-            "unexpected argument {extra:?} for guard {flag}"
+            "unexpected argument {:?} for guard {flag}",
+            sanitize_or_redact_secret("arg", extra, 120, "[redacted]")
         ))),
         [sub, rest @ ..] => match sub.as_str() {
             "add" => run_guard_add(rest),
@@ -48,7 +75,8 @@ pub(crate) fn run_guard(args: &[String]) -> CliResult<()> {
             "record" => run_guard_record(rest),
             "list" => run_guard_list(rest),
             other => Err(usage_err(format!(
-                "unknown `guard` subcommand {other:?}; expected add, test, check, promote, record, or list"
+                "unknown `guard` subcommand {:?}; expected add, test, check, promote, record, or list",
+                sanitize_or_redact_secret("subcommand", other, 120, "[redacted]")
             ))),
         },
         [] => Err(usage_err(
@@ -59,15 +87,16 @@ pub(crate) fn run_guard(args: &[String]) -> CliResult<()> {
 
 fn print_guard_subcommand_help(sub: &str) -> CliResult<()> {
     let text = match sub {
-        "add" => "Usage: passdown guard add (--from <path> | --id <id> --note-id <id> --path <glob>... --pattern <text> --bad-example <text> --bad-variant <text> --reason <text> --evidence <text>) [--language <lang>] [--safe-example <text>]... [--reverted-hunk-hash <hash>]... [--also-contains <pattern>]... [--unless-contains <pattern>]... [--required-path <glob>]... [--owner <name>] [--created <YYYY-MM-DD>] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--allow-personal] [--format plain|json]\n",
-        "test" => "Usage: passdown guard test <id-or-path> [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n",
-        "check" => "Usage: passdown guard check --diff <path>|- [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--record-stats] [--format plain|json]\n",
-        "promote" => "Usage: passdown guard promote <id> [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n",
-        "record" => "Usage: passdown guard record <id> (--outcome <accepted|overridden> | --reset) [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n",
-        "list" => "Usage: passdown guard list [--guards-dir <dir>] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n",
+        "add" => GUARD_USAGE_ADD,
+        "test" => GUARD_USAGE_TEST,
+        "check" => GUARD_USAGE_CHECK,
+        "promote" => GUARD_USAGE_PROMOTE,
+        "record" => GUARD_USAGE_RECORD,
+        "list" => GUARD_USAGE_LIST,
         other => {
             return Err(usage_err(format!(
-                "unknown `guard` subcommand {other:?}; expected add, test, check, promote, record, or list"
+                "unknown `guard` subcommand {:?}; expected add, test, check, promote, record, or list",
+                sanitize_or_redact_secret("subcommand", other, 120, "[redacted]")
             )));
         }
     };
@@ -89,7 +118,7 @@ fn resolve_guards_context(
             let repo_dir = resolve_repo_dir(repo)?;
             let data_root = resolve_data_root(data_dir)?;
             load_project(&repo_dir, &data_root)
-                .map_err(|err| usage_err(err.to_string()))?
+                .map_err(|err| project_err(&err))?
                 .map(|(_, _, paths)| paths.state_dir)
         } else {
             None
@@ -208,67 +237,135 @@ fn parse_guard_add_args(args: &[String]) -> CliResult<Parsed<GuardAddArgs>> {
             reject_inline_value(flag, inline)?;
             return Ok(Parsed::Help);
         }
-        match arg.as_str() {
-            "--from" => a.from = Some(PathBuf::from(next_arg(args, &mut i, "--from")?)),
-            "--id" => a.id = Some(next_arg(args, &mut i, "--id")?.to_owned()),
-            "--note-id" => a.note_id = Some(next_arg(args, &mut i, "--note-id")?.to_owned()),
-            "--path" => a.paths.push(next_arg(args, &mut i, "--path")?.to_owned()),
-            "--language" => {
-                a.language = Some(
-                    next_arg(args, &mut i, "--language")?
-                        .parse::<GuardLanguage>()
-                        .map_err(|e| usage_err(e.to_string()))?,
-                );
-            }
-            "--pattern" => a.pattern = Some(next_arg(args, &mut i, "--pattern")?.to_owned()),
-            "--bad-example" => {
-                a.bad_example = Some(next_arg(args, &mut i, "--bad-example")?.to_owned());
-            }
-            "--bad-variant" => {
-                a.bad_variant = Some(next_arg(args, &mut i, "--bad-variant")?.to_owned());
-            }
-            "--safe-example" => {
-                a.safe_examples
-                    .push(next_arg(args, &mut i, "--safe-example")?.to_owned());
-            }
-            "--reverted-hunk-hash" => {
-                a.hashes
-                    .push(next_arg(args, &mut i, "--reverted-hunk-hash")?.to_owned());
-            }
-            "--reason" => a.reason = Some(next_arg(args, &mut i, "--reason")?.to_owned()),
-            "--evidence" => a.evidence = Some(next_arg(args, &mut i, "--evidence")?.to_owned()),
-            "--also-contains" => a.conditions.push(GuardCondition::AlsoContains {
-                pattern: next_arg(args, &mut i, "--also-contains")?.to_owned(),
-            }),
-            "--unless-contains" => a.conditions.push(GuardCondition::UnlessContains {
-                pattern: next_arg(args, &mut i, "--unless-contains")?.to_owned(),
-            }),
-            "--required-path" => a.conditions.push(GuardCondition::RequiredPath {
-                glob: next_arg(args, &mut i, "--required-path")?.to_owned(),
-            }),
-            "--owner" => a.owner = Some(next_arg(args, &mut i, "--owner")?.to_owned()),
-            "--created" => a.created = Some(parse_date_arg(next_arg(args, &mut i, "--created")?)?),
-            "--repo" => a.repo = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
-            "--data-dir" => {
-                a.data_dir = Some(PathBuf::from(next_arg(args, &mut i, "--data-dir")?));
-            }
-            "--today" => a.today = Some(parse_date_arg(next_arg(args, &mut i, "--today")?)?),
-            "--allow-personal" => a.allow_personal = true,
-            "--format" => {
-                a.format = Some(parse_plain_json_format(
-                    next_arg(args, &mut i, "--format")?,
-                    "guard add",
-                )?);
-            }
-            other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown guard add`"
-                )));
-            }
-        }
+        apply_guard_add_flag(flag, inline, args, &mut i, &mut a)?;
         i += 1;
     }
     Ok(Parsed::Value(a))
+}
+
+fn apply_guard_add_flag(
+    flag: &str,
+    inline: Option<&str>,
+    args: &[String],
+    i: &mut usize,
+    a: &mut GuardAddArgs,
+) -> CliResult<()> {
+    match flag {
+        "--from" => {
+            a.from = Some(PathBuf::from(next_checked_arg_inline(
+                args, i, inline, "--from", false,
+            )?));
+        }
+        "--id" => {
+            a.id = Some(next_checked_arg_inline(args, i, inline, "--id", false)?.to_owned());
+        }
+        "--note-id" => {
+            a.note_id =
+                Some(next_checked_arg_inline(args, i, inline, "--note-id", false)?.to_owned());
+        }
+        "--path" => {
+            a.paths
+                .push(next_checked_arg_inline(args, i, inline, "--path", false)?.to_owned());
+        }
+        "--language" => {
+            a.language = Some(
+                next_checked_arg_inline(args, i, inline, "--language", false)?
+                    .parse::<GuardLanguage>()
+                    .map_err(|e| usage_err(e.to_string()))?,
+            );
+        }
+        "--pattern" => {
+            a.pattern = Some(next_arg_inline(args, i, inline, "--pattern")?.to_owned());
+        }
+        "--bad-example" => {
+            a.bad_example = Some(next_arg_inline(args, i, inline, "--bad-example")?.to_owned());
+        }
+        "--bad-variant" => {
+            a.bad_variant = Some(next_arg_inline(args, i, inline, "--bad-variant")?.to_owned());
+        }
+        "--safe-example" => {
+            a.safe_examples
+                .push(next_arg_inline(args, i, inline, "--safe-example")?.to_owned());
+        }
+        "--reverted-hunk-hash" => {
+            a.hashes
+                .push(next_arg_inline(args, i, inline, "--reverted-hunk-hash")?.to_owned());
+        }
+        "--reason" => {
+            a.reason = Some(next_arg_inline(args, i, inline, "--reason")?.to_owned());
+        }
+        "--evidence" => {
+            a.evidence = Some(next_arg_inline(args, i, inline, "--evidence")?.to_owned());
+        }
+        _ => return apply_guard_add_option_flag(flag, inline, args, i, a),
+    }
+    Ok(())
+}
+
+fn apply_guard_add_option_flag(
+    flag: &str,
+    inline: Option<&str>,
+    args: &[String],
+    i: &mut usize,
+    a: &mut GuardAddArgs,
+) -> CliResult<()> {
+    match flag {
+        "--also-contains" => a.conditions.push(GuardCondition::AlsoContains {
+            pattern: next_arg_inline(args, i, inline, "--also-contains")?.to_owned(),
+        }),
+        "--unless-contains" => a.conditions.push(GuardCondition::UnlessContains {
+            pattern: next_arg_inline(args, i, inline, "--unless-contains")?.to_owned(),
+        }),
+        "--required-path" => a.conditions.push(GuardCondition::RequiredPath {
+            glob: next_checked_arg_inline(args, i, inline, "--required-path", false)?.to_owned(),
+        }),
+        "--owner" => a.owner = Some(next_arg_inline(args, i, inline, "--owner")?.to_owned()),
+        "--created" => {
+            a.created = Some(parse_date_arg(next_checked_arg_inline(
+                args,
+                i,
+                inline,
+                "--created",
+                false,
+            )?)?);
+        }
+        "--repo" => {
+            a.repo = Some(PathBuf::from(next_checked_arg_inline(
+                args, i, inline, "--repo", false,
+            )?));
+        }
+        "--data-dir" => {
+            a.data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                args,
+                i,
+                inline,
+                "--data-dir",
+                false,
+            )?));
+        }
+        "--today" => {
+            a.today = Some(parse_date_arg(next_checked_arg_inline(
+                args, i, inline, "--today", false,
+            )?)?);
+        }
+        "--allow-personal" => {
+            reject_inline_value(flag, inline)?;
+            a.allow_personal = true;
+        }
+        "--format" => {
+            a.format = Some(parse_plain_json_format(
+                next_checked_arg_inline(args, i, inline, "--format", false)?,
+                "guard add",
+            )?);
+        }
+        other => {
+            return Err(usage_err(format!(
+                "unknown argument {:?} for `passdown guard add`",
+                sanitize_or_redact_secret("arg", other, 120, "[redacted]")
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn assemble_guard(mut a: GuardAddArgs) -> CliResult<(Guard, GuardAddArgs)> {
@@ -470,7 +567,7 @@ fn run_guard_test(args: &[String]) -> CliResult<()> {
             let repo_dir = resolve_repo_dir(pos.repo.as_deref())?;
             let data_root = resolve_data_root(pos.data_dir.as_deref())?;
             if let Some((_, _, paths)) =
-                load_project(&repo_dir, &data_root).map_err(|e| usage_err(e.to_string()))?
+                load_project(&repo_dir, &data_root).map_err(|e| project_err(&e))?
             {
                 load_clean_guards(&private_guards_dir(&paths.root_dir), false)?
             } else {
@@ -506,23 +603,45 @@ fn parse_guard_pos_args(args: &[String], cmd: &str) -> CliResult<Parsed<GuardPos
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = split_flag_inline(arg);
-        if matches!(flag, "--help" | "-h") {
-            reject_inline_value(flag, inline)?;
-            return Ok(Parsed::Help);
-        }
-        match arg.as_str() {
-            "--guards-dir" => {
-                guards_dir = Some(PathBuf::from(next_arg(args, &mut i, "--guards-dir")?));
+        match flag {
+            "--help" | "-h" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Parsed::Help);
             }
-            "--repo" => repo = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
-            "--data-dir" => data_dir = Some(PathBuf::from(next_arg(args, &mut i, "--data-dir")?)),
+            "--guards-dir" => {
+                guards_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--guards-dir",
+                    false,
+                )?));
+            }
+            "--repo" => {
+                repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args, &mut i, inline, "--repo", false,
+                )?));
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--data-dir",
+                    false,
+                )?));
+            }
             "--format" => {
-                format = parse_plain_json_format(next_arg(args, &mut i, "--format")?, cmd)?;
+                format = parse_plain_json_format(
+                    next_checked_arg_inline(args, &mut i, inline, "--format", false)?,
+                    cmd,
+                )?;
             }
             other if !other.starts_with('-') && target.is_none() => target = Some(other.to_owned()),
             other => {
                 return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown {cmd}`"
+                    "unknown argument {:?} for `passdown {cmd}`",
+                    sanitize_or_redact_secret("arg", other, 120, "[redacted]")
                 )));
             }
         }
@@ -537,32 +656,68 @@ fn parse_guard_pos_args(args: &[String], cmd: &str) -> CliResult<Parsed<GuardPos
     }))
 }
 
-fn run_guard_check(args: &[String]) -> CliResult<()> {
+struct GuardCheckArgs {
+    guards_dir: Option<PathBuf>,
+    repo: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    diff_src: String,
+    format: StatusFormat,
+    record_stats: bool,
+}
+
+fn parse_guard_check_args(args: &[String]) -> CliResult<Parsed<GuardCheckArgs>> {
     let (mut guards_dir, mut repo, mut data_dir, mut diff_src) = (None, None, None, None);
     let mut format = StatusFormat::Plain;
     let mut record_stats = false;
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = split_flag_inline(arg);
-        if matches!(flag, "--help" | "-h") {
-            reject_inline_value(flag, inline)?;
-            return print_guard_subcommand_help("check");
-        }
-        match arg.as_str() {
-            "--guards-dir" => {
-                guards_dir = Some(PathBuf::from(next_arg(args, &mut i, "--guards-dir")?));
+        match flag {
+            "--help" | "-h" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Parsed::Help);
             }
-            "--diff" => diff_src = Some(next_arg(args, &mut i, "--diff")?.to_owned()),
-            "--repo" => repo = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
-            "--data-dir" => data_dir = Some(PathBuf::from(next_arg(args, &mut i, "--data-dir")?)),
-            "--record-stats" => record_stats = true,
+            "--guards-dir" => {
+                guards_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--guards-dir",
+                    false,
+                )?));
+            }
+            "--diff" => {
+                diff_src =
+                    Some(next_checked_arg_inline(args, &mut i, inline, "--diff", true)?.to_owned());
+            }
+            "--repo" => {
+                repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args, &mut i, inline, "--repo", false,
+                )?));
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--data-dir",
+                    false,
+                )?));
+            }
+            "--record-stats" => {
+                reject_inline_value(flag, inline)?;
+                record_stats = true;
+            }
             "--format" => {
-                format =
-                    parse_plain_json_format(next_arg(args, &mut i, "--format")?, "guard check")?;
+                format = parse_plain_json_format(
+                    next_checked_arg_inline(args, &mut i, inline, "--format", false)?,
+                    "guard check",
+                )?;
             }
             other => {
                 return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown guard check`"
+                    "unknown argument {:?} for `passdown guard check`",
+                    sanitize_or_redact_secret("arg", other, 120, "[redacted]")
                 )));
             }
         }
@@ -570,6 +725,28 @@ fn run_guard_check(args: &[String]) -> CliResult<()> {
     }
     let diff_src =
         diff_src.ok_or_else(|| usage_err("provide --diff <path>|- for `guard check`"))?;
+    Ok(Parsed::Value(GuardCheckArgs {
+        guards_dir,
+        repo,
+        data_dir,
+        diff_src,
+        format,
+        record_stats,
+    }))
+}
+
+fn run_guard_check(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(GuardCheckArgs {
+        guards_dir,
+        repo,
+        data_dir,
+        diff_src,
+        format,
+        record_stats,
+    }) = parse_guard_check_args(args)?
+    else {
+        return print_guard_subcommand_help("check");
+    };
     let diff_text = if diff_src == "-" {
         let bytes = read_bounded(io::stdin().lock(), MAX_DIFF_BYTES)
             .map_err(|err| usage_err(format!("failed to read diff from stdin: {err}")))?;
@@ -591,7 +768,7 @@ fn run_guard_check(args: &[String]) -> CliResult<()> {
     }
     let loaded = load_guards_dir(&dir, require_exists).map_err(guard_err)?;
     let repo_root = if let Some(repo_dir) = repo.as_deref() {
-        match discover_repo(repo_dir).map_err(guard_err)? {
+        match discover_repo(repo_dir).map_err(|err| project_err(&err))? {
             Some(info) => Some(info.worktree_root),
             None => Some(std::fs::canonicalize(repo_dir).map_err(guard_err)?),
         }
@@ -763,7 +940,16 @@ fn run_guard_promote(args: &[String]) -> CliResult<()> {
     }
 }
 
-fn run_guard_record(args: &[String]) -> CliResult<()> {
+struct GuardRecordArgs {
+    id_raw: String,
+    outcome_raw: Option<String>,
+    repo: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    reset: bool,
+    format: StatusFormat,
+}
+
+fn parse_guard_record_args(args: &[String]) -> CliResult<Parsed<GuardRecordArgs>> {
     let (mut id_raw, mut outcome_raw) = (None, None);
     let (mut repo, mut data_dir) = (None, None);
     let mut reset = false;
@@ -771,30 +957,74 @@ fn run_guard_record(args: &[String]) -> CliResult<()> {
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = split_flag_inline(arg);
-        if matches!(flag, "--help" | "-h") {
-            reject_inline_value(flag, inline)?;
-            return print_guard_subcommand_help("record");
-        }
-        match arg.as_str() {
-            "--outcome" => outcome_raw = Some(next_arg(args, &mut i, "--outcome")?.to_owned()),
-            "--reset" => reset = true,
-            "--repo" => repo = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
-            "--data-dir" => data_dir = Some(PathBuf::from(next_arg(args, &mut i, "--data-dir")?)),
+        match flag {
+            "--help" | "-h" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Parsed::Help);
+            }
+            "--outcome" => {
+                outcome_raw = Some(
+                    next_checked_arg_inline(args, &mut i, inline, "--outcome", false)?.to_owned(),
+                );
+            }
+            "--reset" => {
+                reject_inline_value(flag, inline)?;
+                reset = true;
+            }
+            "--repo" => {
+                repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args, &mut i, inline, "--repo", false,
+                )?));
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--data-dir",
+                    false,
+                )?));
+            }
             "--format" => {
-                format =
-                    parse_plain_json_format(next_arg(args, &mut i, "--format")?, "guard record")?;
+                format = parse_plain_json_format(
+                    next_checked_arg_inline(args, &mut i, inline, "--format", false)?,
+                    "guard record",
+                )?;
             }
             other if !other.starts_with('-') && id_raw.is_none() => id_raw = Some(other.to_owned()),
             other => {
                 return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown guard record`"
+                    "unknown argument {:?} for `passdown guard record`",
+                    sanitize_or_redact_secret("arg", other, 120, "[redacted]")
                 )));
             }
         }
         i += 1;
     }
+    let id_raw = id_raw.ok_or_else(|| usage_err("missing <id> for `guard record`"))?;
+    Ok(Parsed::Value(GuardRecordArgs {
+        id_raw,
+        outcome_raw,
+        repo,
+        data_dir,
+        reset,
+        format,
+    }))
+}
+
+fn run_guard_record(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(GuardRecordArgs {
+        id_raw,
+        outcome_raw,
+        repo,
+        data_dir,
+        reset,
+        format,
+    }) = parse_guard_record_args(args)?
+    else {
+        return print_guard_subcommand_help("record");
+    };
     let id = id_raw
-        .ok_or_else(|| usage_err("missing <id> for `guard record`"))?
         .parse::<NoteId>()
         .map_err(|e| usage_err(e.to_string()))?;
     if reset && outcome_raw.is_some() {
@@ -831,7 +1061,8 @@ fn run_guard_record(args: &[String]) -> CliResult<()> {
         Some("overridden") => (GuardOutcome::Overridden, "overridden"),
         Some(other) => {
             return Err(usage_err(format!(
-                "invalid --outcome {other:?}; expected accepted or overridden"
+                "invalid --outcome {:?}; expected accepted or overridden",
+                sanitize_or_redact_secret("outcome", other, 120, "[redacted]")
             )));
         }
         None => {
@@ -936,23 +1167,44 @@ fn run_guard_list(args: &[String]) -> CliResult<()> {
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = split_flag_inline(arg);
-        if matches!(flag, "--help" | "-h") {
-            reject_inline_value(flag, inline)?;
-            return print_guard_subcommand_help("list");
-        }
-        match arg.as_str() {
-            "--guards-dir" => {
-                guards_dir = Some(PathBuf::from(next_arg(args, &mut i, "--guards-dir")?));
+        match flag {
+            "--help" | "-h" => {
+                reject_inline_value(flag, inline)?;
+                return print_guard_subcommand_help("list");
             }
-            "--repo" => repo = Some(PathBuf::from(next_arg(args, &mut i, "--repo")?)),
-            "--data-dir" => data_dir = Some(PathBuf::from(next_arg(args, &mut i, "--data-dir")?)),
+            "--guards-dir" => {
+                guards_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--guards-dir",
+                    false,
+                )?));
+            }
+            "--repo" => {
+                repo = Some(PathBuf::from(next_checked_arg_inline(
+                    args, &mut i, inline, "--repo", false,
+                )?));
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                    args,
+                    &mut i,
+                    inline,
+                    "--data-dir",
+                    false,
+                )?));
+            }
             "--format" => {
-                format =
-                    parse_plain_json_format(next_arg(args, &mut i, "--format")?, "guard list")?;
+                format = parse_plain_json_format(
+                    next_checked_arg_inline(args, &mut i, inline, "--format", false)?,
+                    "guard list",
+                )?;
             }
             other => {
                 return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown guard list`"
+                    "unknown argument {:?} for `passdown guard list`",
+                    sanitize_or_redact_secret("arg", other, 120, "[redacted]")
                 )));
             }
         }
