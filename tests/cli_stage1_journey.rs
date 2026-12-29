@@ -4190,3 +4190,87 @@ fn show_external_version_redacts_secret_location() -> Result<(), Box<dyn Error>>
     );
     Ok(())
 }
+
+#[test]
+fn secret_shaped_missing_paths_are_redacted() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    make_fake_git_repo(&repo, "main", Some("https://example.test/org/pathred.git"))?;
+    let _ = init_repo(&repo, &data)?;
+    let (r, d) = (path_str(&repo)?, path_str(&data)?);
+    let keep_ext = run_cli(
+        &[
+            "keep",
+            "--repo",
+            r,
+            "--data-dir",
+            d,
+            "--id",
+            "ext-path-redact",
+            "--label",
+            "why",
+            "--pin",
+            "document=https://docs.example.test/api",
+            "--source",
+            "external:https://docs.example.test/api",
+            "--quote",
+            "rate limit",
+            "--body",
+            "API note.",
+        ],
+        b"",
+        None,
+        &[],
+    )?;
+    assert!(keep_ext.status.success());
+
+    let secret = synthetic_gh_token();
+    let missing_src = format!("code:src/{secret}.rs");
+    let missing_body_buf = tmp.path().join(format!("{secret}.md"));
+    let missing_body = path_str(&missing_body_buf)?;
+    let ext_path_buf = tmp.path().join(format!("{secret}.txt"));
+    let ext_path = path_str(&ext_path_buf)?;
+    let missing_ext_arg = format!("https://docs.example.test/api={ext_path}");
+    let c1 = [
+        "--label",
+        "why",
+        "--pin",
+        "file=src/a.rs",
+        "--source",
+        &missing_src,
+        "--quote",
+        "q",
+        "--body",
+        "Body.",
+    ];
+    let c2 = [
+        "--label",
+        "why",
+        "--pin",
+        "command=cargo test",
+        "--source",
+        "command:cargo test",
+        "--expires",
+        "2027-01-01",
+        "--body-file",
+        missing_body,
+    ];
+    let c3 = ["--external-text", &missing_ext_arg, "ext-path-redact"];
+    let cases: [(&str, i32, &str, &[&str]); 3] = [
+        ("keep-source", 2, "keep", &c1),
+        ("keep-body-file", 1, "keep", &c2),
+        ("show-external-text", 1, "show", &c3),
+    ];
+    for (label, expected_code, subcmd, extra) in cases {
+        let mut args = vec![subcmd, "--repo", r, "--data-dir", d];
+        args.extend_from_slice(extra);
+        let out = run_cli(&args, b"", None, &[])?;
+        assert_eq!(out.status.code(), Some(expected_code), "case={label}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(&secret) && stderr.contains("[redacted]"),
+            "case={label} stderr={stderr}"
+        );
+    }
+    Ok(())
+}

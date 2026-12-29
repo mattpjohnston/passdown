@@ -1812,11 +1812,14 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), ProjectError> {
     for _ in 0..32 {
         let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".project.toml.tmp.{pid}.{stamp}.{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(opened) => {
                 tmp_path = Some(candidate);
                 file = Some(opened);

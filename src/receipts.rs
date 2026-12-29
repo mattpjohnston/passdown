@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::note::{parse_note, Note, NoteError, NoteId, SourceKind, MAX_NOTE_BYTES};
 use crate::sanitize::sanitize_single_line_capped;
 use crate::section::{is_valid_sha256_hex, sha256_hex};
-use crate::store::{write_atomic, StoreError};
+use crate::store::{write_atomic_private, StoreError};
 use crate::truth_check::Verdict;
 
 /// File name of the short-lived external-verification receipt cache inside `state_dir`.
@@ -218,7 +218,7 @@ impl ExternalReceiptCache {
         pruned.prune_at(now_unix);
         let mut bytes = serde_json::to_vec_pretty(&pruned)?;
         bytes.push(b'\n');
-        write_atomic(path, &bytes)
+        write_atomic_private(path, &bytes)
     }
 
     /// Insert or replace the receipt for `receipt.note_id`, pruning expired

@@ -1511,6 +1511,7 @@ fn manual_show_serde_and_legacy_event_summary_defaults() -> Result<(), Box<dyn E
     assert_eq!(legacy_summary.manual_show, 0);
     assert_eq!(legacy_summary.pointers_emitted, 0);
     assert_eq!(legacy_summary.pointers_without_show, 0);
+    assert_eq!(legacy_summary.drift_pointers_only, 0);
     assert_eq!(legacy_summary.corrupt_lines, 0);
     assert!(legacy_summary.silent_reasons.is_empty());
     Ok(())
@@ -1593,6 +1594,7 @@ fn event_summary_tracks_manual_show_and_unfollowed_pointers() -> Result<(), Box<
     assert_eq!(manual_only.manual_show, 1);
     assert_eq!(manual_only.pointers_emitted, 0);
     assert_eq!(manual_only.pointers_without_show, 0);
+    assert_eq!(manual_only.drift_pointers_only, 0);
     assert!(!manual_only.recent_hook_without_save);
 
     let long_hold_once = format!(
@@ -1656,6 +1658,7 @@ fn event_summary_tracks_manual_show_and_unfollowed_pointers() -> Result<(), Box<
     assert_eq!(before_show.manual_show, 1);
     assert_eq!(before_show.pointers_emitted, 5);
     assert_eq!(before_show.pointers_without_show, 5);
+    assert_eq!(before_show.drift_pointers_only, 2);
     assert!(before_show.recent_hook_without_save);
 
     // ManualShow clears note-a (2 -> 0); None and [redacted] never clear unattributed pointers.
@@ -1667,6 +1670,7 @@ fn event_summary_tracks_manual_show_and_unfollowed_pointers() -> Result<(), Box<
     assert_eq!(after_clear.manual_show, 4);
     assert_eq!(after_clear.pointers_emitted, 5);
     assert_eq!(after_clear.pointers_without_show, 3);
+    assert_eq!(after_clear.drift_pointers_only, 2);
 
     log.append(mk_event(
         40,
@@ -1680,6 +1684,154 @@ fn event_summary_tracks_manual_show_and_unfollowed_pointers() -> Result<(), Box<
     assert_eq!(after_reemit.manual_show, 4);
     assert_eq!(after_reemit.pointers_emitted, 6);
     assert_eq!(after_reemit.pointers_without_show, 4);
+    assert_eq!(after_reemit.drift_pointers_only, 2);
+    Ok(())
+}
+
+#[test]
+fn drift_pointers_only_counts_non_codex_and_exposes_status_telemetry() -> Result<(), Box<dyn Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    common::make_git_repo(&repo, "main", Some("https://example.test/org/drift.git"))?;
+    let paths = passdown::project::init_project(&repo, &data)?;
+    let log = EventLog::new(paths.state_dir.join("events.jsonl"));
+
+    for (ts, agent, note_id, detail) in [
+        (
+            1,
+            Some("claude"),
+            Some("c-drift"),
+            "verdict=pointers_only delivery=pointers_only",
+        ),
+        (
+            2,
+            Some("agy"),
+            Some("a-hold"),
+            "delivery=pointers_only hold-once map for src/a.rs",
+        ),
+        (
+            3,
+            Some("claude"),
+            Some("spoof-1"),
+            "delivery=full_body hold-once map for docs/delivery=pointers_only.md",
+        ),
+        (
+            4,
+            Some("claude"),
+            Some("spoof-2"),
+            "note=x delivery=pointers_only",
+        ),
+        (
+            5,
+            Some("agy"),
+            Some("spoof-3"),
+            "verdict=pointers_only delivery=pointers_only_extra",
+        ),
+    ] {
+        log.append(mk_event(ts, EventKind::Shown, agent, note_id, detail))?;
+    }
+
+    let summary = log.summarize()?;
+    assert_eq!(summary.drift_pointers_only, 2);
+    assert_eq!(summary.pointers_emitted, 0);
+    assert_eq!(summary.pointers_without_show, 0);
+
+    let r = common::path_str(&repo)?;
+    let d = common::path_str(&data)?;
+    let status_json_out = common::run_cli_full(
+        &["status", "--repo", r, "--data-dir", d, "--format", "json"],
+        b"",
+        None,
+        &[],
+    )?;
+    assert!(status_json_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_json_out.stdout)?;
+    assert_eq!(status_json["events"]["drift_pointers_only"], 2);
+    assert_eq!(status_json["events"]["pointers_emitted"], 0);
+    assert_eq!(status_json["events"]["pointers_without_show"], 0);
+
+    let status_plain_out = common::run_cli_full(
+        &["status", "--repo", r, "--data-dir", d, "--format", "plain"],
+        b"",
+        None,
+        &[],
+    )?;
+    assert!(status_plain_out.status.success());
+    let plain = String::from_utf8(status_plain_out.stdout)?;
+    assert!(plain.contains("drift_pointers_only=2"), "{plain}");
+    assert!(plain.contains("pointers_emitted=0"), "{plain}");
+    assert!(plain.contains("pointers_without_show=0"), "{plain}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn private_state_files_use_0600_mode() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    common::make_git_repo(&repo, "main", Some("https://example.test/org/perms.git"))?;
+    let paths = passdown::project::init_project(&repo, &data)?;
+    let store = NoteStore::new(paths.notes_dir.clone(), paths.state_dir.clone());
+    let note_path = store.save_note(&sample_code_note(
+        "perm-note",
+        Label::Why,
+        "src/lib.rs",
+        "Private note.",
+    )?)?;
+
+    let events_path = paths.state_dir.join("events.jsonl");
+    write_file(&events_path, "{not-valid-json\n")?;
+    let log = EventLog::new(events_path.clone());
+    log.append(mk_event(1, EventKind::Saved, None, Some("perm-note"), "ok"))?;
+    let corrupt_path = paths.state_dir.join("events.jsonl.corrupt");
+
+    let deliveries_path = paths.state_dir.join("deliveries.json");
+    DeliveryState::default().save(&deliveries_path)?;
+
+    let receipts_path = paths.state_dir.join("external_receipts.json");
+    passdown::receipts::ExternalReceiptCache::default().save(&receipts_path, 1_700_000_000)?;
+
+    let payload = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "s-perms",
+        "cwd": common::path_str(&repo)?,
+        "prompt": "hello",
+    });
+    let hook_out = common::run_cli_full(
+        &[
+            "hook",
+            "claude",
+            "UserPromptSubmit",
+            "--data-dir",
+            common::path_str(&data)?,
+        ],
+        payload.to_string().as_bytes(),
+        None,
+        &[],
+    )?;
+    assert!(hook_out.status.success());
+    let hooks_seen_path = paths.state_dir.join("hooks_seen.json");
+
+    for path in [
+        paths.config_path(),
+        note_path,
+        events_path,
+        corrupt_path,
+        deliveries_path,
+        receipts_path,
+        hooks_seen_path,
+    ] {
+        let mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "expected 0600 on {}, got {mode:o}",
+            path.display()
+        );
+    }
     Ok(())
 }
 
