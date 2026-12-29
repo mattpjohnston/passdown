@@ -125,7 +125,12 @@ impl FromStr for AgentKind {
             "claude" | "claude-code" => Ok(Self::Claude),
             "agy" | "antigravity" => Ok(Self::Agy),
             "codex" => Ok(Self::Codex),
-            _ => Err(ParseAgentError(s.to_owned())),
+            _ => Err(ParseAgentError(crate::secrets::sanitize_or_redact_secret(
+                "agent",
+                s,
+                80,
+                "[redacted]",
+            ))),
         }
     }
 }
@@ -2886,13 +2891,16 @@ fn extract_paths_from_shell_segment(
         return;
     }
     let cmd_name = command_basename(cmd_raw);
+    let cmd_lower = cmd_name.to_ascii_lowercase();
+    let search_cmd = cmd_lower.strip_suffix(".exe").unwrap_or(&cmd_lower);
     idx += 1;
 
     let takes_pattern_first = matches!(
-        cmd_name,
+        search_cmd,
         "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" | "sed" | "awk"
     );
-    let mut pattern_seen = !takes_pattern_first;
+    let mut pattern_seen = !takes_pattern_first
+        || segment_has_pattern_flag(search_cmd, segment.get(idx..).unwrap_or(&[]));
     let mut skip_next_arg = false;
     let mut next_is_redirect_target = false;
     let mut after_double_dash = false;
@@ -2919,12 +2927,12 @@ fn extract_paths_from_shell_segment(
                     continue;
                 }
                 if !after_double_dash && text.starts_with('-') && text.len() > 1 {
-                    if flag_supplies_pattern(cmd_name, text) {
+                    if flag_supplies_pattern(search_cmd, text) {
                         pattern_seen = true;
-                        if flag_takes_separate_value(cmd_name, text) {
+                        if flag_takes_separate_value(search_cmd, text) {
                             skip_next_arg = true;
                         }
-                    } else if flag_takes_separate_value(cmd_name, text) {
+                    } else if flag_takes_separate_value(search_cmd, text) {
                         skip_next_arg = true;
                     }
                     continue;
@@ -2937,6 +2945,41 @@ fn extract_paths_from_shell_segment(
             }
         }
     }
+}
+
+fn segment_has_pattern_flag(cmd_name: &str, tokens: &[ShellToken]) -> bool {
+    let mut skip_next_arg = false;
+    let mut next_is_redirect_target = false;
+    for token in tokens {
+        match token {
+            ShellToken::Separator => break,
+            ShellToken::Redirect => {
+                next_is_redirect_target = true;
+            }
+            ShellToken::Word { text, .. } => {
+                if next_is_redirect_target {
+                    next_is_redirect_target = false;
+                    continue;
+                }
+                if skip_next_arg {
+                    skip_next_arg = false;
+                    continue;
+                }
+                if text == "--" {
+                    break;
+                }
+                if text.starts_with('-') && text.len() > 1 {
+                    if flag_supplies_pattern(cmd_name, text) {
+                        return true;
+                    }
+                    if flag_takes_separate_value(cmd_name, text) {
+                        skip_next_arg = true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn flag_supplies_pattern(cmd_name: &str, flag: &str) -> bool {
@@ -3743,7 +3786,14 @@ fn extract_command_binary(cmd: &str) -> Option<String> {
                     quote = None;
                 } else if ch == '\\' {
                     if let Some(next) = chars.next() {
-                        out.push(next);
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            out.push(next);
+                        } else {
+                            out.push('\\');
+                            out.push(next);
+                        }
+                    } else {
+                        out.push('\\');
                     }
                 } else {
                     out.push(ch);

@@ -1,8 +1,8 @@
 use super::{
     current_utc_date, load_hooks_seen_markers, next_checked_arg_inline, parse_date_arg,
     parse_plain_json_format, project_err, reject_inline_value, require_project, resolve_data_root,
-    resolve_repo_dir, split_flag_inline, store_err, usage_err, write_stderr_warning, write_stdout,
-    CliResult, Parsed, StatusFormat,
+    resolve_repo_dir, split_flag_inline, store_err, unknown_arg_err, usage_err,
+    write_stderr_warning, write_stdout, CliResult, Parsed, StatusFormat,
 };
 use crate::print_subcommand_help;
 use passdown::guards::load_guard_stats;
@@ -477,9 +477,7 @@ fn parse_status_args(args: &[String]) -> CliResult<Parsed<StatusArgs>> {
                 )?;
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown status`"
-                )));
+                return Err(unknown_arg_err("status", other));
             }
         }
         i += 1;
@@ -600,9 +598,7 @@ fn parse_open_args(args: &[String]) -> CliResult<Parsed<OpenArgs>> {
                 reject_inline_value(flag, inline)?;
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown open`"
-                )));
+                return Err(unknown_arg_err("open", other));
             }
         }
         i += 1;
@@ -660,15 +656,14 @@ fn parse_self_test_args(args: &[String]) -> CliResult<Parsed<SelfTestFormat>> {
                     "json" => SelfTestFormat::Json,
                     other => {
                         return Err(usage_err(format!(
-                            "invalid --format {other:?}; expected plain or json"
+                            "invalid --format {:?}; expected plain or json",
+                            sanitize_or_redact_secret("format", other, 80, "[redacted]")
                         )));
                     }
                 };
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown self-test`"
-                )));
+                return Err(unknown_arg_err("self-test", other));
             }
         }
         i += 1;

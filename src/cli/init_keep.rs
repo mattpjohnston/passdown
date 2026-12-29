@@ -3,7 +3,7 @@ use super::{
     next_checked_arg_inline, note_err, parse_date_arg, project_err, read_text_file_bounded,
     reject_inline_value, require_project, resolve_data_root, resolve_repo_dir,
     resolve_repo_file_checked, resolve_version_assignments, split_flag_inline, store_err,
-    usage_err, write_stderr_warning, write_stdout, CliResult, Parsed,
+    unknown_arg_err, usage_err, write_stderr_warning, write_stdout, CliResult, Parsed,
 };
 use crate::print_subcommand_help;
 use passdown::note::{
@@ -84,9 +84,7 @@ fn parse_init_args(args: &[String]) -> CliResult<Parsed<InitArgs>> {
                 )?));
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown init`"
-                )));
+                return Err(unknown_arg_err("init", other));
             }
         }
         i += 1;
@@ -768,9 +766,7 @@ fn apply_keep_option_arg(
             )?)?);
         }
         other => {
-            return Err(usage_err(format!(
-                "unknown argument {other:?} for `passdown keep`"
-            )));
+            return Err(unknown_arg_err("keep", other));
         }
     }
     Ok(())

@@ -1806,3 +1806,74 @@ fn cli_guard_inline_flags_and_help_usage_lines() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn self_test_format_unknown_args_and_discover_repo_redact_secrets() -> Result<(), Box<dyn Error>> {
+    let secret = ["ghp_", "0123456789abcdef0123456789abcdef0123"].concat();
+
+    let fmt_out = run_cli_args(&["self-test", "--format", &secret], None)?;
+    assert_eq!(fmt_out.status.code(), Some(2));
+    let fmt_err = String::from_utf8_lossy(&fmt_out.stderr);
+    assert!(
+        !fmt_err.contains(&secret) && fmt_err.contains("[redacted]"),
+        "self-test --format leaked secret: {fmt_err}"
+    );
+
+    let bad_flag_value = format!("--bogus={secret}");
+    for subcmd in [
+        "init",
+        "keep",
+        "status",
+        "open",
+        "self-test",
+        "review",
+        "pr-check",
+        "handover",
+        "agents-index",
+        "hook",
+        "setup-hooks",
+        "mcp",
+    ] {
+        let expected_code = if subcmd == "hook" { 0 } else { 2 };
+        let out_val = run_cli_args(&[subcmd, &bad_flag_value], None)?;
+        assert_eq!(
+            out_val.status.code(),
+            Some(expected_code),
+            "subcmd={subcmd}"
+        );
+        let err_val = String::from_utf8_lossy(&out_val.stderr);
+        assert!(
+            !err_val.contains(&secret),
+            "subcmd={subcmd} leaked secret in --bogus=<secret>: {err_val}"
+        );
+
+        let out_bare = run_cli_args(&[subcmd, &secret], None)?;
+        assert_eq!(
+            out_bare.status.code(),
+            Some(expected_code),
+            "subcmd={subcmd}"
+        );
+        let err_bare = String::from_utf8_lossy(&out_bare.stderr);
+        assert!(
+            !err_bare.contains(&secret) && err_bare.contains("[redacted]"),
+            "subcmd={subcmd} leaked bare secret arg: {err_bare}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("file");
+        fs::write(&file, "x\n")?;
+        let enotdir_path = file.join(&secret);
+        let err = passdown::project::discover_repo(&enotdir_path)
+            .err()
+            .ok_or("expected ENOTDIR error from discover_repo")?;
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(&secret) && msg.contains("[redacted]"),
+            "discover_repo leaked secret: {msg}"
+        );
+    }
+    Ok(())
+}

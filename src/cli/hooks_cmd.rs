@@ -1,8 +1,8 @@
 use super::{
     collect_args, current_unix_secs, current_utc_date, next_arg, next_checked_arg_inline,
     parse_date_arg, record_hook_seen_marker_unlocked, reject_inline_value, resolve_repo_dir,
-    resolve_repo_file_checked, split_flag_inline, usage_err, write_stderr_warning, write_stdout,
-    CliResult, Parsed,
+    resolve_repo_file_checked, split_flag_inline, unknown_arg_err, usage_err, write_stderr_warning,
+    write_stdout, CliResult, Parsed,
 };
 use crate::print_subcommand_help;
 use passdown::hook_input::{parse_hook_json, HookInputError};
@@ -15,7 +15,7 @@ use passdown::hooks::{
 };
 use passdown::mcp::{serve_stdio, McpConfig};
 use passdown::note::{CalendarDate, Label, Note, NoteId, PinKind, SourceKind, Status};
-use passdown::project::{load_project, resolve_data_dir, RepoInfo};
+use passdown::project::{discover_repo, load_project, resolve_data_dir, RepoInfo};
 use passdown::receipts::{
     ExternalReceipt, ExternalReceiptCache, DEFAULT_RECEIPT_TTL_SECS, RECEIPTS_FILE_NAME,
 };
@@ -199,6 +199,8 @@ fn execute_hook_fail_open(parsed: &HookArgs) -> String {
                 detail: format!("corrupt delivery state ({moved_note}): {err}"),
             });
             let _ = event_log.append_batch_unlocked(&pending_events);
+            // Skip the triggering event for all hook events (not only PreToolUse):
+            // failing open avoids duplicate delivery while resetting corrupt state.
             return event_fallback;
         }
         Err(err) => {
@@ -972,9 +974,7 @@ fn parse_hook_args(args: &[String]) -> CliResult<HookArgs> {
                     .map_err(|_| usage_err(format!("invalid --max-bytes value {raw:?}")))?;
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown hook`"
-                )));
+                return Err(unknown_arg_err("hook", other));
             }
         }
         i += 1;
@@ -1028,7 +1028,22 @@ pub(crate) fn run_setup_hooks(args: &[String]) -> CliResult<()> {
         })?
     };
 
-    if !parsed.uninstall && !executable_exists(&bin.to_string_lossy(), None) {
+    let base_dir = settings
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .and_then(|parent| {
+            let probe = if parent.exists() {
+                parent
+            } else {
+                parent
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(parent)
+            };
+            discover_repo(probe).ok().flatten()
+        })
+        .map(|repo| repo.worktree_root);
+    if !parsed.uninstall && !executable_exists(&bin.to_string_lossy(), base_dir.as_deref()) {
         write_stderr_warning(&format!(
             "configured binary {} is not an executable file or not found on PATH",
             bin.display()
@@ -1112,9 +1127,7 @@ fn parse_setup_hooks_args(args: &[String]) -> CliResult<Parsed<SetupHooksArgs>> 
                 parsed.uninstall = true;
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown setup-hooks`"
-                )));
+                return Err(unknown_arg_err("setup-hooks", other));
             }
         }
         i += 1;
@@ -1227,9 +1240,7 @@ fn parse_mcp_args(args: &[String]) -> CliResult<Parsed<McpArgs>> {
                 )?)?);
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown mcp`"
-                )));
+                return Err(unknown_arg_err("mcp", other));
             }
         }
         i += 1;

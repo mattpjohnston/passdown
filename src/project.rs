@@ -114,7 +114,12 @@ pub fn discover_repo(start: &Path) -> Result<Option<RepoInfo>, ProjectError> {
         Err(err) => {
             return Err(ProjectError::Io(format!(
                 "cannot resolve path {}: {err}",
-                start.display()
+                crate::secrets::sanitize_or_redact_secret(
+                    "path",
+                    &start.display().to_string(),
+                    240,
+                    "[redacted]"
+                )
             )));
         }
     };

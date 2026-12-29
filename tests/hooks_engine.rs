@@ -3749,3 +3749,109 @@ fn executable_exists_is_consistent_across_setup_hooks_and_inspect() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn shell_search_handles_trailing_pattern_flags_and_exe_suffixes() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("docs"))?;
+    fs::create_dir_all(repo.join("src"))?;
+    write_file(&repo.join("docs/guide.md"), "guide\n")?;
+    write_file(&repo.join("src/lib.rs"), "pub fn foo() {}\n")?;
+    let real_repo = fs::canonicalize(&repo)?;
+
+    let parse_bash = |cmd: &str| {
+        let raw = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": real_repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        })
+        .to_string();
+        parse_hook_event(AgentKind::Claude, "PreToolUse", raw.as_bytes(), 16 * 1024)
+    };
+
+    for (cmd, expected) in [
+        ("rg docs/ --files", vec!["docs"]),
+        ("grep src/lib.rs -e foo", vec!["src/lib.rs"]),
+        ("grep src/lib.rs --regexp=foo", vec!["src/lib.rs"]),
+        ("rg.exe foo src/lib.rs", vec!["src/lib.rs"]),
+        ("grep.exe foo src/lib.rs", vec!["src/lib.rs"]),
+        ("rg.exe docs/ --files", vec!["docs"]),
+        // `--` stops option scanning so `-e` afterward is treated as a path/operand, not a flag.
+        ("grep src/lib.rs -- -e", Vec::<&str>::new()),
+    ] {
+        let ev = parse_bash(cmd)?;
+        let got = extract_targets(&ev, Some(&real_repo)).paths;
+        assert_eq!(got, expected, "cmd={cmd}");
+    }
+    Ok(())
+}
+
+#[test]
+fn inspect_hooks_preserves_windows_backslashes_and_setup_hooks_checks_repo_relative_bin(
+) -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    common::make_git_repo(&repo, "main", None)?;
+    fs::create_dir_all(repo.join(".claude"))?;
+    let win_cmd = r#""C:\Program Files\passdown\passdown.exe" hook claude PreToolUse"#;
+    let settings_json = json!({
+        "hooks": {
+            "PreToolUse": [{ "hooks": [{ "type": "command", "command": win_cmd }] }]
+        }
+    });
+    write_file(
+        &repo.join(".claude/settings.json"),
+        &serde_json::to_string_pretty(&settings_json)?,
+    )?;
+    let diag = inspect_hooks_file(AgentKind::Claude, &repo, ".claude/settings.json");
+    assert!(diag.installed);
+    assert_eq!(
+        diag.missing_binaries,
+        vec![r"C:\Program Files\passdown\passdown.exe"]
+    );
+
+    let bin_dir = repo.join("tools");
+    fs::create_dir_all(&bin_dir)?;
+    #[cfg(unix)]
+    let rel_bin = "./tools/passdown";
+    #[cfg(windows)]
+    let rel_bin = r".\tools\passdown.exe";
+    let bin_path = repo.join(rel_bin.trim_start_matches(['.', '/', '\\']));
+    write_file(&bin_path, "#!/bin/sh\nexit 0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let other_cwd = tmp.path().join("other");
+    fs::create_dir_all(&other_cwd)?;
+    let settings = repo.join(".claude/settings-rel.json");
+    let out = run_cli_in(
+        &other_cwd,
+        &[
+            "setup-hooks",
+            "--agent",
+            "claude",
+            "--settings",
+            path_str(&settings)?,
+            "--bin",
+            rel_bin,
+        ],
+    )?;
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("not an executable file"),
+        "setup-hooks should resolve relative --bin against settings repo root: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rel_diag = inspect_hooks_file(AgentKind::Claude, &repo, ".claude/settings-rel.json");
+    assert_eq!(rel_diag.missing_binaries, Vec::<String>::new());
+    Ok(())
+}

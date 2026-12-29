@@ -72,6 +72,13 @@ pub(crate) fn usage_err(msg: impl Into<String>) -> CliError {
     (ExitCode::from(2), msg.into())
 }
 
+pub(crate) fn unknown_arg_err(subcmd: &str, arg: &str) -> CliError {
+    usage_err(format!(
+        "unknown argument {:?} for `passdown {subcmd}`",
+        sanitize_or_redact_secret("arg", arg, 80, "[redacted]")
+    ))
+}
+
 pub(crate) fn io_err(msg: impl Into<String>) -> CliError {
     (ExitCode::from(1), msg.into())
 }
