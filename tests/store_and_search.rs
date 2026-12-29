@@ -1936,6 +1936,46 @@ fn init_project_rejects_symlink_escapes_and_preserves_caller_path() -> Result<()
 }
 
 #[test]
+fn init_project_rejects_invalid_parent_traversal_for_load_parity() -> Result<(), Box<dyn Error>> {
+    use passdown::project::{init_project, load_project, ProjectError};
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    common::make_git_repo(
+        &repo,
+        "main",
+        Some("https://github.com/example/parent-parity.git"),
+    )?;
+
+    let missing_via_parent = tmp.path().join("missing/../store");
+    assert!(matches!(
+        init_project(&repo, &missing_via_parent),
+        Err(ProjectError::Io(_))
+    ));
+    assert!(!tmp.path().join("missing").exists());
+    assert!(!tmp.path().join("store").exists());
+    assert!(load_project(&repo, &missing_via_parent)?.is_none());
+
+    let blocker = tmp.path().join("blocker.txt");
+    write_file(&blocker, "not a directory\n")?;
+    let file_via_parent = blocker.join("../store");
+    assert!(matches!(
+        init_project(&repo, &file_via_parent),
+        Err(ProjectError::Io(_))
+    ));
+    assert!(!tmp.path().join("store").exists());
+
+    let existing = tmp.path().join("existing");
+    fs::create_dir_all(&existing)?;
+    let valid_via_parent = existing.join("../store");
+    let init_paths = init_project(&repo, &valid_via_parent)?;
+    let (_, _, loaded_paths) =
+        load_project(&repo, &valid_via_parent)?.ok_or("expected project via existing/../store")?;
+    assert_eq!(loaded_paths, init_paths);
+    Ok(())
+}
+
+#[test]
 fn suffixless_relative_git_remotes_resolve_against_repo_base_preserving_case(
 ) -> Result<(), Box<dyn Error>> {
     use passdown::project::{compute_project_id, discover_repo, normalize_remote_url};

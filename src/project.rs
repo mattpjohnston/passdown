@@ -285,7 +285,7 @@ where
 pub fn check_not_network_fs(path: &Path) -> Result<(), ProjectError> {
     #[cfg(target_os = "linux")]
     {
-        let resolved = resolve_intended_path(path)?;
+        let (resolved, _) = resolve_intended_path(path)?;
         let mounts = match read_bounded_utf8(Path::new("/proc/mounts"), MAX_GIT_CONFIG_BYTES) {
             Ok(text) => text,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1445,7 +1445,7 @@ where
 }
 
 fn reject_path_inside_repo(repo: &RepoInfo, path: &Path) -> Result<PathBuf, ProjectError> {
-    let resolved = resolve_intended_path(path)?;
+    let (resolved, invalid_parent) = resolve_intended_path(path)?;
     let primary_root = if repo.common_dir.file_name() == Some(OsStr::new(".git")) {
         repo.common_dir.parent()
     } else {
@@ -1466,6 +1466,9 @@ fn reject_path_inside_repo(repo: &RepoInfo, path: &Path) -> Result<PathBuf, Proj
                 repo_path: root.to_path_buf(),
             });
         }
+    }
+    if let Some(reason) = invalid_parent {
+        return Err(ProjectError::Io(reason));
     }
     Ok(resolved)
 }
@@ -1490,7 +1493,7 @@ fn push_path_steps_front(queue: &mut VecDeque<PathStep>, path: &Path) {
     }
 }
 
-fn resolve_intended_path(path: &Path) -> Result<PathBuf, ProjectError> {
+fn resolve_intended_path(path: &Path) -> Result<(PathBuf, Option<String>), ProjectError> {
     let start = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1503,6 +1506,7 @@ fn resolve_intended_path(path: &Path) -> Result<PathBuf, ProjectError> {
     let mut pending = VecDeque::new();
     push_path_steps_front(&mut pending, &start);
     let mut resolved = PathBuf::new();
+    let mut invalid_parent: Option<String> = None;
     let mut symlink_hops = 0usize;
 
     while let Some(step) = pending.pop_front() {
@@ -1511,6 +1515,30 @@ fn resolve_intended_path(path: &Path) -> Result<PathBuf, ProjectError> {
             PathStep::Root => resolved.push(Component::RootDir.as_os_str()),
             PathStep::Parent => {
                 if resolved.parent().is_some() {
+                    match fs::metadata(&resolved) {
+                        Ok(meta) if meta.is_dir() => {}
+                        Ok(_) => {
+                            invalid_parent.get_or_insert_with(|| {
+                                format!(
+                                    "cannot traverse '..' through non-directory path {}",
+                                    resolved.display()
+                                )
+                            });
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            invalid_parent.get_or_insert_with(|| {
+                                format!(
+                                    "cannot traverse '..' through nonexistent path {}",
+                                    resolved.display()
+                                )
+                            });
+                        }
+                        Err(err) => {
+                            invalid_parent.get_or_insert_with(|| {
+                                format!("cannot resolve {}: {err}", resolved.display())
+                            });
+                        }
+                    }
                     resolved.pop();
                 }
             }
@@ -1560,7 +1588,7 @@ fn resolve_intended_path(path: &Path) -> Result<PathBuf, ProjectError> {
         }
     }
 
-    Ok(resolved)
+    Ok((resolved, invalid_parent))
 }
 
 fn parse_mounts_network_fs(mounts_content: &str, target: &Path) -> Option<String> {

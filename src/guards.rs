@@ -1291,6 +1291,10 @@ fn ts_return_type_reaches_arrow(bytes: &[u8], start: usize, limit: usize) -> boo
     let (mut brace_depth, mut paren_depth, mut bracket_depth, mut angle_depth) =
         (0usize, 0usize, 0usize, 0usize);
     let mut k = start;
+    while k < limit && matches!(bytes.get(k), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        k += 1;
+    }
+    let mut saw_return_type = false;
     while k < limit {
         let Some(&b) = bytes.get(k) else {
             return false;
@@ -1299,6 +1303,7 @@ fn ts_return_type_reaches_arrow(bytes: &[u8], start: usize, limit: usize) -> boo
             let Some(next) = skip_generic_string_literal(bytes, k, b, limit) else {
                 return false;
             };
+            saw_return_type = true;
             k = next;
             continue;
         }
@@ -1311,10 +1316,14 @@ fn ts_return_type_reaches_arrow(bytes: &[u8], start: usize, limit: usize) -> boo
         }
         if b == b'=' && k.saturating_add(2) <= limit && bytes.get(k..k + 2) == Some(b"=>") {
             if at_top {
-                return true;
+                return saw_return_type;
             }
+            saw_return_type = true;
             k += 2;
             continue;
+        }
+        if !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            saw_return_type = true;
         }
         match b {
             b'{' => brace_depth += 1,
