@@ -2866,8 +2866,8 @@ pub fn run_admission_gate(guard: &Guard, other_guards: &[Guard]) -> AdmissionRep
         Ok(list) => list,
         Err(err) => {
             return AdmissionReport {
-                guard_id: guard.id.as_str().to_owned(),
-                note_id: guard.note_id.as_str().to_owned(),
+                guard_id: redact_if_secret("id", guard.id.as_str()),
+                note_id: redact_if_secret("id", guard.note_id.as_str()),
                 passed: false,
                 checks: vec![AdmissionCheck {
                     name: "paths_language",
@@ -2896,8 +2896,8 @@ pub fn run_admission_gate(guard: &Guard, other_guards: &[Guard]) -> AdmissionRep
 
     let passed = checks.iter().all(|c| c.passed);
     AdmissionReport {
-        guard_id: guard.id.as_str().to_owned(),
-        note_id: guard.note_id.as_str().to_owned(),
+        guard_id: redact_if_secret("id", guard.id.as_str()),
+        note_id: redact_if_secret("id", guard.note_id.as_str()),
         passed,
         checks,
     }
@@ -2953,7 +2953,7 @@ fn run_admission_for_lang(
                     o.id != guard.id
                         && !evaluate_guard(o, &cf, &files, no_ctx, &mut cache).is_empty()
                 })
-                .map(|o| o.id.as_str().to_owned())
+                .map(|o| redact_if_secret("id", o.id.as_str()))
                 .collect()
         })
         .unwrap_or_default();

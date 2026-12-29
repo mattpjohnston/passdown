@@ -583,10 +583,7 @@ fn run_guard_test(args: &[String]) -> CliResult<()> {
     } else {
         Err((
             ExitCode::from(1),
-            format!(
-                "guard {:?} failed admission gate",
-                redact_if_secret("id", &report.guard_id)
-            ),
+            format!("guard {:?} failed admission gate", report.guard_id),
         ))
     }
 }
