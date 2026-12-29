@@ -357,6 +357,14 @@ pub struct SectionRef {
     pub sha256: String,
 }
 
+/// Recorded verification claim for a `SourceKind::Command` source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandClaim {
+    pub exit_code: i32,
+    pub git_tree_hash: String,
+}
+
 /// Source entry cited as evidence for a note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -369,9 +377,11 @@ pub struct Source {
     pub file_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<String>,
-    // Keep table field last so TOML serialization emits all scalar keys before `[sources.section]`.
+    // Keep table fields last so TOML serialization emits all scalar keys before sub-tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<SectionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_claim: Option<CommandClaim>,
 }
 
 /// Structured TOML frontmatter header for a note record.
@@ -462,6 +472,9 @@ pub enum NoteError {
 
     #[error("command sources are only allowed on how notes")]
     CommandSourceNotHow,
+
+    #[error("command_claim is only valid on command sources")]
+    CommandClaimNotCommand,
 
     #[error("how note with only command sources must set expires")]
     ExpiryRequiredForUnquotedHow,
@@ -1042,7 +1055,12 @@ fn validate_note(header: &NoteHeader, body: &str) -> Result<(), NoteError> {
     if has_local && has_external {
         return Err(NoteError::MixedSourceKinds);
     }
-    if header.label == Label::How && !has_non_command && header.expires.is_none() {
+    let has_verified_basis = has_non_command
+        || header
+            .sources
+            .iter()
+            .any(|s| s.kind == SourceKind::Command && s.command_claim.is_some());
+    if header.label == Label::How && !has_verified_basis && header.expires.is_none() {
         return Err(NoteError::ExpiryRequiredForUnquotedHow);
     }
     if header.status == Status::Active && body.trim_start_matches('\u{FEFF}').trim().is_empty() {
@@ -1080,6 +1098,20 @@ fn validate_source(header: &NoteHeader, source: &Source) -> Result<(), NoteError
         }
     }
 
+    if let Some(claim) = &source.command_claim {
+        if source.kind != SourceKind::Command {
+            return Err(NoteError::CommandClaimNotCommand);
+        }
+        if !is_valid_sha256_hex(&claim.git_tree_hash) {
+            return Err(NoteError::InvalidSha256(sanitize_or_redact_secret(
+                "sources.command_claim.git_tree_hash",
+                &claim.git_tree_hash,
+                160,
+                "[redacted]",
+            )));
+        }
+    }
+
     let allow_empty_quotes = header.status == Status::Withdrawn;
     match source.kind {
         SourceKind::Code | SourceKind::Script => {
@@ -1105,7 +1137,11 @@ fn validate_source(header: &NoteHeader, source: &Source) -> Result<(), NoteError
             validate_quotes(&source.location, &source.quotes, allow_empty_quotes)
         }
         SourceKind::Command => {
-            if header.label != Label::How {
+            if source.command_claim.is_some() {
+                if !matches!(header.label, Label::How | Label::Handoff) {
+                    return Err(NoteError::CommandSourceNotHow);
+                }
+            } else if header.label != Label::How {
                 return Err(NoteError::CommandSourceNotHow);
             }
             if source.quotes.iter().any(|q| contains_self_output(q)) {

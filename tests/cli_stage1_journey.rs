@@ -3710,3 +3710,207 @@ fn test_inspect_hook_redacts_secret_duplicate_key() -> Result<(), Box<dyn Error>
     );
     Ok(())
 }
+
+#[test]
+fn cli_keep_exit_code_tracks_git_tree_and_validates_inputs() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(repo.join("src"))?;
+    write_file(&repo.join("src/app.rs"), "fn main() {}\n")?;
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "src/app.rs"][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .status()?;
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    let init_out = run_cli(
+        &[
+            "init",
+            "--repo",
+            path_str(&repo)?,
+            "--data-dir",
+            path_str(&data)?,
+        ],
+        b"",
+        None,
+        &[],
+    )?;
+    assert!(init_out.status.success());
+
+    for (id, extra_args) in [
+        (
+            "claim-how",
+            vec![
+                "--label",
+                "how",
+                "--pin",
+                "command=cargo test",
+                "--source",
+                "command:cargo test",
+                "--exit-code=0",
+            ],
+        ),
+        (
+            "claim-handoff",
+            vec![
+                "--label",
+                "handoff",
+                "--pin",
+                "branch=main",
+                "--source",
+                "command:cargo test",
+                "--exit-code",
+                "0",
+            ],
+        ),
+    ] {
+        let mut args = vec!["keep", "--id", id];
+        args.extend(extra_args);
+        args.extend([
+            "--body",
+            "Tests passed on initial tree.",
+            "--repo",
+            path_str(&repo)?,
+            "--data-dir",
+            path_str(&data)?,
+        ]);
+        let keep_out = run_cli(&args, b"", None, &[])?;
+        assert!(
+            keep_out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&keep_out.stderr)
+        );
+        assert_eq!(show_verdict_json(id, &repo, &data)?, "valid");
+    }
+
+    write_file(&repo.join("src/app.rs"), "fn main() { let _ = 1; }\n")?;
+    assert_eq!(
+        show_verdict_json("claim-how", &repo, &data)?,
+        "pointers_only"
+    );
+
+    write_file(&repo.join("src/app.rs"), "fn main() {}\n")?;
+    assert_eq!(show_verdict_json("claim-how", &repo, &data)?, "valid");
+
+    assert_invalid_exit_code_args(&repo, &data)
+}
+
+fn show_verdict_json(id: &str, repo: &Path, data: &Path) -> Result<String, Box<dyn Error>> {
+    let out = run_cli(
+        &[
+            "show",
+            id,
+            "--format",
+            "json",
+            "--repo",
+            path_str(repo)?,
+            "--data-dir",
+            path_str(data)?,
+        ],
+        b"",
+        None,
+        &[],
+    )?;
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout)?;
+    Ok(val["verdict"].as_str().unwrap_or("").to_owned())
+}
+
+fn assert_invalid_exit_code_args(repo: &Path, data: &Path) -> Result<(), Box<dyn Error>> {
+    let secret = ["ghp_", "0123456789abcdef0123456789abcdef0123"].concat();
+    for bad_args in [
+        vec![
+            "keep",
+            "--label",
+            "how",
+            "--pin",
+            "command=cargo test",
+            "--source",
+            "command:cargo test",
+            "--exit-code",
+            &secret,
+            "--body",
+            "bad",
+        ],
+        vec![
+            "keep",
+            "--label",
+            "how",
+            "--pin",
+            "command=cargo test",
+            "--source",
+            "command:cargo test",
+            "--exit-code",
+            "0",
+            "--git-tree-hash",
+            &secret,
+            "--body",
+            "bad",
+        ],
+        vec![
+            "keep",
+            "--label",
+            "how",
+            "--pin",
+            "command=cargo test",
+            "--source",
+            "command:cargo test",
+            "--git-tree-hash",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--body",
+            "bad",
+        ],
+        vec![
+            "keep",
+            "--label",
+            "how",
+            "--pin",
+            "file=src/app.rs",
+            "--source",
+            "code:src/app.rs",
+            "--quote",
+            "fn main()",
+            "--exit-code",
+            "0",
+            "--body",
+            "bad",
+        ],
+        vec![
+            "keep",
+            "--label",
+            "why",
+            "--pin",
+            "command=cargo test",
+            "--source",
+            "command:cargo test",
+            "--exit-code",
+            "0",
+            "--body",
+            "bad",
+        ],
+    ] {
+        let mut full = bad_args;
+        full.extend(["--repo", path_str(repo)?, "--data-dir", path_str(data)?]);
+        let out = run_cli(&full, b"", None, &[])?;
+        assert_eq!(out.status.code(), Some(2), "args={full:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(&secret), "secret leaked: {stderr}");
+    }
+    Ok(())
+}

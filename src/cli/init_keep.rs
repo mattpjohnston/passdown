@@ -7,9 +7,9 @@ use super::{
 };
 use crate::print_subcommand_help;
 use passdown::note::{
-    contains_self_output, validate_keep_inputs, validate_quotes_for_source, CalendarDate, Evidence,
-    Label, Note, NoteError, NoteHeader, NoteId, PinKind, PinTarget, Sharing, Source, SourceKind,
-    Status, MAX_NOTE_BYTES,
+    contains_self_output, validate_keep_inputs, validate_quotes_for_source, CalendarDate,
+    CommandClaim, Evidence, Label, Note, NoteError, NoteHeader, NoteId, PinKind, PinTarget,
+    Sharing, Source, SourceKind, Status, MAX_NOTE_BYTES,
 };
 use passdown::project::{discover_repo, init_project};
 use passdown::sanitize::sanitize_single_line_capped;
@@ -18,7 +18,7 @@ use passdown::secrets::{
 };
 use passdown::section::{normalize_line_endings, sha256_hex};
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore, StoreError};
-use passdown::truth_check::MAX_SOURCE_BYTES;
+use passdown::truth_check::{resolve_command_claim, MAX_SOURCE_BYTES};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -109,6 +109,8 @@ struct KeepArgs {
     author: String,
     expires: Option<CalendarDate>,
     last_worked_on: Option<CalendarDate>,
+    exit_code: Option<i32>,
+    git_tree_hash: Option<String>,
     trigger_phrases: Vec<String>,
     not_read: Vec<String>,
     body: Option<String>,
@@ -166,7 +168,7 @@ pub(crate) fn run_keep(args: &[String]) -> CliResult<()> {
         .transpose()
         .map_err(|err| usage_err(err.to_string()))?;
 
-    let sources = build_keep_sources(&repo.worktree_root, label, &parsed)?;
+    let sources = prepare_keep_sources(&repo.worktree_root, label, &parsed)?;
     let id = match explicit_id {
         Some(explicit) => explicit,
         None => generate_note_id(label, &body, &parsed.pins, &sources)?,
@@ -250,6 +252,9 @@ fn scan_keep_raw_inputs(parsed: &KeepArgs, body: &str) -> Vec<Finding> {
     for (idx, quote) in parsed.quotes.iter().enumerate() {
         findings.extend(scan_text(&format!("quotes[{idx}]"), quote));
     }
+    if let Some(raw_hash) = &parsed.git_tree_hash {
+        findings.extend(scan_text("git_tree_hash", raw_hash));
+    }
     for (idx, phrase) in parsed.trigger_phrases.iter().enumerate() {
         findings.extend(scan_text(&format!("trigger_phrases[{idx}]"), phrase));
     }
@@ -314,7 +319,32 @@ fn resolve_keep_body(parsed: &KeepArgs) -> CliResult<String> {
     Ok(clean.to_owned())
 }
 
-fn build_keep_sources(repo_root: &Path, label: Label, parsed: &KeepArgs) -> CliResult<Vec<Source>> {
+fn prepare_keep_sources(
+    repo_root: &Path,
+    label: Label,
+    parsed: &KeepArgs,
+) -> CliResult<Vec<Source>> {
+    let has_command = parsed
+        .sources
+        .iter()
+        .any(|(kind, _)| *kind == SourceKind::Command);
+    let command_claim = resolve_command_claim(
+        repo_root,
+        label,
+        has_command,
+        parsed.exit_code,
+        parsed.git_tree_hash.as_deref(),
+    )
+    .map_err(usage_err)?;
+    build_keep_sources(repo_root, label, parsed, command_claim.as_ref())
+}
+
+fn build_keep_sources(
+    repo_root: &Path,
+    label: Label,
+    parsed: &KeepArgs,
+    command_claim: Option<&CommandClaim>,
+) -> CliResult<Vec<Source>> {
     let has_local = parsed
         .sources
         .iter()
@@ -359,10 +389,15 @@ fn build_keep_sources(repo_root: &Path, label: Label, parsed: &KeepArgs) -> CliR
                 built.push(source);
             }
             SourceKind::Command => {
-                if label != Label::How {
+                let allowed_label = if command_claim.is_some() {
+                    matches!(label, Label::How | Label::Handoff)
+                } else {
+                    label == Label::How
+                };
+                if !allowed_label {
                     return Err(usage_err(NoteError::CommandSourceNotHow.to_string()));
                 }
-                if !has_non_command && parsed.expires.is_none() {
+                if !has_non_command && command_claim.is_none() && parsed.expires.is_none() {
                     return Err(usage_err(
                         NoteError::ExpiryRequiredForUnquotedHow.to_string(),
                     ));
@@ -385,6 +420,7 @@ fn build_keep_sources(repo_root: &Path, label: Label, parsed: &KeepArgs) -> CliR
                     file_sha256: None,
                     quotes,
                     section: None,
+                    command_claim: command_claim.cloned(),
                 });
             }
         }
@@ -472,6 +508,7 @@ fn build_local_source(
         file_sha256: Some(file_hash),
         quotes: source_quotes,
         section,
+        command_claim: None,
     })
 }
 
@@ -514,6 +551,7 @@ fn build_external_source(
         file_sha256: None,
         quotes: quotes.to_vec(),
         section: None,
+        command_claim: None,
     })
 }
 
@@ -622,6 +660,8 @@ fn parse_keep_args(args: &[String]) -> CliResult<Parsed<KeepArgs>> {
         author: "agent".to_owned(),
         expires: None,
         last_worked_on: None,
+        exit_code: None,
+        git_tree_hash: None,
         trigger_phrases: Vec::new(),
         not_read: Vec::new(),
         body: None,
@@ -708,6 +748,20 @@ fn apply_keep_arg(
                 "--last-worked-on",
                 false,
             )?)?);
+        }
+        "--exit-code" => {
+            let raw = next_checked_arg_inline(args, index, inline, "--exit-code", false)?;
+            parsed.exit_code = Some(raw.parse::<i32>().map_err(|_| {
+                usage_err(format!(
+                    "invalid --exit-code {:?}; expected integer",
+                    sanitize_or_redact_secret("exit_code", raw, 80, "[redacted]")
+                ))
+            })?);
+        }
+        "--git-tree-hash" => {
+            parsed.git_tree_hash = Some(
+                next_checked_arg_inline(args, index, inline, "--git-tree-hash", false)?.to_owned(),
+            );
         }
         "--trigger-phrase" => parsed
             .trigger_phrases

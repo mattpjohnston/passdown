@@ -4,11 +4,72 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+use crate::git_tree::compute_repo_tree_hash as compute_tree_hash;
 use crate::note::{
-    CalendarDate, Evidence, Label, Note, NoteId, Sharing, Source, SourceKind, Status,
+    CalendarDate, CommandClaim, Evidence, Label, Note, NoteError, NoteId, Sharing, Source,
+    SourceKind, Status,
 };
 use crate::sanitize::push_unique;
-use crate::section::{find_section, normalize_line_endings, sha256_normalized, split_sections};
+use crate::secrets::sanitize_or_redact_secret;
+use crate::section::{
+    find_section, is_valid_sha256_hex, normalize_line_endings, sha256_normalized, split_sections,
+};
+
+pub use crate::git_tree::compute_repo_tree_hash;
+
+/// Validate and build a [`CommandClaim`] for `keep` (CLI and MCP).
+///
+/// Computes the offline git tree hash from `repo_root` when `explicit_tree_hash`
+/// is `None`.
+///
+/// # Errors
+///
+/// Returns a descriptive message when arguments are inconsistent, the label is
+/// not `how` or `handoff`, the explicit digest is invalid, or the git index
+/// cannot be hashed.
+pub fn resolve_command_claim(
+    repo_root: &Path,
+    label: Label,
+    has_command_source: bool,
+    exit_code: Option<i32>,
+    explicit_tree_hash: Option<&str>,
+) -> Result<Option<CommandClaim>, String> {
+    if explicit_tree_hash.is_some() && exit_code.is_none() {
+        return Err("git_tree_hash requires exit_code".to_owned());
+    }
+    let Some(code) = exit_code else {
+        return Ok(None);
+    };
+    if !has_command_source {
+        return Err("exit_code requires at least one command source".to_owned());
+    }
+    if !matches!(label, Label::How | Label::Handoff) {
+        return Err("exit_code is only valid on how or handoff notes".to_owned());
+    }
+    let git_tree_hash = match explicit_tree_hash {
+        Some(raw) => {
+            if !is_valid_sha256_hex(raw) {
+                return Err(NoteError::InvalidSha256(sanitize_or_redact_secret(
+                    "git_tree_hash",
+                    raw,
+                    160,
+                    "[redacted]",
+                ))
+                .to_string());
+            }
+            raw.to_owned()
+        }
+        None => compute_tree_hash(repo_root).map_err(|err| {
+            format!(
+                "cannot compute git tree hash (a git index is required, or pass git_tree_hash): {err}"
+            )
+        })?,
+    };
+    Ok(Some(CommandClaim {
+        exit_code: code,
+        git_tree_hash,
+    }))
+}
 
 /// Maximum local source file size read during truth checks (16 MiB).
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
@@ -52,6 +113,7 @@ pub enum SourceState {
     Changed { reason: String },
     Unknown { reason: String },
     UncheckedCommand,
+    VerifiedCommand { exit_code: i32 },
 }
 
 /// Paired source identity and its evaluated state.
@@ -303,7 +365,8 @@ fn first_failure_reason(checks: &[SourceCheck]) -> Option<String> {
         }
         SourceState::Unchanged
         | SourceState::FileChangedSectionIntact { .. }
-        | SourceState::UncheckedCommand => None,
+        | SourceState::UncheckedCommand
+        | SourceState::VerifiedCommand { .. } => None,
     })
 }
 
@@ -311,9 +374,16 @@ fn first_failure_reason(checks: &[SourceCheck]) -> Option<String> {
 struct LocalSourceCache {
     entries: BTreeMap<PathBuf, Result<(String, String), String>>,
     cached_bytes: usize,
+    tree_hash: Option<Result<String, String>>,
 }
 
 impl LocalSourceCache {
+    fn repo_tree_hash(&mut self, repo_root: &Path) -> Result<&str, &str> {
+        let entry = self
+            .tree_hash
+            .get_or_insert_with(|| compute_tree_hash(repo_root));
+        entry.as_ref().map(String::as_str).map_err(String::as_str)
+    }
     fn evaluate<R, F>(&mut self, path: &Path, mut read_fn: R, f: F) -> SourceState
     where
         R: FnMut(&Path) -> Result<String, String>,
@@ -355,6 +425,35 @@ impl LocalSourceCache {
     }
 }
 
+fn check_command_source(
+    source: &Source,
+    opts: &CheckOptions<'_>,
+    cache: &mut LocalSourceCache,
+) -> SourceState {
+    let Some(claim) = &source.command_claim else {
+        return SourceState::UncheckedCommand;
+    };
+    let Some(repo_root) = opts.repo_root else {
+        return SourceState::Unknown {
+            reason: "repository root required to verify command claim".to_owned(),
+        };
+    };
+    match cache.repo_tree_hash(repo_root) {
+        Ok(actual) if actual == claim.git_tree_hash => SourceState::VerifiedCommand {
+            exit_code: claim.exit_code,
+        },
+        Ok(_) => SourceState::Changed {
+            reason: format!(
+                "git tree changed since command ran (recorded exit_code={})",
+                claim.exit_code
+            ),
+        },
+        Err(err) => SourceState::Unknown {
+            reason: format!("cannot verify git tree hash: {err}"),
+        },
+    }
+}
+
 fn check_source<R>(
     label: Label,
     source: &Source,
@@ -366,7 +465,7 @@ where
     R: FnMut(&Path) -> Result<String, String>,
 {
     match source.kind {
-        SourceKind::Command => SourceState::UncheckedCommand,
+        SourceKind::Command => check_command_source(source, opts, cache),
         SourceKind::Code | SourceKind::Script => {
             check_local_source(label, source, opts, cache, read_fn)
         }
@@ -591,7 +690,9 @@ pub(crate) fn is_only_offline_external(note: &Note, outcome: &CheckOutcome) -> b
         SourceState::Unknown { reason } => {
             sc.kind == SourceKind::External && reason == "outside source cannot be checked offline"
         }
-        SourceState::Unchanged | SourceState::UncheckedCommand => true,
+        SourceState::Unchanged
+        | SourceState::UncheckedCommand
+        | SourceState::VerifiedCommand { .. } => true,
         SourceState::FileChangedSectionIntact { .. } | SourceState::Changed { .. } => false,
     })
 }
@@ -615,6 +716,7 @@ mod tests {
             file_sha256: Some(hash.clone()),
             quotes: vec![quote.to_owned()],
             section: None,
+            command_claim: None,
         };
         let opts = CheckOptions {
             repo_root: Some(dir.path()),

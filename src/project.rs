@@ -681,12 +681,19 @@ fn read_head_branch(git_dir: &Path) -> Result<Option<String>, ProjectError> {
 struct GitConfigInfo {
     remote_url: Option<String>,
     is_bare: bool,
+    object_format_sha256: bool,
 }
 
 enum ConfigSection {
     Core,
+    Extensions,
     Remote(String),
     Other,
+}
+
+pub(crate) fn read_git_object_format_oid_len(common_dir: &Path) -> Result<usize, ProjectError> {
+    let info = read_git_config_info(common_dir)?;
+    Ok(if info.object_format_sha256 { 32 } else { 20 })
 }
 
 fn read_git_config_info(common_dir: &Path) -> Result<GitConfigInfo, ProjectError> {
@@ -697,6 +704,7 @@ fn read_git_config_info(common_dir: &Path) -> Result<GitConfigInfo, ProjectError
             return Ok(GitConfigInfo {
                 remote_url: None,
                 is_bare: false,
+                object_format_sha256: false,
             });
         }
         Err(err) => {
@@ -717,6 +725,7 @@ fn extract_git_config_info(content: &str) -> GitConfigInfo {
     let mut origin_url: Option<String> = None;
     let mut fallback_url: Option<String> = None;
     let mut is_bare = false;
+    let mut object_format_sha256 = false;
 
     for line in logical_lines {
         let trimmed = line.trim_start();
@@ -735,6 +744,7 @@ fn extract_git_config_info(content: &str) -> GitConfigInfo {
                         &mut origin_url,
                         &mut fallback_url,
                         &mut is_bare,
+                        &mut object_format_sha256,
                     );
                 }
             }
@@ -750,12 +760,14 @@ fn extract_git_config_info(content: &str) -> GitConfigInfo {
             &mut origin_url,
             &mut fallback_url,
             &mut is_bare,
+            &mut object_format_sha256,
         );
     }
 
     GitConfigInfo {
         remote_url: origin_url.or(fallback_url),
         is_bare,
+        object_format_sha256,
     }
 }
 
@@ -766,6 +778,7 @@ fn apply_git_config_entry(
     origin_url: &mut Option<String>,
     fallback_url: &mut Option<String>,
     is_bare: &mut bool,
+    object_format_sha256: &mut bool,
 ) {
     match section {
         ConfigSection::Core => {
@@ -773,6 +786,11 @@ fn apply_git_config_entry(
                 if let Some(parsed) = parse_git_bool(&value) {
                     *is_bare = parsed;
                 }
+            }
+        }
+        ConfigSection::Extensions => {
+            if key.eq_ignore_ascii_case("objectformat") {
+                *object_format_sha256 = value.trim().eq_ignore_ascii_case("sha256");
             }
         }
         ConfigSection::Remote(remote_name) => {
@@ -879,6 +897,9 @@ fn parse_config_section_header(line: &str) -> (ConfigSection, Option<&str>) {
 
     if header_inner.eq_ignore_ascii_case("core") {
         return (ConfigSection::Core, remainder);
+    }
+    if header_inner.eq_ignore_ascii_case("extensions") {
+        return (ConfigSection::Extensions, remainder);
     }
 
     // Standard `[remote "origin"]` form.

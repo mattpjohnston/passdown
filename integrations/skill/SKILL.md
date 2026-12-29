@@ -69,7 +69,7 @@ Call `passdown_keep` only when a fact has a clear target and backing source:
 - Cite local `code` or `script` sources using repo-relative paths and verbatim quotes copied straight from the file. Passdown rejects quotes that do not match the file on disk.
 - External (`external`) sources also require at least one non-empty verbatim quote, verified when fetched text is supplied via hook or `external_texts`.
 - Do not mix local (`code` or `script`) and `external` sources in one note.
-- For `command`-only `how` notes, set `expires` (`YYYY-MM-DD`).
+- For unverified `command`-only `how` notes, set `expires` (`YYYY-MM-DD`). For `how` or `handoff` notes recording a command result, pass `exit_code` (and optional `git_tree_hash`) to pin the claim to the current offline git tree hash so it auto-degrades to `pointers_only` after edits.
 - Keep notes private; `passdown_keep` saves with `sharing = "private"`.
 
 ## Never bypass secret scanning

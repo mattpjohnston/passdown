@@ -1332,3 +1332,266 @@ fn duplicate_pin_and_source_errors_redact_secrets() {
     let err = validate_keep_inputs(Label::Why, &[ok_pin.clone(), ok_pin], &[]);
     assert_eq!(err, Err(NoteError::DuplicatePin("src/lib.rs".to_owned())));
 }
+
+fn run_git(repo: &std::path::Path, args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .status()?;
+    assert!(status.success(), "git {args:?} failed with {status}");
+    Ok(())
+}
+
+#[test]
+fn verified_command_claims_track_git_tree_v2_v4_and_worktree() -> Result<(), Box<dyn Error>> {
+    use passdown::note::{serialize_note, PinKind, PinTarget};
+    use passdown::truth_check::{compute_repo_tree_hash, SourceState};
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src"))?;
+    write_file(&repo.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n")?;
+    run_git(&repo, &["init", "-b", "main"])?;
+    run_git(&repo, &["add", "src/lib.rs"])?;
+    run_git(&repo, &["commit", "-m", "initial"])?;
+
+    let v2_hash = compute_repo_tree_hash(&repo)?;
+    assert_eq!(v2_hash.len(), 64);
+
+    // Switch to git index v4 and confirm the hash stays identical for the same tracked state.
+    run_git(&repo, &["update-index", "--index-version", "4"])?;
+    let v4_hash = compute_repo_tree_hash(&repo)?;
+    assert_eq!(v4_hash, v2_hash);
+
+    let wt = tmp.path().join("wt");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "topic",
+            &wt.to_string_lossy(),
+            "HEAD",
+        ],
+    )?;
+    assert_eq!(compute_repo_tree_hash(&wt)?, v2_hash);
+
+    let mk_claim_note = |id: &str, label: Label, pin: PinTarget, exit_code: i32, hash: &str| {
+        make_command_claim_note(id, label, pin, exit_code, hash)
+    };
+    let how_note = mk_claim_note(
+        "cmd-how-pass",
+        Label::How,
+        PinTarget {
+            kind: PinKind::Command,
+            value: "cargo test".to_owned(),
+        },
+        0,
+        &v4_hash,
+    )?;
+    let handoff_note = mk_claim_note(
+        "cmd-handoff-fail",
+        Label::Handoff,
+        PinTarget {
+            kind: PinKind::Branch,
+            value: "main".to_owned(),
+        },
+        101,
+        &v4_hash,
+    )?;
+    let parsed_how = parse_note(&serialize_note(&how_note)?)?;
+    let parsed_handoff = parse_note(&serialize_note(&handoff_note)?)?;
+
+    let opts = CheckOptions {
+        repo_root: Some(&repo),
+        today: date(2026, 12, 29)?,
+        audience: Audience::SelfAuthor,
+        blind_review: false,
+        external_snapshots: &[],
+    };
+    let ok_how = check_note(&parsed_how, &opts);
+    assert_eq!(ok_how.verdict, Verdict::Valid);
+    assert_eq!(
+        ok_how.source_checks[0].state,
+        SourceState::VerifiedCommand { exit_code: 0 }
+    );
+    let ok_handoff = check_note(&parsed_handoff, &opts);
+    assert_eq!(ok_handoff.verdict, Verdict::Valid);
+    assert_eq!(
+        ok_handoff.source_checks[0].state,
+        SourceState::VerifiedCommand { exit_code: 101 }
+    );
+
+    // 1-byte uncommitted edit, deletion, and staging a new file all degrade to PointersOnly.
+    write_file(&repo.join("src/lib.rs"), "pub fn ok() -> i32 { 2 }\n")?;
+    assert!(matches!(
+        check_note(&parsed_how, &opts).verdict,
+        Verdict::PointersOnly { .. }
+    ));
+    assert!(matches!(
+        check_note(&parsed_handoff, &opts).verdict,
+        Verdict::PointersOnly { .. }
+    ));
+    write_file(&repo.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n")?;
+    assert_eq!(check_note(&parsed_how, &opts).verdict, Verdict::Valid);
+
+    fs::remove_file(repo.join("src/lib.rs"))?;
+    assert!(matches!(
+        check_note(&parsed_how, &opts).verdict,
+        Verdict::PointersOnly { .. }
+    ));
+    write_file(&repo.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n")?;
+    assert_eq!(check_note(&parsed_how, &opts).verdict, Verdict::Valid);
+
+    write_file(&repo.join("src/extra.rs"), "pub fn extra() {}\n")?;
+    run_git(&repo, &["add", "src/extra.rs"])?;
+    assert!(matches!(
+        check_note(&parsed_how, &opts).verdict,
+        Verdict::PointersOnly { .. }
+    ));
+    Ok(())
+}
+
+fn make_command_claim_note(
+    id: &str,
+    label: Label,
+    pin: passdown::note::PinTarget,
+    exit_code: i32,
+    hash: &str,
+) -> Result<passdown::note::Note, Box<dyn Error>> {
+    use passdown::note::{
+        CommandClaim, Evidence, Note, NoteHeader, Sharing, Source, SourceKind, Status,
+    };
+    Ok(Note {
+        header: NoteHeader {
+            id: NoteId::parse(id)?,
+            label,
+            evidence: Evidence::Measured,
+            owner: "self".to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing: Sharing::Private,
+            created: CalendarDate::new(2026, 12, 29)?,
+            last_worked_on: None,
+            expires: None,
+            links: Vec::new(),
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            pinned_to: vec![pin],
+            sources: vec![Source {
+                kind: SourceKind::Command,
+                location: "cargo test".to_owned(),
+                version: None,
+                file_sha256: None,
+                quotes: Vec::new(),
+                section: None,
+                command_claim: Some(CommandClaim {
+                    exit_code,
+                    git_tree_hash: hash.to_owned(),
+                }),
+            }],
+        },
+        body: "All unit tests passed.".to_owned(),
+    })
+}
+
+#[test]
+fn verified_command_claim_validation_and_backward_compat() -> Result<(), Box<dyn Error>> {
+    use passdown::note::{
+        serialize_note, Evidence, Note, NoteHeader, PinKind, PinTarget, Sharing, Source,
+        SourceKind, Status,
+    };
+
+    let sample_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let how_note = make_command_claim_note(
+        "cmd-how-val",
+        Label::How,
+        PinTarget {
+            kind: PinKind::Command,
+            value: "cargo test".to_owned(),
+        },
+        0,
+        sample_hash,
+    )?;
+
+    let mut bad_kind = how_note.clone();
+    bad_kind.header.sources[0].kind = SourceKind::Code;
+    bad_kind.header.sources[0].location = "src/lib.rs".to_owned();
+    bad_kind.header.sources[0].file_sha256 = Some(sample_hash.to_owned());
+    bad_kind.header.sources[0].quotes = vec!["pub fn ok()".to_owned()];
+    assert_eq!(
+        serialize_note(&bad_kind),
+        Err(NoteError::CommandClaimNotCommand)
+    );
+    let raw_bad_kind = format!(
+        "+++\nid = \"cmd-bad-kind\"\nlabel = \"how\"\nevidence = \"measured\"\nowner = \"self\"\nauthor = \"agent\"\ncreated = \"2026-12-29\"\n\n[[pinned_to]]\nkind = \"file\"\nvalue = \"src/lib.rs\"\n\n[[sources]]\nkind = \"code\"\nlocation = \"src/lib.rs\"\nfile_sha256 = \"{sample_hash}\"\nquotes = [\"pub fn ok()\"]\n\n[sources.command_claim]\nexit_code = 0\ngit_tree_hash = \"{sample_hash}\"\n+++\n\nbody\n"
+    );
+    assert_eq!(
+        parse_note(&raw_bad_kind),
+        Err(NoteError::CommandClaimNotCommand)
+    );
+
+    let mut bad_hash = how_note;
+    if let Some(claim) = bad_hash.header.sources[0].command_claim.as_mut() {
+        claim.git_tree_hash = "not-a-hash".to_owned();
+    }
+    assert!(matches!(
+        serialize_note(&bad_hash),
+        Err(NoteError::InvalidSha256(_))
+    ));
+    let raw_bad_hash = "+++\nid = \"cmd-bad-hash\"\nlabel = \"how\"\nevidence = \"measured\"\nowner = \"self\"\nauthor = \"agent\"\ncreated = \"2026-12-29\"\n\n[[pinned_to]]\nkind = \"command\"\nvalue = \"cargo test\"\n\n[[sources]]\nkind = \"command\"\nlocation = \"cargo test\"\n\n[sources.command_claim]\nexit_code = 0\ngit_tree_hash = \"not-a-hash\"\n+++\n\nbody\n";
+    assert!(matches!(
+        parse_note(raw_bad_hash),
+        Err(NoteError::InvalidSha256(_))
+    ));
+
+    let unverified_handoff = Note {
+        header: NoteHeader {
+            id: NoteId::parse("cmd-unverified")?,
+            label: Label::Handoff,
+            evidence: Evidence::Measured,
+            owner: "self".to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing: Sharing::Private,
+            created: date(2026, 12, 29)?,
+            last_worked_on: None,
+            expires: None,
+            links: Vec::new(),
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            pinned_to: vec![PinTarget {
+                kind: PinKind::Branch,
+                value: "main".to_owned(),
+            }],
+            sources: vec![Source {
+                kind: SourceKind::Command,
+                location: "cargo test".to_owned(),
+                version: None,
+                file_sha256: None,
+                quotes: Vec::new(),
+                section: None,
+                command_claim: None,
+            }],
+        },
+        body: "Should fail.".to_owned(),
+    };
+    assert_eq!(
+        serialize_note(&unverified_handoff),
+        Err(NoteError::CommandSourceNotHow)
+    );
+    let raw_unverified = "+++\nid = \"cmd-unverified\"\nlabel = \"handoff\"\nevidence = \"measured\"\nowner = \"self\"\nauthor = \"agent\"\ncreated = \"2026-12-29\"\n\n[[pinned_to]]\nkind = \"branch\"\nvalue = \"main\"\n\n[[sources]]\nkind = \"command\"\nlocation = \"cargo test\"\n+++\n\nShould fail.\n";
+    assert_eq!(
+        parse_note(raw_unverified),
+        Err(NoteError::CommandSourceNotHow)
+    );
+    Ok(())
+}

@@ -87,7 +87,7 @@ Pass `--data-dir <dir>` when using a custom data directory. See `integrations/sk
 | Command | Purpose |
 | --- | --- |
 | `passdown init` | Opt a git repository into Passdown without editing the checkout |
-| `passdown keep` | Scan fields for secrets/PII, verify quotes against sources, and save a private note |
+| `passdown keep` | Scan fields for secrets/PII, verify quotes against sources, and save a private note (`--exit-code` pins `command:` sources on `how`/`handoff` notes to an offline git tree hash) |
 | `passdown show <id-or-path>` | Offline truth check and render (`framed`, `plain`, `json`) |
 | `passdown search "<query>"` | Search non-withdrawn notes and truth-check matches |
 | `passdown wrong <id>` | Mark one note wrong so its answer stays hidden |

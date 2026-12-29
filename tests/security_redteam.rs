@@ -100,6 +100,7 @@ fn make_simple_note(
                 file_sha256: Some(sha256_normalized(src_text)),
                 quotes: vec![quote.to_owned()],
                 section,
+                command_claim: None,
             }],
         },
         body: body.to_owned(),

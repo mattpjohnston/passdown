@@ -24,7 +24,7 @@ Passdown separates private state from repository checkouts.
 
 ### Project identity and worktree isolation
 
-- Passdown reads `.git/HEAD`, `.git/config`, and worktree `commondir` directly from the filesystem without running `git`.
+- Passdown reads `.git/HEAD`, `.git/config`, `.git/index` (v2/v3/v4, SHA-1/SHA-256, bounded to `32 MiB` / `16,384` files / `64 MiB` tracked content for `--exit-code` command claims), and worktree `commondir` directly from the filesystem without running `git`.
 - Equivalent remote URLs yield one 16-character lowercase hex `project_id`, so linked git worktrees and renamed checkouts share the same project identity.
 - Embedded userinfo/credentials in remote URLs are stripped during normalization.
 - On Linux, Passdown parses `/proc/mounts` and refuses to store its data root on network filesystems (such as NFS, CIFS/SMB, SSHFS, DAVFS, or 9P).
