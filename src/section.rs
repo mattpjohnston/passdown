@@ -114,13 +114,17 @@ pub fn split_sections(path_hint: &str, text: &str) -> Vec<Section> {
     sections
 }
 
-/// Locate a section by exact trimmed heading, or fall back to the single/preamble section.
+/// Locate a section by exact trimmed heading (ignoring optional leading ATX `#`
+/// markers followed by whitespace), or fall back to the single/preamble section.
 #[must_use]
 pub fn find_section<'a>(sections: &'a [Section], heading: Option<&str>) -> Option<&'a Section> {
     match heading {
-        Some(target) => sections
-            .iter()
-            .find(|section| section.heading.as_deref() == Some(target)),
+        Some(target) => {
+            let normalized = normalize_heading_query(target)?;
+            sections
+                .iter()
+                .find(|section| section.heading.as_deref() == Some(normalized))
+        }
         None => {
             if sections.len() == 1 {
                 sections.first()
@@ -129,6 +133,25 @@ pub fn find_section<'a>(sections: &'a [Section], heading: Option<&str>) -> Optio
             }
         }
     }
+}
+
+fn normalize_heading_query(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+    let normalized = if (1..=6).contains(&hashes) {
+        let after_hashes = trimmed.get(hashes..)?;
+        if after_hashes.is_empty() {
+            return None;
+        }
+        if after_hashes.starts_with(char::is_whitespace) {
+            after_hashes.trim_start()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 /// Return true if `path_hint` has a Markdown file extension (`.md` or `.markdown`),

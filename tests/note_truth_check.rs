@@ -6,7 +6,8 @@ use std::process::Command;
 
 use common::{run_cli, write_file};
 use passdown::note::{
-    load_note_by_id, parse_note, CalendarDate, Label, NoteError, NoteId, DIRECT_OPEN_BANNER,
+    load_note_by_id, parse_note, validate_quotes_for_source, CalendarDate, Label, NoteError,
+    NoteId, DIRECT_OPEN_BANNER,
 };
 use passdown::render::{render_outcome, OutputFormat};
 use passdown::sanitize::{escape_wrapper_tags, sanitize_single_line, sanitize_text};
@@ -2045,5 +2046,71 @@ fn verified_command_claims_hub_and_pr_check_surface_exit_code() -> Result<(), Bo
         "{plain}"
     );
     assert!(json.contains("command failed (exit_code=101)"), "{json}");
+    Ok(())
+}
+
+#[test]
+fn markdown_section_query_strips_optional_leading_hashes() -> Result<(), Box<dyn Error>> {
+    let doc = "\
+# Overview
+Top line.
+
+### Claude Code
+Use hooks carefully.
+
+# #define FOO
+Macro rule.
+";
+    let sections = split_sections("docs/agents.md", doc);
+
+    for query in [
+        "Claude Code",
+        "### Claude Code",
+        "##   Claude Code  ",
+        "###\tClaude Code",
+        "###\u{00a0}Claude Code",
+    ] {
+        let sec = find_section(&sections, Some(query))
+            .ok_or_else(|| format!("expected match for {query:?}"))?;
+        assert_eq!(sec.heading.as_deref(), Some("Claude Code"));
+    }
+
+    let sec_ref = validate_quotes_for_source(
+        "docs/agents.md",
+        doc,
+        Some("### Claude Code"),
+        &["Use hooks carefully.".to_owned()],
+    )?
+    .ok_or("missing SectionRef")?;
+    assert_eq!(sec_ref.heading.as_deref(), Some("Claude Code"));
+
+    let macro_sec = find_section(&sections, Some("#define FOO")).ok_or("missing #define FOO")?;
+    assert_eq!(macro_sec.heading.as_deref(), Some("#define FOO"));
+
+    for rejected in [
+        "###   ",
+        "###",
+        "   ",
+        "",
+        "### claude code",
+        "####### Claude Code",
+    ] {
+        assert!(
+            find_section(&sections, Some(rejected)).is_none(),
+            "expected no match for {rejected:?}"
+        );
+        assert!(
+            matches!(
+                validate_quotes_for_source(
+                    "docs/agents.md",
+                    doc,
+                    Some(rejected),
+                    &["Use hooks carefully.".to_owned()],
+                ),
+                Err(NoteError::SectionNotFound(_))
+            ),
+            "expected SectionNotFound for {rejected:?}"
+        );
+    }
     Ok(())
 }

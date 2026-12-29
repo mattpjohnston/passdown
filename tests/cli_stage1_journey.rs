@@ -15,6 +15,7 @@ use common::{
     make_git_repo as make_fake_git_repo, path_str, run_cli_full as run_cli, run_cli_in,
     synthetic_gh_token, write_file,
 };
+use passdown::note::{load_note_from_path, Note, PinKind};
 use passdown::project::{discover_repo, init_project};
 use serde_json::{json, Value};
 
@@ -4272,5 +4273,403 @@ fn secret_shaped_missing_paths_are_redacted() -> Result<(), Box<dyn Error>> {
             "case={label} stderr={stderr}"
         );
     }
+    Ok(())
+}
+
+fn load_saved_note(stdout: &[u8]) -> Result<Note, Box<dyn Error>> {
+    let text = String::from_utf8(stdout.to_vec())?;
+    let path_str = text
+        .lines()
+        .find_map(|line| line.split_once(" to ").map(|(_, path)| path.trim()))
+        .ok_or("missing saved note path in stdout")?;
+    Ok(load_note_from_path(Path::new(path_str))?)
+}
+
+fn setup_c1_project(tmp: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    let repo = tmp.join("repo");
+    let data = tmp.join("data");
+    make_fake_git_repo(&repo, "main", Some("ssh://git@example.test/org/demo.git"))?;
+    let _ = init_repo(&repo, &data)?;
+    Ok((repo, data))
+}
+
+fn show_json_for_note(repo: &Path, data: &Path, id: &str) -> Result<Value, Box<dyn Error>> {
+    let out = run_cli(
+        &[
+            "show",
+            "--repo",
+            path_str(repo)?,
+            "--data-dir",
+            path_str(data)?,
+            "--today",
+            "2026-12-29",
+            "--format",
+            "json",
+            id,
+        ],
+        b"",
+        None,
+        &[],
+    )?;
+    assert!(
+        out.status.success(),
+        "show failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn keep_base_args<'a>(
+    repo_s: &'a str,
+    data_s: &'a str,
+    label: &'a str,
+    body: &'a str,
+) -> Vec<&'a str> {
+    vec![
+        "keep",
+        "--label",
+        label,
+        "--body",
+        body,
+        "--repo",
+        repo_s,
+        "--data-dir",
+        data_s,
+        "--today",
+        "2026-12-29",
+    ]
+}
+
+#[test]
+fn keep_lines_range_and_single_line_with_inferred_pin() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_c1_project(tmp.path())?;
+    write_file(
+        &repo.join("src/retry.rs"),
+        "pub fn first() {}\r\npub const MAX_RETRIES: u32 = 3;\r\npub fn last() {}\r\n",
+    )?;
+    let (repo_s, data_s) = (path_str(&repo)?, path_str(&data)?);
+
+    let mut range_args = keep_base_args(repo_s, data_s, "why", "Retry cap is three.");
+    range_args.extend([
+        "--id",
+        "retry-range",
+        "--source",
+        "code:src/retry.rs",
+        "--lines",
+        "1-2",
+    ]);
+    let out = run_cli(&range_args, b"", None, &[])?;
+    assert!(
+        out.status.success(),
+        "keep --lines range failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let saved_range = load_saved_note(&out.stdout)?;
+    assert_eq!(saved_range.header.pinned_to.len(), 1);
+    assert_eq!(saved_range.header.pinned_to[0].kind, PinKind::File);
+    assert_eq!(saved_range.header.pinned_to[0].value, "src/retry.rs");
+    assert_eq!(
+        saved_range.header.sources[0].quotes[0],
+        "pub fn first() {}\npub const MAX_RETRIES: u32 = 3;"
+    );
+    let shown = show_json_for_note(&repo, &data, "retry-range")?;
+    assert_eq!(shown["verdict"], "valid");
+    assert_eq!(shown["body"], "Retry cap is three.");
+
+    let mut single_args = keep_base_args(repo_s, data_s, "why", "Single line pin.");
+    single_args.extend([
+        "--id",
+        "retry-single",
+        "--source",
+        "code:src/retry.rs",
+        "--lines",
+        "2",
+    ]);
+    let single_out = run_cli(&single_args, b"", None, &[])?;
+    assert!(
+        single_out.status.success(),
+        "keep --lines single failed: {}",
+        String::from_utf8_lossy(&single_out.stderr)
+    );
+    let saved_single = load_saved_note(&single_out.stdout)?;
+    assert_eq!(
+        saved_single.header.sources[0].quotes[0],
+        "pub const MAX_RETRIES: u32 = 3;"
+    );
+    assert_eq!(
+        show_json_for_note(&repo, &data, "retry-single")?["verdict"],
+        "valid"
+    );
+    Ok(())
+}
+
+#[test]
+fn keep_lines_rejects_bad_ranges_quote_combo_and_multi_sources() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_c1_project(tmp.path())?;
+    write_file(&repo.join("src/a.rs"), "line one\nline two\nline three\n")?;
+    write_file(&repo.join("scripts/b.sh"), "#!/bin/sh\necho hi\n")?;
+    let (repo_s, data_s) = (path_str(&repo)?, path_str(&data)?);
+
+    for bad in ["0", "0-2", "3-1", "1-2-3", "abc", "1-", "-2"] {
+        let mut args = keep_base_args(repo_s, data_s, "why", "bad range");
+        args.extend(["--source", "code:src/a.rs", "--lines", bad]);
+        let out = run_cli(&args, b"", None, &[])?;
+        assert!(!out.status.success(), "expected failure for --lines {bad}");
+    }
+
+    let mut dup_lines = keep_base_args(repo_s, data_s, "why", "dup lines");
+    dup_lines.extend(["--source", "code:src/a.rs", "--lines", "1", "--lines", "2"]);
+    let dup_out = run_cli(&dup_lines, b"", None, &[])?;
+    assert!(!dup_out.status.success());
+    assert!(String::from_utf8_lossy(&dup_out.stderr).contains("more than once"));
+
+    let mut combo = keep_base_args(repo_s, data_s, "why", "combo");
+    combo.extend([
+        "--source",
+        "code:src/a.rs",
+        "--lines",
+        "1-2",
+        "--quote",
+        "line one",
+    ]);
+    let combo_out = run_cli(&combo, b"", None, &[])?;
+    assert!(!combo_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&combo_out.stderr).contains("cannot combine --lines and --quote")
+    );
+
+    let mut out_of_range = keep_base_args(repo_s, data_s, "why", "oor");
+    out_of_range.extend(["--source", "code:src/a.rs", "--lines", "1-9"]);
+    let oor_out = run_cli(&out_of_range, b"", None, &[])?;
+    assert!(!oor_out.status.success());
+    assert!(String::from_utf8_lossy(&oor_out.stderr).contains("out of range"));
+
+    let mut missing = keep_base_args(repo_s, data_s, "why", "missing");
+    missing.extend(["--source", "code:src/nope.rs", "--lines", "1"]);
+    assert!(!run_cli(&missing, b"", None, &[])?.status.success());
+
+    let mut cmd_only = keep_base_args(repo_s, data_s, "how", "cmd only");
+    cmd_only.extend([
+        "--source",
+        "command:cargo test",
+        "--expires",
+        "2027-01-31",
+        "--lines",
+        "1",
+    ]);
+    let cmd_out = run_cli(&cmd_only, b"", None, &[])?;
+    assert!(!cmd_out.status.success());
+    assert!(String::from_utf8_lossy(&cmd_out.stderr).contains("requires a local"));
+
+    let mut multi = keep_base_args(repo_s, data_s, "why", "multi local");
+    multi.extend([
+        "--source",
+        "code:src/a.rs",
+        "--source",
+        "script:scripts/b.sh",
+        "--lines",
+        "1",
+    ]);
+    let multi_out = run_cli(&multi, b"", None, &[])?;
+    assert!(!multi_out.status.success());
+    assert!(String::from_utf8_lossy(&multi_out.stderr).contains("multiple local"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_lines_rejects_symlink_escape() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_c1_project(tmp.path())?;
+    let outside = tmp.path().join("outside.rs");
+    write_file(&outside, "secret outside line\n")?;
+    fs::create_dir_all(repo.join("src"))?;
+    symlink(&outside, repo.join("src/escape.rs"))?;
+
+    let mut args = keep_base_args(path_str(&repo)?, path_str(&data)?, "why", "escape");
+    args.extend(["--source", "code:src/escape.rs", "--lines", "1"]);
+    let out = run_cli(&args, b"", None, &[])?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("escapes repository root"));
+    Ok(())
+}
+
+#[test]
+fn keep_lines_scans_extracted_text_before_validation() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_c1_project(tmp.path())?;
+    let token = synthetic_gh_token();
+    write_file(
+        &repo.join("docs/notes.md"),
+        &format!("# Real Heading\n\nconst TOKEN = \"{token}\";\nowner: alice@example.com\n"),
+    )?;
+    let (repo_s, data_s) = (path_str(&repo)?, path_str(&data)?);
+
+    let mut secret_args = keep_base_args(repo_s, data_s, "why", "Secret in line.");
+    secret_args.extend([
+        "--source",
+        "code:docs/notes.md",
+        "--section",
+        "Nonexistent Heading",
+        "--lines",
+        "3",
+    ]);
+    let secret_out = run_cli(&secret_args, b"", None, &[])?;
+    assert!(!secret_out.status.success());
+    let stderr = String::from_utf8_lossy(&secret_out.stderr);
+    assert!(stderr.contains("secret detected"), "stderr: {stderr}");
+    assert!(!stderr.contains(&token), "raw secret leaked in stderr");
+
+    let mut pii_args = keep_base_args(repo_s, data_s, "why", "Email in line.");
+    pii_args.extend(["--source", "code:docs/notes.md", "--lines", "4"]);
+    let pii_out = run_cli(&pii_args, b"", None, &[])?;
+    assert!(!pii_out.status.success());
+    assert!(String::from_utf8_lossy(&pii_out.stderr).contains("personal detail detected"));
+
+    let mut pii_allowed = keep_base_args(repo_s, data_s, "why", "Email allowed.");
+    pii_allowed.extend([
+        "--id",
+        "email-allowed",
+        "--source",
+        "code:docs/notes.md",
+        "--lines",
+        "4",
+        "--allow-personal",
+    ]);
+    let ok_out = run_cli(&pii_allowed, b"", None, &[])?;
+    assert!(
+        ok_out.status.success(),
+        "keep with --allow-personal failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn keep_infers_pins_from_each_source_kind() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_c1_project(tmp.path())?;
+    write_file(&repo.join("scripts/build.sh"), "#!/bin/sh\necho ok\n")?;
+    let (repo_s, data_s) = (path_str(&repo)?, path_str(&data)?);
+
+    let mut script_args = keep_base_args(repo_s, data_s, "why", "Build script pin.");
+    script_args.extend([
+        "--id",
+        "script-pin",
+        "--source",
+        "script:scripts/build.sh",
+        "--lines",
+        "2",
+    ]);
+    let script_out = run_cli(&script_args, b"", None, &[])?;
+    assert!(script_out.status.success());
+    let script_note = load_saved_note(&script_out.stdout)?;
+    assert_eq!(script_note.header.pinned_to[0].kind, PinKind::File);
+    assert_eq!(script_note.header.pinned_to[0].value, "scripts/build.sh");
+
+    let mut cmd_args = keep_base_args(repo_s, data_s, "how", "Run cargo test.");
+    cmd_args.extend([
+        "--id",
+        "cmd-pin",
+        "--source",
+        "command:cargo test",
+        "--expires",
+        "2027-02-01",
+    ]);
+    let cmd_out = run_cli(&cmd_args, b"", None, &[])?;
+    assert!(cmd_out.status.success());
+    let cmd_note = load_saved_note(&cmd_out.stdout)?;
+    assert_eq!(cmd_note.header.pinned_to[0].kind, PinKind::Command);
+    assert_eq!(cmd_note.header.pinned_to[0].value, "cargo test");
+
+    let mut ext_args = keep_base_args(repo_s, data_s, "why", "External docs note.");
+    ext_args.extend([
+        "--id",
+        "ext-pin",
+        "--source",
+        "external:https://example.test/spec",
+        "--quote",
+        "must return 200",
+    ]);
+    let ext_out = run_cli(&ext_args, b"", None, &[])?;
+    assert!(ext_out.status.success());
+    let ext_note = load_saved_note(&ext_out.stdout)?;
+    assert_eq!(ext_note.header.pinned_to[0].kind, PinKind::Document);
+    assert_eq!(
+        ext_note.header.pinned_to[0].value,
+        "https://example.test/spec"
+    );
+
+    let mut dedup_args = keep_base_args(repo_s, data_s, "why", "Same path code and script.");
+    dedup_args.extend([
+        "--id",
+        "dedup-pin",
+        "--source",
+        "code:scripts/build.sh",
+        "--source",
+        "script:scripts/build.sh",
+        "--quote",
+        "echo ok",
+    ]);
+    let dedup_out = run_cli(&dedup_args, b"", None, &[])?;
+    assert!(dedup_out.status.success());
+    assert_eq!(
+        load_saved_note(&dedup_out.stdout)?.header.pinned_to.len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn keep_preserves_handoff_and_explicit_pin_rules() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_c1_project(tmp.path())?;
+    write_file(&repo.join("scripts/build.sh"), "#!/bin/sh\necho ok\n")?;
+    let (repo_s, data_s) = (path_str(&repo)?, path_str(&data)?);
+
+    let mut handoff_args = keep_base_args(repo_s, data_s, "handoff", "Needs branch pin.");
+    handoff_args.extend(["--source", "code:scripts/build.sh", "--lines", "2"]);
+    let handoff_out = run_cli(&handoff_args, b"", None, &[])?;
+    assert!(!handoff_out.status.success());
+    assert!(String::from_utf8_lossy(&handoff_out.stderr).contains("branch"));
+
+    let mut explicit_dup = keep_base_args(repo_s, data_s, "why", "Duplicate explicit pin.");
+    explicit_dup.extend([
+        "--pin",
+        "file=scripts/build.sh",
+        "--pin",
+        "file=scripts/build.sh",
+        "--source",
+        "code:scripts/build.sh",
+        "--lines",
+        "2",
+    ]);
+    let explicit_dup_out = run_cli(&explicit_dup, b"", None, &[])?;
+    assert!(!explicit_dup_out.status.success());
+    assert!(String::from_utf8_lossy(&explicit_dup_out.stderr).contains("duplicate --pin"));
+
+    let mut explicit_only = keep_base_args(repo_s, data_s, "why", "Explicit folder pin.");
+    explicit_only.extend([
+        "--id",
+        "explicit-pin",
+        "--pin",
+        "folder=scripts",
+        "--source",
+        "code:scripts/build.sh",
+        "--lines",
+        "2",
+    ]);
+    let explicit_out = run_cli(&explicit_only, b"", None, &[])?;
+    assert!(explicit_out.status.success());
+    let explicit_note = load_saved_note(&explicit_out.stdout)?;
+    assert_eq!(explicit_note.header.pinned_to.len(), 1);
+    assert_eq!(explicit_note.header.pinned_to[0].kind, PinKind::Folder);
+
+    let no_src = keep_base_args(repo_s, data_s, "why", "No source.");
+    assert!(!run_cli(&no_src, b"", None, &[])?.status.success());
     Ok(())
 }

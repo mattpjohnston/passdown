@@ -22,7 +22,7 @@ passdown - pass what one coding agent learns to the next
 
 Usage:
   passdown init [--repo <dir>] [--data-dir <dir>]
-  passdown keep --label <why|dont|how|map|handoff> --pin <kind>=<value> --source <kind>:<loc> (--body <text> | --body-file <path>) [options]
+  passdown keep --label <why|dont|how|map|handoff> --source <kind>:<loc> (--body <text> | --body-file <path>) [--pin <kind>=<value>]... [options]
   passdown show [options] [--] <note-path-or-id>
   passdown search [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--] \"<query>\"
   passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>
@@ -47,10 +47,11 @@ Usage:
 Options for `keep`:
   --id <id>                       Explicit note ID ([a-z0-9_-], cannot start with '-')
   --label <label>                 why, dont (or don't), how, map, or handoff
-  --pin <kind>=<value>            Pin target (file, folder, document, web_page, command, workflow, branch)
+  --pin <kind>=<value>            Pin target (file, folder, document, web_page, command, workflow, branch; inferred from --source when omitted)
   --source <kind>:<loc>           Source backing the note (code, script, command, external)
   --source-version <loc>=<ver>    Record source version string for <loc>
   --quote <text>                  Verbatim quote from source (repeatable)
+  --lines <line>|<start>-<end>    Read verbatim quote lines (1-indexed) from local source
   --section <heading>             Markdown section heading containing the quote (.md/.markdown)
   --evidence <level>              measured (default), reported, or inferred
   --owner <name>                  Note owner (default: self)
@@ -165,7 +166,7 @@ fn run_help(args: &[String]) -> CliResult<()> {
 pub(crate) fn print_subcommand_help(cmd: &str) -> CliResult<()> {
     let text = match cmd {
         "init" => "Usage: passdown init [--repo <dir>] [--data-dir <dir>]\n",
-        "keep" => "Usage: passdown keep --label <why|dont|how|map|handoff> --pin <kind>=<value> --source <kind>:<loc> (--body <text> | --body-file <path>) [--id <id>] [--quote <text>]... [--section <heading>] [--source-version <loc>=<ver>]... [--evidence measured|reported|inferred] [--owner <name>] [--author <name>] [--expires <YYYY-MM-DD>] [--last-worked-on <YYYY-MM-DD>] [--trigger-phrase <phrase>]... [--not-read <entry>]... [--replace-wrong] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n",
+        "keep" => "Usage: passdown keep --label <why|dont|how|map|handoff> --source <kind>:<loc> (--body <text> | --body-file <path>) [--pin <kind>=<value>]... [--id <id>] [--quote <text>... | --lines <line>|<start>-<end>] [--section <heading>] [--source-version <loc>=<ver>]... [--evidence measured|reported|inferred] [--owner <name>] [--author <name>] [--expires <YYYY-MM-DD>] [--last-worked-on <YYYY-MM-DD>] [--trigger-phrase <phrase>]... [--not-read <entry>]... [--replace-wrong] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n",
         "show" => "Usage: passdown show [--repo <dir> | --no-repo] [--notes-dir <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--now-unix <secs>] [--format framed|plain|json] [--audience self|team] [--blind-review] [--external-text <loc>=<path>]... [--external-version <loc>=<ver>]... [--] <note-path-or-id>\n",
         "search" => "Usage: passdown search [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--] \"<query>\"\n",
         "wrong" => "Usage: passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",

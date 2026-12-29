@@ -19,6 +19,7 @@ use passdown::secrets::{
 use passdown::section::{normalize_line_endings, sha256_hex};
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore, StoreError};
 use passdown::truth_check::{resolve_command_claim, MAX_SOURCE_BYTES};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -103,6 +104,7 @@ struct KeepArgs {
     sources: Vec<(SourceKind, String)>,
     source_versions: Vec<String>,
     quotes: Vec<String>,
+    lines: Option<(usize, usize)>,
     section: Option<String>,
     evidence: Evidence,
     owner: String,
@@ -129,12 +131,17 @@ pub(crate) fn run_keep(args: &[String]) -> CliResult<()> {
     let label = parsed
         .label
         .ok_or_else(|| usage_err("missing required --label <why|dont|how|map|handoff>"))?;
-    if parsed.pins.is_empty() {
-        return Err(usage_err("at least one --pin <kind>=<value> is required"));
-    }
     if parsed.sources.is_empty() {
         return Err(usage_err("at least one --source <kind>:<loc> is required"));
     }
+    if parsed.lines.is_some() && !parsed.quotes.is_empty() {
+        return Err(usage_err("cannot combine --lines and --quote"));
+    }
+    let pins = if parsed.pins.is_empty() {
+        infer_pins_from_sources(&parsed.sources)
+    } else {
+        parsed.pins.clone()
+    };
     let body = resolve_keep_body(&parsed)?;
     let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
     let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
@@ -159,7 +166,7 @@ pub(crate) fn run_keep(args: &[String]) -> CliResult<()> {
         parsed.allow_personal,
         &event_log,
     )?;
-    validate_cli_keep_inputs(label, &parsed.pins, &parsed.sources)?;
+    validate_cli_keep_inputs(label, &pins, &parsed.sources)?;
 
     let explicit_id = parsed
         .id
@@ -168,10 +175,22 @@ pub(crate) fn run_keep(args: &[String]) -> CliResult<()> {
         .transpose()
         .map_err(|err| usage_err(err.to_string()))?;
 
-    let sources = prepare_keep_sources(&repo.worktree_root, label, &parsed)?;
+    let (effective_quotes, preloaded_local) = resolve_keep_quotes(
+        &repo.worktree_root,
+        &parsed,
+        safe_raw_id.as_ref().map(NoteId::as_str),
+        &event_log,
+    )?;
+    let sources = prepare_keep_sources(
+        &repo.worktree_root,
+        label,
+        &parsed,
+        &effective_quotes,
+        preloaded_local.as_ref(),
+    )?;
     let id = match explicit_id {
         Some(explicit) => explicit,
-        None => generate_note_id(label, &body, &parsed.pins, &sources)?,
+        None => generate_note_id(label, &body, &pins, &sources)?,
     };
 
     let note = Note {
@@ -190,19 +209,34 @@ pub(crate) fn run_keep(args: &[String]) -> CliResult<()> {
             links: Vec::new(),
             trigger_phrases: parsed.trigger_phrases,
             not_read: parsed.not_read,
-            pinned_to: parsed.pins,
+            pinned_to: pins,
             sources,
         },
         body,
     };
 
     enforce_secret_policy(&note, parsed.allow_personal, &event_log)?;
+    persist_keep_note(
+        &note,
+        parsed.replace_wrong,
+        paths.notes_dir,
+        paths.state_dir,
+        &event_log,
+    )
+}
 
-    let store = NoteStore::new(paths.notes_dir, paths.state_dir);
-    let save_res = if parsed.replace_wrong {
-        store.replace_note(&note)
+fn persist_keep_note(
+    note: &Note,
+    replace_wrong: bool,
+    notes_dir: PathBuf,
+    state_dir: PathBuf,
+    event_log: &EventLog,
+) -> CliResult<()> {
+    let store = NoteStore::new(notes_dir, state_dir);
+    let save_res = if replace_wrong {
+        store.replace_note(note)
     } else {
-        store.save_note(&note)
+        store.save_note(note)
     };
     let saved_path = save_res.map_err(|err| match err {
         StoreError::CannotOverwriteWrong(note_id) => usage_err(format!(
@@ -212,20 +246,20 @@ pub(crate) fn run_keep(args: &[String]) -> CliResult<()> {
     })?;
 
     log_event_best_effort(
-        &event_log,
+        event_log,
         EventEntry {
             timestamp_unix: current_unix_secs(),
             kind: EventKind::Saved,
-            note_id: Some(id.as_str().to_owned()),
+            note_id: Some(note.header.id.as_str().to_owned()),
             agent: None,
             event: Some("keep".to_owned()),
-            detail: format!("saved {} note", label.as_str()),
+            detail: format!("saved {} note", note.header.label.as_str()),
         },
     );
 
     write_stdout(&format!(
         "Saved note {} to {}\n",
-        id.as_str(),
+        note.header.id.as_str(),
         saved_path.display()
     ))
 }
@@ -319,10 +353,108 @@ fn resolve_keep_body(parsed: &KeepArgs) -> CliResult<String> {
     Ok(clean.to_owned())
 }
 
+struct PreloadedLocalSource {
+    location: String,
+    normalized: String,
+    file_sha256: String,
+}
+
+fn infer_pins_from_sources(sources: &[(SourceKind, String)]) -> Vec<PinTarget> {
+    let mut seen = BTreeSet::new();
+    let mut inferred = Vec::with_capacity(sources.len());
+    for (kind, loc) in sources {
+        let pin_kind = match kind {
+            SourceKind::Code | SourceKind::Script => PinKind::File,
+            SourceKind::Command => PinKind::Command,
+            SourceKind::External => PinKind::Document,
+        };
+        if seen.insert((pin_kind, loc.trim())) {
+            inferred.push(PinTarget {
+                kind: pin_kind,
+                value: loc.clone(),
+            });
+        }
+    }
+    inferred
+}
+
+fn read_local_source_checked(repo_root: &Path, location: &str) -> CliResult<(String, String)> {
+    let resolved = resolve_repo_file_checked(repo_root, location)?;
+    let raw_text = read_text_file_bounded(&resolved, MAX_SOURCE_BYTES, "source file")?;
+    let normalized = normalize_line_endings(&raw_text);
+    let file_hash = sha256_hex(normalized.as_bytes());
+    Ok((normalized, file_hash))
+}
+
+fn resolve_keep_quotes(
+    repo_root: &Path,
+    parsed: &KeepArgs,
+    safe_raw_id: Option<&str>,
+    event_log: &EventLog,
+) -> CliResult<(Vec<String>, Option<PreloadedLocalSource>)> {
+    let Some((start, end)) = parsed.lines else {
+        return Ok((parsed.quotes.clone(), None));
+    };
+    let has_external = parsed
+        .sources
+        .iter()
+        .any(|(kind, _)| *kind == SourceKind::External);
+    let local_sources: Vec<&str> = parsed
+        .sources
+        .iter()
+        .filter(|(kind, _)| matches!(kind, SourceKind::Code | SourceKind::Script))
+        .map(|(_, loc)| loc.as_str())
+        .collect();
+    if !local_sources.is_empty() && has_external {
+        return Err(usage_err(NoteError::MixedSourceKinds.to_string()));
+    }
+    let [location] = local_sources.as_slice() else {
+        return Err(usage_err(if local_sources.is_empty() {
+            "--lines requires a local code: or script: --source"
+        } else {
+            "--lines cannot be used with multiple local code:/script: sources; use --quote to disambiguate"
+        }));
+    };
+    let (normalized, file_sha256) = read_local_source_checked(repo_root, location)?;
+    let extracted = extract_line_range(&normalized, location, start, end)?;
+    let findings = scan_text("quotes[0]", &extracted);
+    enforce_findings_policy(&findings, safe_raw_id, parsed.allow_personal, event_log)?;
+    Ok((
+        vec![extracted],
+        Some(PreloadedLocalSource {
+            location: (*location).to_owned(),
+            normalized,
+            file_sha256,
+        }),
+    ))
+}
+
+fn extract_line_range(
+    normalized: &str,
+    location: &str,
+    start: usize,
+    end: usize,
+) -> CliResult<String> {
+    let lines: Vec<&str> = normalized.lines().collect();
+    if start == 0 || end < start || end > lines.len() {
+        let display = sanitize_or_redact_secret("source", location, 160, "[redacted]");
+        return Err(usage_err(format!(
+            "--lines {start}-{end} is out of range for source {display} (file has {} lines)",
+            lines.len()
+        )));
+    }
+    let slice = lines
+        .get(start - 1..end)
+        .ok_or_else(|| usage_err(format!("--lines {start}-{end} is out of range")))?;
+    Ok(slice.join("\n"))
+}
+
 fn prepare_keep_sources(
     repo_root: &Path,
     label: Label,
     parsed: &KeepArgs,
+    quotes: &[String],
+    preloaded: Option<&PreloadedLocalSource>,
 ) -> CliResult<Vec<Source>> {
     let has_command = parsed
         .sources
@@ -336,13 +468,22 @@ fn prepare_keep_sources(
         parsed.git_tree_hash.as_deref(),
     )
     .map_err(usage_err)?;
-    build_keep_sources(repo_root, label, parsed, command_claim.as_ref())
+    build_keep_sources(
+        repo_root,
+        label,
+        parsed,
+        quotes,
+        preloaded,
+        command_claim.as_ref(),
+    )
 }
 
 fn build_keep_sources(
     repo_root: &Path,
     label: Label,
     parsed: &KeepArgs,
+    quotes: &[String],
+    preloaded: Option<&PreloadedLocalSource>,
     command_claim: Option<&CommandClaim>,
 ) -> CliResult<Vec<Source>> {
     let has_local = parsed
@@ -365,26 +506,28 @@ fn build_keep_sources(
     let has_non_command = has_local || has_external;
     let resolved_versions = resolve_source_versions(&parsed.sources, &parsed.source_versions)?;
     let mut built = Vec::with_capacity(parsed.sources.len());
-    let mut matched_quote_flags = vec![false; parsed.quotes.len()];
+    let mut matched_quote_flags = vec![false; quotes.len()];
 
     for (src_idx, (kind, location)) in parsed.sources.iter().enumerate() {
         let source_version = resolved_versions.get(src_idx).and_then(Clone::clone);
         match kind {
             SourceKind::Code | SourceKind::Script => {
+                let cached = preloaded.filter(|item| item.location == *location);
                 let source = build_local_source(
                     repo_root,
                     *kind,
                     location,
                     source_version,
                     parsed.section.as_deref(),
-                    &parsed.quotes,
+                    quotes,
+                    cached,
                     local_count > 1,
                     &mut matched_quote_flags,
                 )?;
                 built.push(source);
             }
             SourceKind::External => {
-                let source = build_external_source(location, source_version, &parsed.quotes)?;
+                let source = build_external_source(location, source_version, quotes)?;
                 matched_quote_flags.fill(true);
                 built.push(source);
             }
@@ -402,23 +545,23 @@ fn build_keep_sources(
                         NoteError::ExpiryRequiredForUnquotedHow.to_string(),
                     ));
                 }
-                let quotes = if has_non_command {
+                let cmd_quotes = if has_non_command {
                     Vec::new()
                 } else {
-                    for q in &parsed.quotes {
+                    for q in quotes {
                         if contains_self_output(q) {
                             return Err(usage_err(NoteError::SelfOutputEvidence.to_string()));
                         }
                     }
                     matched_quote_flags.fill(true);
-                    parsed.quotes.clone()
+                    quotes.to_vec()
                 };
                 built.push(Source {
                     kind: SourceKind::Command,
                     location: location.clone(),
                     version: None,
                     file_sha256: None,
-                    quotes,
+                    quotes: cmd_quotes,
                     section: None,
                     command_claim: command_claim.cloned(),
                 });
@@ -461,13 +604,17 @@ fn build_local_source(
     version: Option<String>,
     section_heading: Option<&str>,
     all_quotes: &[String],
+    preloaded: Option<&PreloadedLocalSource>,
     multi_local: bool,
     matched_quote_flags: &mut [bool],
 ) -> CliResult<Source> {
-    let resolved = resolve_repo_file_checked(repo_root, location)?;
-    let raw_text = read_text_file_bounded(&resolved, MAX_SOURCE_BYTES, "source file")?;
-    let normalized = normalize_line_endings(&raw_text);
-    let file_hash = sha256_hex(normalized.as_bytes());
+    let owned_loaded;
+    let (normalized, file_hash) = if let Some(item) = preloaded {
+        (item.normalized.as_str(), item.file_sha256.clone())
+    } else {
+        owned_loaded = read_local_source_checked(repo_root, location)?;
+        (owned_loaded.0.as_str(), owned_loaded.1)
+    };
 
     let mut selected_indices = Vec::new();
     let source_quotes: Vec<String> = if multi_local {
@@ -490,16 +637,15 @@ fn build_local_source(
         all_quotes.to_vec()
     };
 
-    let section =
-        validate_quotes_for_source(location, &normalized, section_heading, &source_quotes)
-            .map_err(|err| {
-                let mapped = if multi_local {
-                    remap_quote_not_found_index(err, &selected_indices)
-                } else {
-                    err
-                };
-                usage_err(mapped.to_string())
-            })?;
+    let section = validate_quotes_for_source(location, normalized, section_heading, &source_quotes)
+        .map_err(|err| {
+            let mapped = if multi_local {
+                remap_quote_not_found_index(err, &selected_indices)
+            } else {
+                err
+            };
+            usage_err(mapped.to_string())
+        })?;
 
     Ok(Source {
         kind,
@@ -654,6 +800,7 @@ fn parse_keep_args(args: &[String]) -> CliResult<Parsed<KeepArgs>> {
         sources: Vec::new(),
         source_versions: Vec::new(),
         quotes: Vec::new(),
+        lines: None,
         section: None,
         evidence: Evidence::Measured,
         owner: "self".to_owned(),
@@ -715,6 +862,14 @@ fn apply_keep_arg(
         "--quote" => parsed
             .quotes
             .push(next_arg_inline(args, index, inline, "--quote")?.to_owned()),
+        "--lines" => {
+            if parsed.lines.is_some() {
+                return Err(usage_err("cannot pass --lines more than once"));
+            }
+            parsed.lines = Some(parse_lines_arg(next_checked_arg_inline(
+                args, index, inline, "--lines", false,
+            )?)?);
+        }
         "--section" => {
             parsed.section = Some(next_arg_inline(args, index, inline, "--section")?.to_owned());
         }
@@ -824,6 +979,37 @@ fn apply_keep_option_arg(
         }
     }
     Ok(())
+}
+
+fn parse_lines_arg(raw: &str) -> CliResult<(usize, usize)> {
+    let invalid = || {
+        usage_err(format!(
+            "invalid --lines {:?}; expected <line> or <start>-<end> (1-indexed)",
+            sanitize_or_redact_secret("lines", raw, 80, "[redacted]")
+        ))
+    };
+    let (start_s, end_s) = match raw.split_once('-') {
+        Some((s, e)) => {
+            if e.contains('-') {
+                return Err(invalid());
+            }
+            (s, e)
+        }
+        None => (raw, raw),
+    };
+    if start_s.is_empty()
+        || end_s.is_empty()
+        || !start_s.bytes().all(|b| b.is_ascii_digit())
+        || !end_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let start = start_s.parse::<usize>().map_err(|_| invalid())?;
+    let end = end_s.parse::<usize>().map_err(|_| invalid())?;
+    if start == 0 || end == 0 || end < start {
+        return Err(invalid());
+    }
+    Ok((start, end))
 }
 
 fn parse_label_arg(raw: &str) -> CliResult<Label> {
