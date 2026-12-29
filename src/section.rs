@@ -61,22 +61,66 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
 /// code blocks. All other files are treated as a single section.
 #[must_use]
 pub fn split_sections(path_hint: &str, text: &str) -> Vec<Section> {
+    split_sections_with_lines(path_hint, text)
+        .into_iter()
+        .map(|(section, _)| section)
+        .collect()
+}
+
+/// Return the 1-based inclusive line range `(start_line, end_line)` for the
+/// section matching `heading` (or the single/preamble section when `None`).
+pub(crate) fn find_section_line_range(
+    path_hint: &str,
+    text: &str,
+    heading: Option<&str>,
+) -> Option<(usize, usize)> {
+    let entries = split_sections_with_lines(path_hint, text);
+    let idx = match heading {
+        Some(target) => {
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            entries
+                .iter()
+                .position(|(section, _)| section.heading.as_deref() == Some(trimmed))?
+        }
+        None => {
+            if entries.len() == 1 {
+                0
+            } else {
+                entries
+                    .iter()
+                    .position(|(section, _)| section.heading.is_none())?
+            }
+        }
+    };
+    entries.get(idx).map(|(_, range)| *range)
+}
+
+fn split_sections_with_lines(path_hint: &str, text: &str) -> Vec<(Section, (usize, usize))> {
     let normalized = normalize_line_endings(text);
+    let total_lines = normalized.lines().count();
     if !is_markdown_path(path_hint) {
         let sha256 = sha256_hex(normalized.as_bytes());
-        return vec![Section {
-            heading: None,
-            content: normalized,
-            sha256,
-        }];
+        return vec![(
+            Section {
+                heading: None,
+                content: normalized,
+                sha256,
+            },
+            (1, total_lines.max(1)),
+        )];
     }
 
-    let mut sections: Vec<Section> = Vec::new();
+    let mut sections: Vec<(Section, (usize, usize))> = Vec::new();
     let mut current_heading: Option<String> = None;
+    let mut current_start_line = 1usize;
     let mut current_lines: Vec<&str> = Vec::new();
     let mut fence: Option<(u8, usize)> = None;
 
-    for line in normalized.split('\n') {
+    for (idx, line) in normalized.split('\n').enumerate() {
+        let line_no = idx + 1;
         if let Some((fence_byte, fence_len)) = fence {
             if is_closing_fence(line, fence_byte, fence_len) {
                 fence = None;
@@ -92,23 +136,39 @@ pub fn split_sections(path_hint: &str, text: &str) -> Vec<Section> {
         }
 
         if let Some(heading_text) = parse_atx_heading(line) {
-            flush_section(&mut sections, current_heading.take(), &mut current_lines);
+            flush_section_with_lines(
+                &mut sections,
+                current_heading.take(),
+                current_start_line,
+                &mut current_lines,
+                total_lines,
+            );
             current_heading = Some(heading_text.to_owned());
+            current_start_line = line_no;
             current_lines.push(line);
         } else {
             current_lines.push(line);
         }
     }
 
-    flush_section(&mut sections, current_heading, &mut current_lines);
+    flush_section_with_lines(
+        &mut sections,
+        current_heading,
+        current_start_line,
+        &mut current_lines,
+        total_lines,
+    );
 
     if sections.is_empty() {
         let sha256 = sha256_hex(normalized.as_bytes());
-        return vec![Section {
-            heading: None,
-            content: normalized,
-            sha256,
-        }];
+        return vec![(
+            Section {
+                heading: None,
+                content: normalized,
+                sha256,
+            },
+            (1, total_lines.max(1)),
+        )];
     }
 
     sections
@@ -168,20 +228,33 @@ pub fn is_markdown_path(path_hint: &str) -> bool {
         .is_some_and(|ext| ext == "md" || ext == "markdown")
 }
 
-fn flush_section(sections: &mut Vec<Section>, heading: Option<String>, lines: &mut Vec<&str>) {
+fn flush_section_with_lines(
+    sections: &mut Vec<(Section, (usize, usize))>,
+    heading: Option<String>,
+    start_line: usize,
+    lines: &mut Vec<&str>,
+    total_lines: usize,
+) {
     if heading.is_none() && lines.iter().all(|line| line.trim().is_empty()) {
         lines.clear();
         return;
     }
+    let raw_len = lines.len();
+    let end_line = start_line
+        .saturating_add(raw_len.saturating_sub(1))
+        .min(total_lines.max(start_line));
     let joined = lines.join("\n");
     let content = joined.trim_end_matches('\n').to_owned();
     let sha256 = sha256_hex(content.as_bytes());
     lines.clear();
-    sections.push(Section {
-        heading,
-        content,
-        sha256,
-    });
+    sections.push((
+        Section {
+            heading,
+            content,
+            sha256,
+        },
+        (start_line, end_line),
+    ));
 }
 
 fn strip_up_to_three_spaces(line: &str) -> Option<&str> {

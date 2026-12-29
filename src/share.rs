@@ -9,26 +9,37 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::handover::{pin_kind_str, status_str};
+use crate::hooks::quote_shell_arg;
 use crate::note::{
-    parse_note, serialize_note, CalendarDate, Note, NoteId, Sharing, SourceKind, Status,
-    MAX_NOTE_BYTES,
+    parse_note, serialize_note, CalendarDate, Evidence, Note, NoteId, Sharing, Source, SourceKind,
+    Status, MAX_NOTE_BYTES,
 };
 use crate::project::{
     discover_repo, load_project_config, normalize_lexically, save_project_config, ProjectPaths,
     RepoInfo,
 };
 use crate::render::collect_attention_notices;
-use crate::sanitize::sanitize_single_line_capped;
+use crate::sanitize::{push_unique, sanitize_single_line_capped, sanitize_text};
 use crate::secrets::{
-    format_findings_summary, redact_if_secret, sanitize_or_redact_secret, scan_note, Finding,
-    Severity,
+    format_findings_summary, redact_if_secret, sanitize_or_redact_secret, scan_note, scan_text,
+    Finding, Severity,
 };
-use crate::section::sha256_hex;
+use crate::section::{
+    find_section_line_range, is_markdown_path, normalize_line_endings, sha256_hex,
+};
 use crate::store::{write_atomic, CorruptNote, ProjectLock};
-use crate::truth_check::{check_note, is_only_offline_external, Audience, CheckOptions, Verdict};
+use crate::truth_check::{
+    check_note, is_only_offline_external, read_bounded_utf8, resolve_repo_file_checked, Audience,
+    CheckOptions, SourceState, Verdict, MAX_SOURCES_PER_NOTE,
+};
 
 const REVIEW_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_SYMLINK_HOPS: usize = 40;
+const MAX_RECORDED_QUOTE_BYTES: usize = 400;
+const MAX_SNIPPET_BYTES: usize = 1600;
+const MAX_SNIPPET_LINES: usize = 20;
+const OVERLAP_WINDOW_LINES: usize = 12;
 
 /// Destination category for a shared note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -67,6 +78,46 @@ pub struct AttentionItem {
     pub verdict: String,
     pub reasons: Vec<String>,
     pub pointers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverify_command: Option<String>,
+}
+
+/// Sanitized, line-bounded excerpt from a current local source file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CurrentSourceSnippet {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub text: String,
+}
+
+/// Per-source diagnostic details emitted by `passdown reverify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReverifySourceDetail {
+    pub kind: String,
+    pub location: String,
+    pub state: String,
+    pub detail: String,
+    pub recorded_section: Option<String>,
+    pub recorded_quotes: Vec<String>,
+    pub current_snippet: Option<CurrentSourceSnippet>,
+    pub snippet_notice: Option<String>,
+}
+
+/// Read-only refresh report produced by [`build_reverify_report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReverifyReport {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub sharing: String,
+    pub verdict: String,
+    pub needs_refresh: bool,
+    pub command_ready: bool,
+    pub notices: Vec<String>,
+    pub sources: Vec<ReverifySourceDetail>,
+    pub suggested_command: Option<String>,
+    pub follow_up: Option<String>,
 }
 
 /// Corrupt note file entry included in review output.
@@ -199,6 +250,7 @@ pub fn build_review_report(
                 verdict: outcome.verdict.as_str().to_owned(),
                 reasons: vec!["blocked: secret detected; fields hidden".to_owned()],
                 pointers: Vec::new(),
+                reverify_command: None,
             });
             continue;
         }
@@ -219,6 +271,7 @@ pub fn build_review_report(
                 verdict: outcome.verdict.as_str().to_owned(),
                 reasons,
                 pointers,
+                reverify_command: Some(format!("passdown reverify {}", note.header.id.as_str())),
             });
             continue;
         }
@@ -241,6 +294,7 @@ pub fn build_review_report(
                 verdict: outcome.verdict.as_str().to_owned(),
                 reasons,
                 pointers,
+                reverify_command: Some(format!("passdown reverify {}", note.header.id.as_str())),
             });
             continue;
         }
@@ -278,6 +332,820 @@ pub fn build_review_report(
         dismissed_count,
         corrupt_count: corrupt_files.len(),
         corrupt_files,
+    }
+}
+
+/// Build a read-only refresh report showing why `note` needs updating,
+/// current local source context, and a shell-quoted `passdown keep` command.
+///
+/// Never writes to disk and fails closed when secrets appear in the note or in
+/// an extracted current file snippet.
+#[must_use]
+pub fn build_reverify_report(note: &Note, repo_root: &Path, today: CalendarDate) -> ReverifyReport {
+    let outcome = check_note(
+        note,
+        &CheckOptions {
+            repo_root: Some(repo_root),
+            today,
+            audience: Audience::SelfAuthor,
+            blind_review: false,
+            external_snapshots: &[],
+        },
+    );
+    let label = note.header.label.as_str().to_owned();
+    let status = status_str(note.header.status).to_owned();
+    let sharing = sharing_str(note.header.sharing).to_owned();
+    let verdict = outcome.verdict.as_str().to_owned();
+
+    let scan_report = scan_note(note);
+    if scan_report.has_secrets() {
+        return ReverifyReport {
+            id: redact_if_secret("id", note.header.id.as_str()),
+            label,
+            status,
+            sharing,
+            verdict,
+            needs_refresh: true,
+            command_ready: false,
+            notices: vec!["blocked: secret detected; fields hidden".to_owned()],
+            sources: Vec::new(),
+            suggested_command: None,
+            follow_up: None,
+        };
+    }
+    let has_personal_details = scan_report.has_personal_details();
+
+    if note.header.status == Status::Withdrawn {
+        return ReverifyReport {
+            id: note.header.id.as_str().to_owned(),
+            label,
+            status,
+            sharing,
+            verdict,
+            needs_refresh: false,
+            command_ready: false,
+            notices: vec![
+                "withdrawn notes are permanently tombstoned and cannot be refreshed".to_owned(),
+            ],
+            sources: Vec::new(),
+            suggested_command: None,
+            follow_up: None,
+        };
+    }
+
+    let needs_refresh = note.header.status == Status::Wrong
+        || outcome.has_failed_command_claim()
+        || (!is_only_offline_external(note, &outcome)
+            && matches!(
+                outcome.verdict,
+                Verdict::PointersOnly { .. } | Verdict::FileChangedSince { .. }
+            ));
+
+    let mut notices = collect_reverify_notices(note, &outcome);
+    let analyses: Vec<SourceAnalysis> = note
+        .header
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(idx, source)| {
+            analyze_reverify_source(source, outcome.source_checks.get(idx), repo_root)
+        })
+        .collect();
+
+    let (suggested_command, command_ready, follow_up) = if needs_refresh {
+        finalize_reverify_command(note, &analyses, today, has_personal_details, &mut notices)
+    } else {
+        (None, false, None)
+    };
+
+    ReverifyReport {
+        id: note.header.id.as_str().to_owned(),
+        label,
+        status,
+        sharing,
+        verdict,
+        needs_refresh,
+        command_ready,
+        notices,
+        sources: analyses.into_iter().map(|a| a.detail).collect(),
+        suggested_command,
+        follow_up,
+    }
+}
+
+fn finalize_reverify_command(
+    note: &Note,
+    analyses: &[SourceAnalysis],
+    today: CalendarDate,
+    has_personal_details: bool,
+    notices: &mut Vec<String>,
+) -> (Option<String>, bool, Option<String>) {
+    let (cmd, mut ready) = build_suggested_command(note, analyses, today);
+    let follow = (note.header.sharing == Sharing::Team).then(|| {
+        format!(
+            "After refreshing the private note, update the team copy with: passdown share {}",
+            note.header.id.as_str()
+        )
+    });
+    if note.header.status == Status::Wrong {
+        ready = false;
+        notices.push(
+            "note is marked wrong; review and replace the body before running the suggested command"
+                .to_owned(),
+        );
+    }
+    if has_personal_details {
+        ready = false;
+        notices.push(
+            "note contains personal details; review and pass --allow-personal explicitly when refreshing with passdown keep"
+                .to_owned(),
+        );
+    }
+    if sanitize_text(&cmd) == cmd {
+        (Some(cmd), ready, follow)
+    } else {
+        notices.push(
+            "suggested command omitted because note text contains control characters or escape sequences"
+                .to_owned(),
+        );
+        (None, false, follow)
+    }
+}
+
+const fn sharing_str(sharing: Sharing) -> &'static str {
+    match sharing {
+        Sharing::Private => "private",
+        Sharing::Team => "team",
+        Sharing::Restricted => "restricted",
+    }
+}
+
+const fn source_kind_str(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Code => "code",
+        SourceKind::Script => "script",
+        SourceKind::Command => "command",
+        SourceKind::External => "external",
+    }
+}
+
+fn collect_reverify_notices(
+    note: &Note,
+    outcome: &crate::truth_check::CheckOutcome,
+) -> Vec<String> {
+    if note.header.status == Status::Wrong {
+        let mut notices = vec!["marked as wrong".to_owned()];
+        if let Some(reason) = &note.header.status_reason {
+            notices.push(sanitize_single_line_capped(reason, 240));
+        }
+        return notices;
+    }
+    collect_attention_notices(outcome)
+        .into_iter()
+        .map(|n| sanitize_single_line_capped(&n, 240))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteMatch {
+    None,
+    AllVerbatim,
+    ExactWholeLines(usize, usize),
+    ExactSubstring,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalSourceStatus {
+    Ready,
+    SecretSnippet,
+    NeedsManualRecheck,
+}
+
+struct SourceAnalysis {
+    detail: ReverifySourceDetail,
+    is_local: bool,
+    quote_match: QuoteMatch,
+    snippet_range: Option<(usize, usize)>,
+    section_found: Option<bool>,
+    local_status: LocalSourceStatus,
+}
+
+fn analyze_reverify_source(
+    source: &Source,
+    source_check: Option<&crate::truth_check::SourceCheck>,
+    repo_root: &Path,
+) -> SourceAnalysis {
+    let (state, detail_text) = match source_check {
+        Some(sc) => match &sc.state {
+            SourceState::Unchanged => ("unchanged", "matches recorded quote and hash".to_owned()),
+            SourceState::FileChangedSectionIntact { warning } => (
+                "file_changed_section_intact",
+                sanitize_single_line_capped(warning, 240),
+            ),
+            SourceState::Changed { reason } => {
+                ("changed", sanitize_single_line_capped(reason, 240))
+            }
+            SourceState::Unknown { reason } => {
+                ("unknown", sanitize_single_line_capped(reason, 240))
+            }
+            SourceState::UncheckedCommand => (
+                "unchecked_command",
+                "command source (not verified automatically)".to_owned(),
+            ),
+            SourceState::VerifiedCommand { exit_code } => (
+                "verified_command",
+                format!("command claim verified on current git tree (exit_code={exit_code})"),
+            ),
+        },
+        None => match source.kind {
+            SourceKind::Command if source.command_claim.is_none() => (
+                "unchecked_command",
+                "command source (not verified automatically)".to_owned(),
+            ),
+            SourceKind::External => (
+                "unknown",
+                "outside source cannot be checked offline".to_owned(),
+            ),
+            SourceKind::Code | SourceKind::Script | SourceKind::Command => (
+                "unchecked",
+                "not checked (note precondition short-circuit)".to_owned(),
+            ),
+        },
+    };
+
+    let recorded_section = source
+        .section
+        .as_ref()
+        .and_then(|s| s.heading.as_deref())
+        .map(|h| sanitize_single_line_capped(h, 200));
+    let recorded_quotes: Vec<String> = source
+        .quotes
+        .iter()
+        .map(|q| truncate_utf8_bytes(&sanitize_text(q), MAX_RECORDED_QUOTE_BYTES))
+        .collect();
+    let is_local = matches!(source.kind, SourceKind::Code | SourceKind::Script);
+
+    let mut analysis = SourceAnalysis {
+        detail: ReverifySourceDetail {
+            kind: source_kind_str(source.kind).to_owned(),
+            location: sanitize_single_line_capped(&source.location, 240),
+            state: state.to_owned(),
+            detail: detail_text,
+            recorded_section,
+            recorded_quotes,
+            current_snippet: None,
+            snippet_notice: None,
+        },
+        is_local,
+        quote_match: QuoteMatch::None,
+        snippet_range: None,
+        section_found: None,
+        local_status: if is_local {
+            LocalSourceStatus::Ready
+        } else {
+            LocalSourceStatus::NeedsManualRecheck
+        },
+    };
+
+    if is_local {
+        populate_local_source_analysis(source, repo_root, &mut analysis);
+    }
+    analysis
+}
+
+fn populate_local_source_analysis(
+    source: &Source,
+    repo_root: &Path,
+    analysis: &mut SourceAnalysis,
+) {
+    let resolved = match resolve_repo_file_checked(repo_root, &source.location) {
+        Ok(path) => path,
+        Err(reason) => {
+            analysis.detail.snippet_notice = Some(format!(
+                "current file snippet unavailable ({})",
+                sanitize_single_line_capped(&reason, 160)
+            ));
+            analysis.local_status = LocalSourceStatus::NeedsManualRecheck;
+            return;
+        }
+    };
+    let raw_text = match read_bounded_utf8(&resolved) {
+        Ok(text) => text,
+        Err(reason) => {
+            analysis.detail.snippet_notice = Some(format!(
+                "current file snippet unavailable ({})",
+                sanitize_single_line_capped(&reason, 160)
+            ));
+            analysis.local_status = LocalSourceStatus::NeedsManualRecheck;
+            return;
+        }
+    };
+
+    let normalized = normalize_line_endings(&raw_text);
+    if scan_text("current_source", &raw_text)
+        .iter()
+        .any(|f| f.severity == Severity::Secret)
+    {
+        analysis.detail.snippet_notice =
+            Some("current file snippet hidden (secret detected in source file)".to_owned());
+        analysis.local_status = LocalSourceStatus::SecretSnippet;
+        return;
+    }
+    let lines: Vec<&str> = normalized.lines().collect();
+    if lines.is_empty() {
+        analysis.detail.snippet_notice = Some("current file is empty".to_owned());
+        analysis.local_status = LocalSourceStatus::NeedsManualRecheck;
+        return;
+    }
+
+    let section_scope = match source.section.as_ref() {
+        Some(sec) => {
+            match find_section_line_range(&source.location, &normalized, sec.heading.as_deref()) {
+                Some((start, end)) => SectionScope::Found(start, end),
+                None => SectionScope::Missing,
+            }
+        }
+        None => SectionScope::None,
+    };
+    if source.section.as_ref().is_some_and(|s| s.heading.is_some()) {
+        analysis.section_found = Some(matches!(section_scope, SectionScope::Found(_, _)));
+    }
+
+    let search_range = match section_scope {
+        SectionScope::Found(start, end) => Some((start, end)),
+        SectionScope::Missing => None,
+        SectionScope::None => Some((1, lines.len())),
+    };
+
+    let (quote_match, (win_start, win_end, scan_end)) = select_source_window(
+        &lines,
+        normalized.ends_with('\n'),
+        search_range,
+        section_scope,
+        &source.quotes,
+    );
+    analysis.quote_match = quote_match;
+    analysis.snippet_range = Some((win_start, win_end));
+
+    let (snippet, notice, has_secret) =
+        build_snippet_from_range(&lines, win_start, win_end, scan_end);
+    analysis.detail.current_snippet = snippet;
+    analysis.detail.snippet_notice = notice;
+    if has_secret {
+        analysis.local_status = LocalSourceStatus::SecretSnippet;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SectionScope {
+    None,
+    Missing,
+    Found(usize, usize),
+}
+
+fn select_source_window(
+    lines: &[&str],
+    file_ends_with_nl: bool,
+    search_range: Option<(usize, usize)>,
+    section_scope: SectionScope,
+    quotes: &[String],
+) -> (QuoteMatch, (usize, usize, usize)) {
+    let total = lines.len();
+    if let Some((base_line, end_bound)) = search_range {
+        let bounded_end = end_bound.min(total);
+        if let Some(region_slice) = lines.get(base_line.saturating_sub(1)..bounded_end) {
+            let region_has_trailing_nl = bounded_end < total || file_ends_with_nl;
+            let region_text = region_slice.join("\n");
+            // Priority 1: exact verbatim match for a single recorded quote inside the active region,
+            // preferring full-line matches before mid-line substrings.
+            if let [single] = quotes {
+                let norm_quote = normalize_line_endings(single);
+                if !norm_quote.is_empty() {
+                    if let Some((q_match, start_line, end_line)) = find_single_quote_match(
+                        region_slice,
+                        &region_text,
+                        base_line,
+                        total,
+                        region_has_trailing_nl,
+                        &norm_quote,
+                    ) {
+                        let disp_end = end_line.min(start_line + MAX_SNIPPET_LINES - 1);
+                        return (q_match, (start_line, disp_end, end_line));
+                    }
+                }
+            } else if !quotes.is_empty() {
+                let haystack = if region_has_trailing_nl {
+                    format!("{region_text}\n")
+                } else {
+                    region_text
+                };
+                if quotes
+                    .iter()
+                    .all(|q| !q.is_empty() && haystack.contains(&normalize_line_endings(q)))
+                {
+                    let disp_end = bounded_end.min(base_line + MAX_SNIPPET_LINES - 1);
+                    return (QuoteMatch::AllVerbatim, (base_line, disp_end, disp_end));
+                }
+            }
+        }
+    }
+
+    // Priority 2: recorded section still exists; show up to 20 lines from its heading.
+    if let SectionScope::Found(sec_start, sec_end) = section_scope {
+        let clamped_start = sec_start.min(total).max(1);
+        let disp_end = sec_end
+            .min(total)
+            .min(clamped_start + MAX_SNIPPET_LINES - 1);
+        return (QuoteMatch::None, (clamped_start, disp_end, disp_end));
+    }
+
+    // Priority 3: deterministic line-window token overlap with first recorded quote.
+    if let Some(first_quote) = quotes.first() {
+        if let Some((start, end)) = find_best_overlap_window(lines, first_quote) {
+            return (QuoteMatch::None, (start, end, end));
+        }
+    }
+    let fallback_end = total.min(MAX_SNIPPET_LINES);
+    (QuoteMatch::None, (1, fallback_end, fallback_end))
+}
+
+fn find_single_quote_match(
+    region_slice: &[&str],
+    region_text: &str,
+    base_line: usize,
+    total_lines: usize,
+    region_has_trailing_nl: bool,
+    norm_quote: &str,
+) -> Option<(QuoteMatch, usize, usize)> {
+    let has_trailing_nl = norm_quote.ends_with('\n');
+    let effective = norm_quote.strip_suffix('\n').unwrap_or(norm_quote);
+    if !effective.is_empty() {
+        let quote_lines: Vec<&str> = effective.split('\n').collect();
+        for (offset, window) in region_slice.windows(quote_lines.len()).enumerate() {
+            if window == quote_lines.as_slice() {
+                let start_line = base_line + offset;
+                let end_line = start_line + quote_lines.len() - 1;
+                if has_trailing_nl && !(end_line < total_lines || region_has_trailing_nl) {
+                    continue;
+                }
+                return Some((
+                    QuoteMatch::ExactWholeLines(start_line, end_line),
+                    start_line,
+                    end_line,
+                ));
+            }
+        }
+    }
+
+    let haystack = if region_has_trailing_nl {
+        format!("{region_text}\n")
+    } else {
+        region_text.to_owned()
+    };
+    let byte_pos = haystack.find(norm_quote)?;
+    let prefix = haystack.get(..byte_pos).unwrap_or_default();
+    let start_line = base_line + prefix.bytes().filter(|&b| b == b'\n').count();
+    let end_line =
+        (start_line + effective.bytes().filter(|&b| b == b'\n').count()).min(total_lines);
+    Some((QuoteMatch::ExactSubstring, start_line, end_line))
+}
+
+fn find_best_overlap_window(lines: &[&str], quote: &str) -> Option<(usize, usize)> {
+    let total = lines.len();
+    if total == 0 {
+        return None;
+    }
+    let quote_tokens: BTreeSet<String> = tokenize_overlap_words(quote).collect();
+    if quote_tokens.is_empty() {
+        return None;
+    }
+    let mut scores = Vec::with_capacity(total);
+    for line in lines {
+        let mut seen_on_line = BTreeSet::new();
+        for tok in tokenize_overlap_words(line) {
+            if quote_tokens.contains(&tok) {
+                seen_on_line.insert(tok);
+            }
+        }
+        scores.push(seen_on_line.len());
+    }
+
+    let win = total.min(OVERLAP_WINDOW_LINES);
+    let mut window_sum: usize = scores.iter().take(win).sum();
+    let mut best_score = window_sum;
+    let mut best_start = 0usize;
+    for start in 1..=(total - win) {
+        window_sum = window_sum
+            .saturating_sub(scores.get(start - 1).copied().unwrap_or(0))
+            .saturating_add(scores.get(start + win - 1).copied().unwrap_or(0));
+        if window_sum > best_score {
+            best_score = window_sum;
+            best_start = start;
+        }
+    }
+    if best_score == 0 {
+        return None;
+    }
+    Some((best_start + 1, best_start + win))
+}
+
+fn tokenize_overlap_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| tok.len() >= 2)
+        .map(str::to_ascii_lowercase)
+}
+
+fn build_snippet_from_range(
+    lines: &[&str],
+    start_line: usize,
+    disp_end_line: usize,
+    scan_end_line: usize,
+) -> (Option<CurrentSourceSnippet>, Option<String>, bool) {
+    let scan_slice = lines
+        .get(start_line.saturating_sub(1)..scan_end_line.min(lines.len()))
+        .unwrap_or_default();
+    let full_raw = scan_slice.join("\n");
+    if scan_text("current_snippet", &full_raw)
+        .iter()
+        .any(|f| f.severity == Severity::Secret)
+    {
+        return (
+            None,
+            Some("current file snippet hidden (secret detected)".to_owned()),
+            true,
+        );
+    }
+
+    let disp_slice = lines
+        .get(start_line.saturating_sub(1)..disp_end_line.min(lines.len()))
+        .unwrap_or_default();
+    let mut kept = Vec::new();
+    let mut used_bytes = 0usize;
+    for (idx, line) in disp_slice.iter().enumerate() {
+        let sep = usize::from(idx > 0);
+        let candidate_bytes = used_bytes.saturating_add(sep).saturating_add(line.len());
+        if idx == 0 && candidate_bytes > MAX_SNIPPET_BYTES {
+            kept.push(truncate_utf8_bytes(line, MAX_SNIPPET_BYTES));
+            break;
+        }
+        if candidate_bytes > MAX_SNIPPET_BYTES {
+            break;
+        }
+        kept.push((*line).to_owned());
+        used_bytes = candidate_bytes;
+    }
+
+    let actual_end = start_line.saturating_add(kept.len().saturating_sub(1));
+    let clean = sanitize_text(&kept.join("\n"));
+    if scan_text("current_snippet", &clean)
+        .iter()
+        .any(|f| f.severity == Severity::Secret)
+    {
+        return (
+            None,
+            Some("current file snippet hidden (secret detected)".to_owned()),
+            true,
+        );
+    }
+
+    (
+        Some(CurrentSourceSnippet {
+            start_line,
+            end_line: actual_end,
+            total_lines: lines.len(),
+            text: clean,
+        }),
+        None,
+        false,
+    )
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    text.get(..end).unwrap_or_default().to_owned()
+}
+
+fn build_suggested_command(
+    note: &Note,
+    analyses: &[SourceAnalysis],
+    today: CalendarDate,
+) -> (String, bool) {
+    let header = &note.header;
+    let mut parts = vec![
+        "passdown".to_owned(),
+        "keep".to_owned(),
+        "--id".to_owned(),
+        quote_shell_arg(header.id.as_str()),
+        "--label".to_owned(),
+        header.label.as_str().to_owned(),
+    ];
+
+    for pin in &header.pinned_to {
+        parts.push("--pin".to_owned());
+        parts.push(quote_shell_arg(&format!(
+            "{}={}",
+            pin_kind_str(pin.kind),
+            pin.value
+        )));
+    }
+    for source in &header.sources {
+        parts.push("--source".to_owned());
+        parts.push(quote_shell_arg(&format!(
+            "{}:{}",
+            source_kind_str(source.kind),
+            source.location
+        )));
+        if let Some(ver) = &source.version {
+            parts.push("--source-version".to_owned());
+            parts.push(quote_shell_arg(&format!("{}={ver}", source.location)));
+        }
+    }
+
+    if let Some(heading) = header
+        .sources
+        .iter()
+        .find_map(|s| s.section.as_ref().and_then(|sec| sec.heading.as_deref()))
+    {
+        if header.sources.iter().any(|s| is_markdown_path(&s.location)) {
+            parts.push("--section".to_owned());
+            parts.push(quote_shell_arg(heading));
+        }
+    }
+
+    let local_indices: Vec<usize> = analyses
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, a)| a.is_local.then_some(idx))
+        .collect();
+    let has_external = has_external_source(note);
+    let has_any_command = header.sources.iter().any(|s| s.kind == SourceKind::Command);
+    let mut quote_ready = append_quote_or_line_flags(
+        &mut parts,
+        &header.sources,
+        analyses,
+        &local_indices,
+        has_external,
+    );
+
+    if let Some(claim) = header.sources.iter().find_map(|s| s.command_claim.as_ref()) {
+        parts.push("--exit-code".to_owned());
+        parts.push(claim.exit_code.to_string());
+        quote_ready = false;
+    }
+
+    let is_expired = append_command_metadata(&mut parts, note, today);
+
+    let any_section_missing = analyses.iter().any(|a| a.section_found == Some(false));
+    let any_local_issue = analyses
+        .iter()
+        .filter(|a| a.is_local)
+        .any(|a| a.local_status != LocalSourceStatus::Ready);
+    let command_ready = quote_ready
+        && !is_expired
+        && !has_any_command
+        && !has_external
+        && !any_section_missing
+        && !any_local_issue
+        && header.sources.len() <= MAX_SOURCES_PER_NOTE;
+    (parts.join(" "), command_ready)
+}
+
+fn append_command_metadata(parts: &mut Vec<String>, note: &Note, today: CalendarDate) -> bool {
+    let header = &note.header;
+    if header.evidence != Evidence::Measured {
+        parts.push("--evidence".to_owned());
+        parts.push(header.evidence.as_str().to_owned());
+    }
+    if header.owner != "self" {
+        parts.push("--owner".to_owned());
+        parts.push(quote_shell_arg(&header.owner));
+    }
+    if header.author != "agent" {
+        parts.push("--author".to_owned());
+        parts.push(quote_shell_arg(&header.author));
+    }
+    if let Some(last_worked_on) = header.last_worked_on {
+        parts.push("--last-worked-on".to_owned());
+        parts.push(last_worked_on.to_string());
+    }
+    let mut is_expired = false;
+    if let Some(expires) = header.expires {
+        parts.push("--expires".to_owned());
+        parts.push(expires.to_string());
+        if expires < today {
+            is_expired = true;
+        }
+    }
+    for phrase in &header.trigger_phrases {
+        parts.push("--trigger-phrase".to_owned());
+        parts.push(quote_shell_arg(phrase));
+    }
+    for entry in &header.not_read {
+        parts.push("--not-read".to_owned());
+        parts.push(quote_shell_arg(entry));
+    }
+    if header.status == Status::Wrong {
+        parts.push("--replace-wrong".to_owned());
+    }
+    parts.push("--body".to_owned());
+    parts.push(quote_shell_arg(&normalize_line_endings(&note.body)));
+    is_expired
+}
+
+fn append_quote_or_line_flags(
+    parts: &mut Vec<String>,
+    sources: &[Source],
+    analyses: &[SourceAnalysis],
+    local_indices: &[usize],
+    has_external: bool,
+) -> bool {
+    if let ([local_idx], false) = (local_indices, has_external) {
+        let Some(source) = sources.get(*local_idx) else {
+            return false;
+        };
+        let Some(item) = analyses.get(*local_idx) else {
+            return false;
+        };
+        match item.quote_match {
+            QuoteMatch::ExactWholeLines(start, end) => {
+                parts.push("--lines".to_owned());
+                parts.push(format!("{start}-{end}"));
+                true
+            }
+            QuoteMatch::ExactSubstring => {
+                if let Some(q) = source.quotes.first() {
+                    parts.push("--quote".to_owned());
+                    parts.push(quote_shell_arg(&normalize_line_endings(q)));
+                    true
+                } else {
+                    parts.push("--lines".to_owned());
+                    parts.push("<START>-<END>".to_owned());
+                    false
+                }
+            }
+            QuoteMatch::AllVerbatim => {
+                for q in &source.quotes {
+                    parts.push("--quote".to_owned());
+                    parts.push(quote_shell_arg(&normalize_line_endings(q)));
+                }
+                true
+            }
+            QuoteMatch::None if source.quotes.len() > 1 => {
+                for q in &source.quotes {
+                    parts.push("--quote".to_owned());
+                    parts.push(quote_shell_arg(&normalize_line_endings(q)));
+                }
+                false
+            }
+            QuoteMatch::None => {
+                parts.push("--lines".to_owned());
+                if let Some((start, end)) = item.snippet_range {
+                    parts.push(format!("{start}-{end}"));
+                } else {
+                    parts.push("<START>-<END>".to_owned());
+                }
+                false
+            }
+        }
+    } else if !local_indices.is_empty() || has_external {
+        let mut emitted = Vec::new();
+        for source in sources.iter().filter(|s| s.kind != SourceKind::Command) {
+            for q in &source.quotes {
+                push_unique(&mut emitted, normalize_line_endings(q));
+            }
+        }
+        for q in &emitted {
+            parts.push("--quote".to_owned());
+            parts.push(quote_shell_arg(q));
+        }
+        !has_external
+            && analyses.iter().filter(|a| a.is_local).all(|a| {
+                a.local_status == LocalSourceStatus::Ready
+                    && matches!(
+                        a.quote_match,
+                        QuoteMatch::ExactWholeLines(_, _)
+                            | QuoteMatch::ExactSubstring
+                            | QuoteMatch::AllVerbatim
+                    )
+            })
+    } else {
+        for source in sources {
+            for q in &source.quotes {
+                parts.push("--quote".to_owned());
+                parts.push(quote_shell_arg(&normalize_line_endings(q)));
+            }
+        }
+        false
     }
 }
 

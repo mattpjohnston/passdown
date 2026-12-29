@@ -1119,7 +1119,7 @@ fn digest_mismatch_err(given: &str) -> HandoverError {
     HandoverError::DigestMismatch { got }
 }
 
-const fn status_str(status: Status) -> &'static str {
+pub(crate) const fn status_str(status: Status) -> &'static str {
     match status {
         Status::Active => "active",
         Status::Wrong => "wrong",
@@ -1539,7 +1539,7 @@ fn format_index_block(
     Some(lines.join("\n"))
 }
 
-const fn pin_kind_str(kind: PinKind) -> &'static str {
+pub(crate) const fn pin_kind_str(kind: PinKind) -> &'static str {
     match kind {
         PinKind::File => "file",
         PinKind::Folder => "folder",

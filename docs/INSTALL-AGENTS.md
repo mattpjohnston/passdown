@@ -93,6 +93,7 @@ Pass `--data-dir <dir>` when using a custom data directory. See `integrations/sk
 | `passdown wrong <id>` | Mark one note wrong so its answer stays hidden |
 | `passdown withdraw <id>` | Clear a note body/quotes and leave a permanent tombstone |
 | `passdown review` | List shareable private notes and stale/wrong notes |
+| `passdown reverify <id>` | Read-only refresh report with current source snippets and suggested `passdown keep` command |
 | `passdown share <id>` | Preview SHA-256 approval digest; write shared notes only with `--confirm <digest>` (expired notes require `--allow-expired`) |
 | `passdown handover --from <owner>` | Preview SHA-256 digest to transfer (`--to <new-owner>`) or `--archive` notes across private, repo-shared, and optional external layers; apply only with `--confirm <digest>` |
 | `passdown agents-index` | Preview, `--check`, or `--write` the bounded team-shared `how`-note index in `AGENTS.md` (team layers only; private notes excluded) |
