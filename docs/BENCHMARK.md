@@ -67,7 +67,7 @@ Parsed from `<data_dir>/projects/*/state/events.jsonl` and `passdown status --fo
 | `manual_show` calls | 0 | No follow-up `passdown show` calls issued |
 | `passdown_errors` / `corrupt_lines` | 0 / 0 | |
 
-**Observed delivery stages and matching noise:** In every `passdown` run, the task's target note was delivered at `UserPromptSubmit` (not `PreToolUse` file read). The 51 additional `shown` events happened on `PostToolUse` (49) and `PreToolUse` (2) when prompts or tool outputs shared tokens with other notes (`valid_01`, `valid_03`, `valid_04`, `valid_06`, and occasional drifted notes such as on `drift_06`, `cmd_03`, and `valid_05`, prioritized by `Label::Dont` ordering in `src/store.rs`). None of those incidental events leaked a stale or wrong note body.
+**Observed delivery stages and incidental path matches:** All 20 notes use exact repo-relative file pins (`src/store.rs`); Passdown hooks do not fuzzy-match on prose tokens. Because every neutral prompt names its target file path, all 20 target notes matched on `UserPromptSubmit` (not `PreToolUse`). The 51 additional `shown` events came exclusively from tool calls (`49` `PostToolUse`, `2` `PreToolUse`) whose inputs or outputs exposed other notes' pinned file paths (for example in directory listings). Hook matches are capped at three per event with `Label::Dont` notes sorted first, so `valid_01` (14), `valid_03` (13), and `valid_04` (13) dominate the incidental deliveries, alongside `valid_02` (3), `valid_05` (2), `valid_06` (2), `drift_05` (2), `drift_02` (1), and `drift_06` (1). None of those incidental events leaked a stale or wrong note body.
 
 ## Reproduce
 
