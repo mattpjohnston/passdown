@@ -254,7 +254,6 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
                 saw_result = True
                 _apply_claude_result(out, evt)
         if not saw_result:
-            out["is_error"] = True
             out["error"] = "missing result event in claude stream-json output"
         return out
 
@@ -585,7 +584,7 @@ def run_single(
             )
             record["exit_code"] = proc.returncode
             parsed = _parse_agent_json(agent, proc.stdout)
-            record["is_error"] = bool(parsed["is_error"]) or proc.returncode != 0
+            record["is_error"] = bool(parsed["is_error"] or parsed["error"]) or proc.returncode != 0
             for field in (
                 "num_turns",
                 "duration_ms",

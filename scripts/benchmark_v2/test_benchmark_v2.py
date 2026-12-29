@@ -448,7 +448,7 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             ]
         )
         parsed_no_result = runner._parse_agent_json("claude", claude_no_result)
-        self.assertTrue(parsed_no_result["is_error"])
+        self.assertFalse(parsed_no_result["is_error"])
         self.assertEqual(
             parsed_no_result["error"],
             "missing result event in claude stream-json output",
@@ -598,12 +598,22 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "sys.exit(2)\n"
                 ),
             )
+            claude_mid_stream_crash = make_stub(
+                "stub_claude_mid_stream_crash.py",
+                (
+                    "import json, sys\n"
+                    "print(json.dumps({'type': 'system', 'subtype': 'init'}))\n"
+                    "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Bash'}]}}))\n"
+                    "print('REAL_CAUSE: OAuth token expired', file=sys.stderr)\n"
+                    "sys.exit(1)\n"
+                ),
+            )
             claude_timeout = make_stub(
                 "stub_claude_timeout.py",
                 (
                     "import json, time\n"
                     "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Read'}]}}), flush=True)\n"
-                    "time.sleep(5)\n"
+                    "time.sleep(10)\n"
                 ),
             )
 
@@ -654,6 +664,21 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             self.assertIn("TAIL_ERROR_MARKER", fail_rec["error"])
             self.assertNotIn("STARTUP_LINE_", fail_rec["error"])
 
+            crash_rec = runner.run_single(
+                task,
+                "raw",
+                agent="claude",
+                trial=1,
+                agent_bin=claude_mid_stream_crash,
+                passdown_bin="/bin/false",
+                model=None,
+                timeout_s=10,
+            )
+            self.assertTrue(crash_rec["is_error"])
+            self.assertIn("REAL_CAUSE: OAuth token expired", crash_rec["error"])
+            self.assertEqual(crash_rec["tool_calls"], {"Bash": 1})
+            self.assertEqual(crash_rec["tool_sequence"], ["Bash"])
+
             timeout_rec = runner.run_single(
                 task,
                 "raw",
@@ -662,7 +687,7 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                 agent_bin=claude_timeout,
                 passdown_bin="/bin/false",
                 model=None,
-                timeout_s=1,
+                timeout_s=3,
             )
             self.assertTrue(timeout_rec["timed_out"])
             self.assertTrue(timeout_rec["is_error"])
