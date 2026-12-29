@@ -13,13 +13,13 @@ brew install mattpjohnston/tap/passdown
 Release binary installer (Linux and macOS, verifies SHA-256 over HTTPS):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mattpjohnston/passdown/v0.1.0/packaging/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mattpjohnston/passdown/v0.1.1/packaging/install.sh | sh
 ```
 
-Windows (PowerShell; `v0.1.0` binaries are unsigned, Authenticode signing is planned for `0.1.1`):
+Windows (PowerShell; `v0.1.1` binaries are unsigned, Authenticode signing is planned for `0.1.2`):
 
 ```powershell
-irm https://raw.githubusercontent.com/mattpjohnston/passdown/v0.1.0/packaging/install.ps1 | iex
+irm https://raw.githubusercontent.com/mattpjohnston/passdown/v0.1.1/packaging/install.ps1 | iex
 ```
 
 From a trusted source checkout (Rust >= 1.89):

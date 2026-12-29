@@ -173,6 +173,9 @@ fn handles_many_unique_keys_without_quadratic_slowdown() -> Result<(), Box<dyn E
 fn prints_version() -> Result<(), Box<dyn Error>> {
     let output = run_cli(&["--version"], b"")?;
     assert!(output.status.success());
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "passdown 0.1.0\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("passdown {}\n", env!("CARGO_PKG_VERSION"))
+    );
     Ok(())
 }

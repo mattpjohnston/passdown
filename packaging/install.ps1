@@ -1,9 +1,9 @@
 # Installer for Passdown Windows release binaries.
 # Downloads the release archive and .sha256 checksum over HTTPS and verifies SHA-256 before installing.
-# Note: v0.1.0 Windows binaries are unsigned; Authenticode signing is planned for v0.1.1.
+# Note: v0.1.1 Windows binaries are unsigned; Authenticode signing is planned for v0.1.2.
 
 param(
-    [string]$Version = $(if ($env:PASSDOWN_VERSION) { $env:PASSDOWN_VERSION } else { "0.1.0" }),
+    [string]$Version = $(if ($env:PASSDOWN_VERSION) { $env:PASSDOWN_VERSION } else { "0.1.1" }),
     [string]$BaseUrl = $(if ($env:PASSDOWN_RELEASE_BASE_URL) { $env:PASSDOWN_RELEASE_BASE_URL } else { "https://github.com/mattpjohnston/passdown/releases/download" }),
     [string]$InstallDir = $(if ($env:PASSDOWN_INSTALL_DIR) { $env:PASSDOWN_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\passdown\bin" }),
     [switch]$DryRun
