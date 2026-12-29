@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -15,6 +16,10 @@ use crate::hook_input::{parse_hook_json, read_bounded, HookInputError, DEFAULT_M
 use crate::note::{is_safe_repo_relative_path, NoteId};
 use crate::sanitize::{
     push_unique, sanitize_single_line_capped, sanitize_text, starts_with_ascii_ci,
+};
+use crate::store::{
+    normalize_rel_path, normalize_url, visit_note_match_hits, ExactMatchHit, ExactMatchQuery,
+    MatchSource, ToolClass,
 };
 
 /// Maximum size of a tool result text loaded from a hook payload or step output file (16 MiB).
@@ -272,6 +277,122 @@ pub struct ExtractedTargets {
     pub errors: Vec<String>,
     pub prompt_text: Option<String>,
     pub local_read_path: Option<String>,
+    pub path_sources: BTreeMap<String, MatchSource>,
+    pub url_sources: BTreeMap<String, MatchSource>,
+    pub error_source: Option<MatchSource>,
+}
+
+fn is_listing_only_shell(commands: &[String], has_error: bool) -> bool {
+    !has_error && !commands.is_empty() && commands.iter().all(|c| command_is_listing_only(c))
+}
+
+/// Classify a normalized hook event and its extracted targets into a closed
+/// [`ToolClass`].
+#[must_use]
+pub fn classify_hook_tool(ev: &NormalizedHookEvent, targets: &ExtractedTargets) -> ToolClass {
+    if ev.is_compaction
+        || matches!(
+            ev.event_name.as_str(),
+            "SessionStart" | "UserPromptSubmit" | "PreInvocation" | "PostInvocation" | "Stop"
+        )
+    {
+        return ToolClass::Prompt;
+    }
+    if ev.is_search_web {
+        return ToolClass::WebSearch;
+    }
+    if mcp_effective_tool_and_args(ev.agent, ev.tool_name.as_deref(), &ev.tool_args).is_some() {
+        return ToolClass::Mcp;
+    }
+    let tool = ev.tool_name.as_deref();
+    if is_codex_apply_patch(ev.agent, tool)
+        || matches!(
+            tool,
+            Some(
+                "Edit"
+                    | "Write"
+                    | "MultiEdit"
+                    | "NotebookEdit"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+                    | "write_to_file"
+            )
+        )
+    {
+        return ToolClass::FileEdit;
+    }
+    if matches!(tool, Some("Read" | "view_file" | "read_file")) || targets.local_read_path.is_some()
+    {
+        return ToolClass::FileRead;
+    }
+    if matches!(
+        tool,
+        Some("Grep" | "Glob" | "grep_search" | "find_by_name" | "list_dir")
+    ) {
+        return ToolClass::Search;
+    }
+    if matches!(tool, Some("WebFetch" | "read_url_content" | "webrun")) {
+        return ToolClass::WebFetch;
+    }
+    if matches!(tool, Some("Bash" | "run_command")) {
+        let has_error = ev.tool_error_text.is_some()
+            || ev
+                .tool_result_text
+                .as_deref()
+                .is_some_and(looks_like_failed_command_output);
+        return if is_listing_only_shell(&targets.commands, has_error) {
+            ToolClass::ShellListing
+        } else {
+            ToolClass::Shell
+        };
+    }
+    ToolClass::Other
+}
+
+/// Classify which input channel caused `note` to match `query`, using the same
+/// exact-matching semantics as [`crate::store::match_notes_exact_all`].
+///
+/// Returns `None` when no exact hit is found and `Some(MatchSource::Multiple)`
+/// when more than one distinct source matched.
+#[must_use]
+pub fn classify_note_match_source(
+    note: &crate::note::Note,
+    targets: &ExtractedTargets,
+    query: &ExactMatchQuery,
+) -> Option<MatchSource> {
+    let mut found: Option<MatchSource> = None;
+    let _ = visit_note_match_hits(note, query, |hit| {
+        let next = match hit {
+            ExactMatchHit::Path(path) => targets
+                .path_sources
+                .get(path)
+                .copied()
+                .unwrap_or(MatchSource::ToolArgs),
+            ExactMatchHit::Url(url) => targets
+                .url_sources
+                .get(url)
+                .copied()
+                .unwrap_or(MatchSource::ToolArgs),
+            ExactMatchHit::PromptPath => MatchSource::PromptPath,
+            ExactMatchHit::PromptText => MatchSource::PromptText,
+            ExactMatchHit::ShellCommand => MatchSource::ShellCommand,
+            ExactMatchHit::Error => match targets.error_source {
+                Some(src) => src,
+                None => return false,
+            },
+            ExactMatchHit::BranchHandoff => MatchSource::BranchHandoff,
+        };
+        match found {
+            None => found = Some(next),
+            Some(existing) if existing != next => {
+                found = Some(MatchSource::Multiple);
+                return true;
+            }
+            Some(_) => {}
+        }
+        false
+    });
+    found
 }
 
 /// Extract normalized repo-relative paths, URLs, commands, errors, prompt text,
@@ -295,33 +416,10 @@ pub fn extract_targets(ev: &NormalizedHookEvent, repo_root: Option<&Path>) -> Ex
         prompt_text: ev.prompt_text.clone(),
         ..ExtractedTargets::default()
     };
-
-    // 1. Direct file/folder path arguments from tool_args.
-    for key in [
-        "file_path",
-        "Path",
-        "path",
-        "TargetFile",
-        "DirectoryPath",
-        "SearchPath",
-    ] {
-        if let Some(raw_path) = non_empty_str(&ev.tool_args, key) {
-            record_explicit_path(raw_path, path_ctx, &mut targets.paths);
-        }
-    }
-
-    // 2. Changed files from edits and shell diffs.
-    for raw_path in &ev.changed_files {
-        record_explicit_path(raw_path, path_ctx, &mut targets.paths);
-    }
     let is_codex_apply_patch = is_codex_apply_patch(ev.agent, ev.tool_name.as_deref());
-    if is_codex_apply_patch {
-        if let Some(patch) = apply_patch_text(&ev.tool_args) {
-            for raw_path in extract_apply_patch_paths(patch) {
-                record_explicit_path(&raw_path, path_ctx, &mut targets.paths);
-            }
-        }
-    }
+
+    // 1-2. Direct file/folder path arguments and changed files from edits/diffs.
+    extract_explicit_and_changed_paths(ev, path_ctx, is_codex_apply_patch, &mut targets);
 
     // 3. Unranged local read path (strictly inside repo_root, never web/MCP/shell).
     if ev.is_unranged_local_read {
@@ -339,60 +437,183 @@ pub fn extract_targets(ev: &NormalizedHookEvent, repo_root: Option<&Path>) -> Ex
     // 4. Shell commands and shell-referenced relative/repo paths.
     // Codex apply_patch stores patch text under "command", not a shell command.
     let is_shell_tool = matches!(ev.tool_name.as_deref(), Some("Bash" | "run_command"));
-    let mut ran_passdown_cli = false;
-    if !is_codex_apply_patch {
-        let mut scoped_shell_base = None;
-        let shell_path_ctx = scoped_shell_path_context(ev, path_ctx, &mut scoped_shell_base);
-        for key in ["command", "CommandLine"] {
-            if let Some(cmd) = non_empty_str(&ev.tool_args, key) {
-                push_unique(&mut targets.commands, cmd.to_owned());
-                if command_invokes_passdown_cli(cmd) {
-                    ran_passdown_cli = true;
-                }
-            }
-        }
-        for cmd in &targets.commands {
-            extract_shell_paths(cmd, shell_path_ctx, &mut targets.paths);
-        }
-
-        // 4a. Conservative single-file whole-file shell reads (cat/nl/bat/batcat/more/less).
-        if targets.local_read_path.is_none() && is_shell_tool && !ran_passdown_cli {
-            if let [cmd] = targets.commands.as_slice() {
-                targets.local_read_path = detect_shell_whole_file_read(cmd, shell_path_ctx);
-            }
-        }
-
-        // 4b. Moment 2: extract safe existing repo-relative paths from shell search
-        // and content output, keeping failing output and skipping pure listing
-        // commands and Passdown's own CLI output.
-        if ev.event_name == "PostToolUse" && is_shell_tool && !ran_passdown_cli {
-            if let Some(res) = &ev.tool_result_text {
-                let has_result_error =
-                    ev.tool_error_text.is_some() || looks_like_failed_command_output(res);
-                let pure_listing = !targets.commands.is_empty()
-                    && targets.commands.iter().all(|c| command_is_listing_only(c));
-                if has_result_error || !pure_listing {
-                    extract_result_paths(res, shell_path_ctx, &mut targets.paths);
-                }
-            }
-        }
-    }
+    let result_source = if is_shell_tool {
+        MatchSource::ShellOutput
+    } else {
+        MatchSource::ToolOutput
+    };
+    let ran_passdown_cli = if is_codex_apply_patch {
+        false
+    } else {
+        extract_shell_targets(ev, path_ctx, is_shell_tool, &mut targets)
+    };
 
     // 5. URLs from tool args, MCP args, prompt, tool result, and shell commands.
-    extract_event_urls(ev, &targets.commands, ran_passdown_cli, &mut targets.urls);
+    extract_event_urls(
+        ev,
+        &targets.commands,
+        ran_passdown_cli,
+        result_source,
+        &mut targets.urls,
+        &mut targets.url_sources,
+    );
 
     // 6. Error and failed command text (skip Passdown CLI output and strip wrapper blocks).
     if !ran_passdown_cli {
         extract_event_errors(ev, is_shell_tool, &mut targets.errors);
     }
+    if !targets.errors.is_empty() {
+        targets.error_source = Some(result_source);
+    }
 
     // 7. Existing repo-relative paths (or new files under existing repo dirs)
     // mentioned in user prompts so glob and folder pins match on UserPromptSubmit.
     if let Some(prompt) = &ev.prompt_text {
-        extract_prompt_paths(prompt, path_ctx, &mut targets.paths);
+        extract_prompt_paths(
+            prompt,
+            path_ctx,
+            &mut targets.paths,
+            &mut targets.path_sources,
+        );
     }
 
     targets
+}
+
+fn extract_explicit_and_changed_paths(
+    ev: &NormalizedHookEvent,
+    path_ctx: PathContext<'_>,
+    is_codex_apply_patch: bool,
+    targets: &mut ExtractedTargets,
+) {
+    for key in [
+        "file_path",
+        "Path",
+        "path",
+        "TargetFile",
+        "DirectoryPath",
+        "SearchPath",
+    ] {
+        if let Some(raw_path) = non_empty_str(&ev.tool_args, key) {
+            record_explicit_path(
+                raw_path,
+                path_ctx,
+                MatchSource::ToolArgs,
+                &mut targets.paths,
+                &mut targets.path_sources,
+            );
+        }
+    }
+    for raw_path in &ev.changed_files {
+        record_explicit_path(
+            raw_path,
+            path_ctx,
+            MatchSource::ChangedFiles,
+            &mut targets.paths,
+            &mut targets.path_sources,
+        );
+    }
+    if is_codex_apply_patch {
+        if let Some(patch) = apply_patch_text(&ev.tool_args) {
+            for raw_path in extract_apply_patch_paths(patch) {
+                record_explicit_path(
+                    &raw_path,
+                    path_ctx,
+                    MatchSource::ChangedFiles,
+                    &mut targets.paths,
+                    &mut targets.path_sources,
+                );
+            }
+        }
+    }
+}
+
+fn extract_shell_targets(
+    ev: &NormalizedHookEvent,
+    path_ctx: PathContext<'_>,
+    is_shell_tool: bool,
+    targets: &mut ExtractedTargets,
+) -> bool {
+    let mut scoped_shell_base = None;
+    let shell_path_ctx = scoped_shell_path_context(ev, path_ctx, &mut scoped_shell_base);
+    let mut ran_passdown_cli = false;
+    for key in ["command", "CommandLine"] {
+        if let Some(cmd) = non_empty_str(&ev.tool_args, key) {
+            push_unique(&mut targets.commands, cmd.to_owned());
+            if command_invokes_passdown_cli(cmd) {
+                ran_passdown_cli = true;
+            }
+        }
+    }
+    for cmd in &targets.commands {
+        extract_shell_paths(
+            cmd,
+            shell_path_ctx,
+            &mut targets.paths,
+            &mut targets.path_sources,
+        );
+    }
+
+    // 4a. Conservative single-file whole-file shell reads (cat/nl/bat/batcat/more/less).
+    if targets.local_read_path.is_none() && is_shell_tool && !ran_passdown_cli {
+        if let [cmd] = targets.commands.as_slice() {
+            targets.local_read_path = detect_shell_whole_file_read(cmd, shell_path_ctx);
+        }
+    }
+
+    // 4b. Moment 2: extract safe existing repo-relative paths from shell search
+    // and content output, keeping failing output and skipping pure listing
+    // commands and Passdown's own CLI output.
+    if ev.event_name == "PostToolUse" && is_shell_tool && !ran_passdown_cli {
+        if let Some(res) = &ev.tool_result_text {
+            let has_result_error =
+                ev.tool_error_text.is_some() || looks_like_failed_command_output(res);
+            if !is_listing_only_shell(&targets.commands, has_result_error) {
+                extract_result_paths(
+                    res,
+                    shell_path_ctx,
+                    &mut targets.paths,
+                    &mut targets.path_sources,
+                );
+            }
+        }
+    }
+    ran_passdown_cli
+}
+
+fn record_source(map: &mut BTreeMap<String, MatchSource>, key: &str, source: MatchSource) {
+    if key.is_empty() {
+        return;
+    }
+    match map.get_mut(key) {
+        None => {
+            map.insert(key.to_owned(), source);
+        }
+        Some(existing) if *existing != source => {
+            *existing = MatchSource::Multiple;
+        }
+        Some(_) => {}
+    }
+}
+
+fn push_path_with_source(
+    paths: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
+    path: String,
+    source: MatchSource,
+) {
+    record_source(sources, &normalize_rel_path(&path), source);
+    push_unique(paths, path);
+}
+
+fn push_url_with_source(
+    urls: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
+    url: String,
+    source: MatchSource,
+) {
+    record_source(sources, normalize_url(&url), source);
+    push_unique(urls, url);
 }
 
 fn extract_event_errors(ev: &NormalizedHookEvent, is_shell_tool: bool, out: &mut Vec<String>) {
@@ -421,11 +642,13 @@ fn extract_event_urls(
     ev: &NormalizedHookEvent,
     commands: &[String],
     skip_result_urls: bool,
+    result_source: MatchSource,
     out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
 ) {
     for key in ["url", "Url", "URL"] {
         if let Some(raw_url) = non_empty_str(&ev.tool_args, key) {
-            extract_urls_from_text(raw_url, out);
+            extract_urls_from_text(raw_url, out, sources, MatchSource::ToolArgs);
         }
     }
     if let Some((_, mcp_args)) =
@@ -434,29 +657,29 @@ fn extract_event_urls(
         for (key, value) in mcp_args.iter() {
             if is_mcp_url_arg_key(key) {
                 if let Some(raw_url) = value.as_str() {
-                    extract_urls_from_text(raw_url, out);
+                    extract_urls_from_text(raw_url, out, sources, MatchSource::ToolArgs);
                 }
             }
         }
     }
     if ev.agent == AgentKind::Codex && ev.tool_name.as_deref() == Some("webrun") {
-        extract_codex_webrun_urls(&ev.tool_args, out);
+        extract_codex_webrun_urls(&ev.tool_args, out, sources);
     }
     if let Some(query) = non_empty_str(&ev.tool_args, "query") {
-        extract_urls_from_text(query, out);
+        extract_urls_from_text(query, out, sources, MatchSource::ToolArgs);
     }
     if let Some(prompt) = &ev.prompt_text {
-        extract_urls_from_text(prompt, out);
+        extract_urls_from_text(prompt, out, sources, MatchSource::PromptText);
     }
     if !skip_result_urls {
         if let Some(result) = &ev.tool_result_text {
             let cleaned = strip_untrusted_note_blocks(result);
-            extract_urls_from_text(&cleaned, out);
+            extract_urls_from_text(&cleaned, out, sources, result_source);
         }
     }
     for cmd in commands {
         if !command_invokes_passdown_cli(cmd) {
-            extract_urls_from_text(cmd, out);
+            extract_urls_from_text(cmd, out, sources, MatchSource::ShellCommand);
         }
     }
 }
@@ -1652,28 +1875,38 @@ fn codex_webrun_has_search(tool_args: &Map<String, Value>) -> bool {
         })
 }
 
-fn extract_codex_webrun_urls(tool_args: &Map<String, Value>, out: &mut Vec<String>) {
+fn extract_codex_webrun_urls(
+    tool_args: &Map<String, Value>,
+    out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
+) {
     for url in extract_codex_webrun_open_urls(tool_args) {
         if out.len() < MAX_EXTRACTED_URLS {
-            push_unique(out, url);
+            push_url_with_source(out, sources, url, MatchSource::ToolArgs);
         }
     }
     for key in ["search_query", "search"] {
-        extract_urls_from_search_value(tool_args.get(key), out);
+        extract_urls_from_search_value(tool_args.get(key), out, sources);
     }
 }
 
-fn extract_urls_from_search_value(value: Option<&Value>, out: &mut Vec<String>) {
+fn extract_urls_from_search_value(
+    value: Option<&Value>,
+    out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
+) {
     match value {
-        Some(Value::String(s)) => extract_urls_from_text(s, out),
+        Some(Value::String(s)) => extract_urls_from_text(s, out, sources, MatchSource::ToolArgs),
         Some(Value::Array(items)) => {
             for item in items {
                 match item {
-                    Value::String(s) => extract_urls_from_text(s, out),
+                    Value::String(s) => {
+                        extract_urls_from_text(s, out, sources, MatchSource::ToolArgs);
+                    }
                     Value::Object(obj) => {
                         for key in ["q", "query"] {
                             if let Some(s) = non_empty_str(obj, key) {
-                                extract_urls_from_text(s, out);
+                                extract_urls_from_text(s, out, sources, MatchSource::ToolArgs);
                             }
                         }
                     }
@@ -2634,11 +2867,17 @@ fn resolve_relative_base(
     None
 }
 
-fn record_explicit_path(raw: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
+fn record_explicit_path(
+    raw: &str,
+    ctx: PathContext<'_>,
+    source: MatchSource,
+    out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
+) {
     match normalize_path(raw, ctx) {
         PathResolution::InsideRepo(path)
         | PathResolution::RelativeWithoutRepo(path)
-        | PathResolution::OutsideRepo(path) => push_unique(out, path),
+        | PathResolution::OutsideRepo(path) => push_path_with_source(out, sources, path, source),
         PathResolution::Rejected => {}
     }
 }
@@ -2860,10 +3099,15 @@ enum ShellToken {
     Redirect,
 }
 
-fn extract_shell_paths(command: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
+fn extract_shell_paths(
+    command: &str,
+    ctx: PathContext<'_>,
+    out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
+) {
     let tokens = tokenize_shell_command(command);
     for segment in tokens.split(|tok| matches!(tok, ShellToken::Separator | ShellToken::Pipe)) {
-        extract_paths_from_shell_segment(segment, ctx, out);
+        extract_paths_from_shell_segment(segment, ctx, out, sources);
     }
 }
 
@@ -3086,6 +3330,7 @@ fn extract_paths_from_shell_segment(
     segment: &[ShellToken],
     ctx: PathContext<'_>,
     out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
 ) {
     let mut idx = skip_env_assignments(segment);
 
@@ -3120,7 +3365,7 @@ fn extract_paths_from_shell_segment(
             ShellToken::Word { text, quoted } => {
                 if next_is_redirect_target {
                     next_is_redirect_target = false;
-                    record_shell_path_candidate(text, *quoted, ctx, out);
+                    record_shell_path_candidate(text, *quoted, ctx, out, sources);
                     continue;
                 }
                 if skip_next_arg {
@@ -3146,7 +3391,7 @@ fn extract_paths_from_shell_segment(
                     pattern_seen = true;
                     continue;
                 }
-                record_shell_path_candidate(text, *quoted, ctx, out);
+                record_shell_path_candidate(text, *quoted, ctx, out, sources);
             }
         }
     }
@@ -3476,7 +3721,12 @@ fn match_untrusted_note_tag(text: &str, lt: usize) -> Option<TagMatch> {
     }
 }
 
-fn extract_result_paths(text: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
+fn extract_result_paths(
+    text: &str,
+    ctx: PathContext<'_>,
+    out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
+) {
     const MAX_RESULT_SCAN_BYTES: usize = 256 * 1024;
     const MAX_EXTRACTED_RESULT_PATHS: usize = 512;
     let Some(root) = ctx.canon_root.or(ctx.cleaned_root) else {
@@ -3519,7 +3769,7 @@ fn extract_result_paths(text: &str, ctx: PathContext<'_>, out: &mut Vec<String>)
             };
             if exists {
                 let prev_len = out.len();
-                push_unique(out, rel);
+                push_path_with_source(out, sources, rel, MatchSource::ShellOutput);
                 if out.len() > prev_len {
                     added += 1;
                 }
@@ -3549,7 +3799,12 @@ fn strip_trailing_line_col(token: &str) -> &str {
     before
 }
 
-fn extract_prompt_paths(prompt: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
+fn extract_prompt_paths(
+    prompt: &str,
+    ctx: PathContext<'_>,
+    out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
+) {
     const MAX_PROMPT_SCAN_BYTES: usize = 64 * 1024;
     const MAX_PROMPT_TOKEN_BYTES: usize = 4 * 1024;
     const MAX_EXTRACTED_PROMPT_PATHS: usize = 64;
@@ -3613,7 +3868,7 @@ fn extract_prompt_paths(prompt: &str, ctx: PathContext<'_>, out: &mut Vec<String
         };
         if valid_target {
             let prev_len = out.len();
-            push_unique(out, rel);
+            push_path_with_source(out, sources, rel, MatchSource::PromptPath);
             if out.len() > prev_len {
                 added += 1;
             }
@@ -3692,6 +3947,7 @@ fn record_shell_path_candidate(
     quoted: bool,
     ctx: PathContext<'_>,
     out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
 ) {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." || has_url_scheme(trimmed) {
@@ -3719,7 +3975,7 @@ fn record_shell_path_candidate(
 
     match normalize_path(trimmed, ctx) {
         PathResolution::InsideRepo(rel) | PathResolution::RelativeWithoutRepo(rel) => {
-            push_unique(out, rel);
+            push_path_with_source(out, sources, rel, MatchSource::ShellCommand);
         }
         PathResolution::OutsideRepo(_) | PathResolution::Rejected => {}
     }
@@ -3894,7 +4150,12 @@ fn tokenize_shell_command(command: &str) -> Vec<ShellToken> {
     lexer.tokens
 }
 
-fn extract_urls_from_text(text: &str, out: &mut Vec<String>) {
+fn extract_urls_from_text(
+    text: &str,
+    out: &mut Vec<String>,
+    sources: &mut BTreeMap<String, MatchSource>,
+    source: MatchSource,
+) {
     if out.len() >= MAX_EXTRACTED_URLS {
         return;
     }
@@ -3933,7 +4194,7 @@ fn extract_urls_from_text(text: &str, out: &mut Vec<String>) {
         let raw_token = &rest[..end];
         let trimmed = trim_url_trailing_punctuation(raw_token);
         if is_valid_extracted_url(trimmed, scheme_len) {
-            push_unique(out, trimmed.to_owned());
+            push_url_with_source(out, sources, trimmed.to_owned(), source);
         }
         i += end;
     }
@@ -4368,5 +4629,303 @@ mod tests {
             extract_command_binary(r#""/opt/a\"b\\c\$d/passdown" hook claude PreToolUse"#),
             Some(r#"/opt/a"b\c$d/passdown"#.to_owned())
         );
+    }
+
+    fn test_hook_event(
+        agent: AgentKind,
+        event_name: &str,
+        tool_name: Option<&str>,
+        tool_args: &Value,
+    ) -> NormalizedHookEvent {
+        NormalizedHookEvent {
+            agent,
+            event_name: event_name.to_owned(),
+            cwd: None,
+            project_hint_dir: None,
+            session_id: "s1".to_owned(),
+            has_session_id: true,
+            agent_key: "root".to_owned(),
+            is_helper: false,
+            is_reviewer: false,
+            is_compaction: false,
+            prompt_text: None,
+            tool_name: tool_name.map(str::to_owned),
+            tool_args: tool_args.as_object().cloned().unwrap_or_default(),
+            fetch_url: None,
+            tool_result_text: None,
+            tool_result_version: None,
+            overwrite_base_text: None,
+            tool_error_text: None,
+            changed_files: Vec::new(),
+            is_unranged_local_read: false,
+            is_search_web: false,
+        }
+    }
+
+    fn mk_test_note(
+        id: &str,
+        label: crate::note::Label,
+        kind: crate::note::PinKind,
+        value: &str,
+        body: &str,
+    ) -> Result<crate::note::Note, Box<dyn std::error::Error>> {
+        use crate::note::{
+            CalendarDate, Evidence, Note, NoteHeader, PinTarget, Sharing, Source, SourceKind,
+            Status,
+        };
+        Ok(Note {
+            header: NoteHeader {
+                id: NoteId::parse(id)?,
+                label,
+                evidence: Evidence::Reported,
+                owner: "dev".to_owned(),
+                author: "agent".to_owned(),
+                status: Status::Active,
+                status_reason: None,
+                sharing: Sharing::Private,
+                created: CalendarDate::new(2026, 1, 1)?,
+                last_worked_on: None,
+                expires: None,
+                links: Vec::new(),
+                trigger_phrases: Vec::new(),
+                not_read: Vec::new(),
+                pinned_to: vec![PinTarget {
+                    kind,
+                    value: value.to_owned(),
+                }],
+                sources: vec![Source {
+                    kind: SourceKind::Code,
+                    location: "src/a.rs".to_owned(),
+                    version: None,
+                    file_sha256: None,
+                    quotes: vec!["pub fn a() {}".to_owned()],
+                    section: None,
+                    command_claim: None,
+                }],
+            },
+            body: body.to_owned(),
+        })
+    }
+
+    #[test]
+    fn classify_hook_tool_covers_all_classes() {
+        let empty = ExtractedTargets::default();
+        let no_args = json!({});
+        for ev_name in [
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreInvocation",
+            "PostInvocation",
+            "Stop",
+        ] {
+            let ev = test_hook_event(AgentKind::Claude, ev_name, Some("Bash"), &no_args);
+            assert_eq!(classify_hook_tool(&ev, &empty), ToolClass::Prompt);
+        }
+        let mut compact = test_hook_event(AgentKind::Claude, "PreCompact", None, &no_args);
+        compact.is_compaction = true;
+        assert_eq!(classify_hook_tool(&compact, &empty), ToolClass::Prompt);
+        let mut ws = test_hook_event(AgentKind::Claude, "PreToolUse", Some("WebSearch"), &no_args);
+        ws.is_search_web = true;
+        assert_eq!(classify_hook_tool(&ws, &empty), ToolClass::WebSearch);
+
+        let cases = [
+            (AgentKind::Claude, "mcp__docs__get", ToolClass::Mcp),
+            (AgentKind::Agy, "call_mcp_tool", ToolClass::Mcp),
+            (AgentKind::Claude, "Edit", ToolClass::FileEdit),
+            (AgentKind::Claude, "Write", ToolClass::FileEdit),
+            (AgentKind::Claude, "MultiEdit", ToolClass::FileEdit),
+            (AgentKind::Claude, "NotebookEdit", ToolClass::FileEdit),
+            (AgentKind::Agy, "replace_file_content", ToolClass::FileEdit),
+            (
+                AgentKind::Agy,
+                "multi_replace_file_content",
+                ToolClass::FileEdit,
+            ),
+            (AgentKind::Agy, "write_to_file", ToolClass::FileEdit),
+            (AgentKind::Codex, "apply_patch", ToolClass::FileEdit),
+            (AgentKind::Claude, "Read", ToolClass::FileRead),
+            (AgentKind::Agy, "view_file", ToolClass::FileRead),
+            (AgentKind::Agy, "read_file", ToolClass::FileRead),
+            (AgentKind::Claude, "Grep", ToolClass::Search),
+            (AgentKind::Claude, "Glob", ToolClass::Search),
+            (AgentKind::Agy, "grep_search", ToolClass::Search),
+            (AgentKind::Agy, "find_by_name", ToolClass::Search),
+            (AgentKind::Agy, "list_dir", ToolClass::Search),
+            (AgentKind::Claude, "WebFetch", ToolClass::WebFetch),
+            (AgentKind::Agy, "read_url_content", ToolClass::WebFetch),
+            (AgentKind::Codex, "webrun", ToolClass::WebFetch),
+            (AgentKind::Claude, "CustomTool", ToolClass::Other),
+        ];
+        for (agent, tool, expected) in cases {
+            let ev = test_hook_event(agent, "PreToolUse", Some(tool), &no_args);
+            assert_eq!(
+                classify_hook_tool(&ev, &empty),
+                expected,
+                "{agent:?} {tool}"
+            );
+        }
+
+        let shell_read = test_hook_event(
+            AgentKind::Claude,
+            "PreToolUse",
+            Some("Bash"),
+            &json!({ "command": "cat src/lib.rs" }),
+        );
+        let read_t = ExtractedTargets {
+            local_read_path: Some("src/lib.rs".to_owned()),
+            ..ExtractedTargets::default()
+        };
+        assert_eq!(
+            classify_hook_tool(&shell_read, &read_t),
+            ToolClass::FileRead
+        );
+        let ls_ev = test_hook_event(
+            AgentKind::Claude,
+            "PostToolUse",
+            Some("Bash"),
+            &json!({ "command": "ls -la" }),
+        );
+        let ls_t = ExtractedTargets {
+            commands: vec!["ls -la".to_owned()],
+            ..ExtractedTargets::default()
+        };
+        assert_eq!(classify_hook_tool(&ls_ev, &ls_t), ToolClass::ShellListing);
+        let mut ls_failed = ls_ev;
+        ls_failed.tool_result_text = Some("Command exited with code 1".to_owned());
+        assert_eq!(classify_hook_tool(&ls_failed, &ls_t), ToolClass::Shell);
+    }
+
+    #[test]
+    fn extract_targets_tracks_provenance_and_upgrades_to_multiple(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::note::{Label, PinKind};
+
+        let tmp = tempfile::tempdir()?;
+        fs::create_dir_all(tmp.path().join("src"))?;
+        fs::write(tmp.path().join("src/a.rs"), "pub fn a() {}\n")?;
+
+        let mut ev = test_hook_event(
+            AgentKind::Claude,
+            "PostToolUse",
+            Some("Bash"),
+            &json!({ "command": "rg fn src/a.rs" }),
+        );
+        ev.cwd = Some(tmp.path().to_path_buf());
+        ev.tool_result_text =
+            Some("src/a.rs:1:pub fn a() {}\nhttps://example.test/doc\n".to_owned());
+        let targets = extract_targets(&ev, Some(tmp.path()));
+        assert_eq!(
+            targets.path_sources.get("src/a.rs").copied(),
+            Some(MatchSource::Multiple)
+        );
+        assert_eq!(
+            targets.url_sources.get("https://example.test/doc").copied(),
+            Some(MatchSource::ShellOutput)
+        );
+        assert_eq!(targets.error_source, None);
+
+        let mut prompt_ev =
+            test_hook_event(AgentKind::Claude, "UserPromptSubmit", None, &json!({}));
+        prompt_ev.cwd = Some(tmp.path().to_path_buf());
+        prompt_ev.prompt_text = Some("check src/a.rs and https://example.test/spec".to_owned());
+        let prompt_targets = extract_targets(&prompt_ev, Some(tmp.path()));
+        assert_eq!(
+            prompt_targets.path_sources.get("src/a.rs").copied(),
+            Some(MatchSource::PromptPath)
+        );
+        assert_eq!(
+            prompt_targets
+                .url_sources
+                .get("https://example.test/spec")
+                .copied(),
+            Some(MatchSource::PromptText)
+        );
+
+        let file_note = mk_test_note("file-note", Label::Why, PinKind::File, "src/a.rs", "Body.")?;
+        let prompt_q = ExactMatchQuery {
+            paths: prompt_targets.paths.clone(),
+            urls: prompt_targets.urls.clone(),
+            prompt_text: prompt_targets.prompt_text.clone(),
+            ..ExactMatchQuery::default()
+        };
+        assert_eq!(
+            classify_note_match_source(&file_note, &prompt_targets, &prompt_q),
+            Some(MatchSource::PromptPath)
+        );
+        assert_eq!(
+            classify_note_match_source(
+                &file_note,
+                &ExtractedTargets::default(),
+                &ExactMatchQuery::default()
+            ),
+            None
+        );
+        let shell_q = ExactMatchQuery {
+            paths: targets.paths.clone(),
+            urls: targets.urls.clone(),
+            commands: targets.commands.clone(),
+            ..ExactMatchQuery::default()
+        };
+        assert_eq!(
+            classify_note_match_source(&file_note, &targets, &shell_q),
+            Some(MatchSource::Multiple)
+        );
+
+        let handoff_note = mk_test_note(
+            "handoff-note",
+            Label::Handoff,
+            PinKind::Branch,
+            "feat/obs",
+            "Handoff.",
+        )?;
+        let handoff_q = ExactMatchQuery {
+            branch: Some("feat/obs".to_owned()),
+            include_handoff: true,
+            ..ExactMatchQuery::default()
+        };
+        assert_eq!(
+            classify_note_match_source(&handoff_note, &ExtractedTargets::default(), &handoff_q),
+            Some(MatchSource::BranchHandoff)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_targets_labels_non_shell_output_as_tool_output() {
+        let mut fetch_ev = test_hook_event(
+            AgentKind::Claude,
+            "PostToolUse",
+            Some("WebFetch"),
+            &json!({ "url": "https://example.test/origin" }),
+        );
+        fetch_ev.tool_result_text = Some("see https://example.test/linked".to_owned());
+        fetch_ev.tool_error_text = Some("ERR_FETCH_TIMEOUT".to_owned());
+        let fetch_targets = extract_targets(&fetch_ev, None);
+        assert_eq!(
+            fetch_targets
+                .url_sources
+                .get("https://example.test/linked")
+                .copied(),
+            Some(MatchSource::ToolOutput)
+        );
+        assert_eq!(fetch_targets.error_source, Some(MatchSource::ToolOutput));
+
+        let mut shell_ev = test_hook_event(
+            AgentKind::Claude,
+            "PostToolUse",
+            Some("Bash"),
+            &json!({ "command": "echo hi" }),
+        );
+        shell_ev.tool_result_text = Some("https://example.test/sh".to_owned());
+        shell_ev.tool_error_text = Some("ERR_SH_FAIL".to_owned());
+        let shell_targets = extract_targets(&shell_ev, None);
+        assert_eq!(
+            shell_targets
+                .url_sources
+                .get("https://example.test/sh")
+                .copied(),
+            Some(MatchSource::ShellOutput)
+        );
+        assert_eq!(shell_targets.error_source, Some(MatchSource::ShellOutput));
     }
 }

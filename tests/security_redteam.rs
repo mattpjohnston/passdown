@@ -762,14 +762,14 @@ fn events_jsonl_redacts_secrets_and_concurrent_hooks_stay_consistent() -> Result
 
     let log_path = paths.state_dir.join("events.jsonl");
     let log = EventLog::new(log_path.clone());
-    log.append(EventEntry {
-        timestamp_unix: 1,
-        kind: EventKind::Skipped,
-        note_id: Some(secret.clone()),
-        agent: Some(secret.clone()),
-        event: Some(secret.clone()),
-        detail: format!("oops {secret}"),
-    })?;
+    log.append(EventEntry::new(
+        1,
+        EventKind::Skipped,
+        Some(secret.clone()),
+        Some(secret.clone()),
+        Some(secret.clone()),
+        format!("oops {secret}"),
+    ))?;
     let raw_log = fs::read_to_string(&log_path)?;
     assert_no_secret("events.jsonl", &raw_log, &secret)?;
 
@@ -889,14 +889,14 @@ fn adversarial_hub_xss_boundaries() -> Result<(), Box<dyn Error>> {
         file_name: format!("{xss}.md"),
         error: xss.to_owned(),
     }];
-    let events = vec![EventEntry {
-        timestamp_unix: 10,
-        kind: EventKind::HookSeen,
-        note_id: None,
-        agent: Some(xss.to_owned()),
-        event: Some(xss.to_owned()),
-        detail: xss.to_owned(),
-    }];
+    let events = vec![EventEntry::new(
+        10,
+        EventKind::HookSeen,
+        None,
+        Some(xss.to_owned()),
+        Some(xss.to_owned()),
+        xss.to_owned(),
+    )];
     let html = render_hub_html(&HubOptions {
         repo: &repo_info,
         notes: &[map_note],

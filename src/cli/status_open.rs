@@ -22,6 +22,7 @@ use passdown::self_test::{
 };
 use passdown::store::{extra_notes_dirs, EventKind, EventLog, EventSummary, NoteStore};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -386,14 +387,10 @@ fn render_plain_status(ctx: &PlainStatusContext<'_>) -> CliResult<()> {
         events.hook_seen,
         events.error,
     );
-    if !events.silent_reasons.is_empty() {
-        let reasons: Vec<String> = events
-            .silent_reasons
-            .iter()
-            .map(|(reason, count)| format!("{reason}={count}"))
-            .collect();
-        let _ = writeln!(out, "Silence reasons: {}", reasons.join(", "));
-    }
+    write_count_map_line(&mut out, "Silence reasons", &events.silent_reasons);
+    write_count_map_line(&mut out, "Tool classes", &events.by_tool_class);
+    write_count_map_line(&mut out, "Match sources", &events.by_match_source);
+    write_count_map_line(&mut out, "Hold-once skips", &events.hold_skip_reasons);
     if events.corrupt_lines > 0 {
         let _ = writeln!(out, "Corrupt event log lines: {}", events.corrupt_lines);
     }
@@ -441,6 +438,17 @@ fn render_plain_status(ctx: &PlainStatusContext<'_>) -> CliResult<()> {
         let _ = writeln!(out, "Warning: {warning}");
     }
     write_stdout(&out)
+}
+
+fn write_count_map_line(out: &mut String, label: &str, counts: &BTreeMap<String, usize>) {
+    if counts.is_empty() {
+        return;
+    }
+    let items: Vec<String> = counts
+        .iter()
+        .map(|(key, count)| format!("{key}={count}"))
+        .collect();
+    let _ = writeln!(out, "{label}: {}", items.join(", "));
 }
 
 fn parse_status_args(args: &[String]) -> CliResult<Parsed<StatusArgs>> {

@@ -125,14 +125,14 @@ pub(crate) fn run_show(args: &[String]) -> CliResult<()> {
         let event_log = EventLog::new(state_dir.join("events.jsonl"));
         log_event_best_effort(
             &event_log,
-            EventEntry {
-                timestamp_unix: parsed.now_unix.unwrap_or_else(current_unix_secs),
-                kind: EventKind::ManualShow,
-                note_id: Some(note.header.id.as_str().to_owned()),
-                agent: None,
-                event: Some("cli:show".to_owned()),
-                detail: format!("verdict={} format={format_name}", outcome.verdict.as_str()),
-            },
+            EventEntry::new(
+                parsed.now_unix.unwrap_or_else(current_unix_secs),
+                EventKind::ManualShow,
+                Some(note.header.id.as_str().to_owned()),
+                None,
+                Some("cli:show".to_owned()),
+                format!("verdict={} format={format_name}", outcome.verdict.as_str()),
+            ),
         );
     }
     write_stdout(&rendered)

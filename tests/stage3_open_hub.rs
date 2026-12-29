@@ -389,14 +389,14 @@ fn open_hub_strips_control_chars_and_hides_secret_note_body() -> Result<(), Box<
             file_name: "bad\x1b[31m.md".to_owned(),
             error: "oops <img src=x>".to_owned(),
         }],
-        events: &[EventEntry {
-            timestamp_unix: 1,
-            kind: EventKind::HookSeen,
-            note_id: None,
-            agent: Some("claude\x1b[0m".to_owned()),
-            event: Some("PostToolUse".to_owned()),
-            detail: "ok".to_owned(),
-        }],
+        events: &[EventEntry::new(
+            1,
+            EventKind::HookSeen,
+            None,
+            Some("claude\x1b[0m".to_owned()),
+            Some("PostToolUse".to_owned()),
+            "ok".to_owned(),
+        )],
         event_summary: &EventSummary {
             total: 1,
             hook_seen: 1,
@@ -634,14 +634,14 @@ fn open_hub_redacts_secret_note_id_branch_and_event_names() -> Result<(), Box<dy
         },
         body: "Ordinary body.".to_owned(),
     };
-    let secret_events = [EventEntry {
-        timestamp_unix: 1_800_000_001,
-        kind: EventKind::HookSeen,
-        note_id: None,
-        agent: Some(agent_secret.clone()),
-        event: Some(event_secret.clone()),
-        detail: "hook seen".to_owned(),
-    }];
+    let secret_events = [EventEntry::new(
+        1_800_000_001,
+        EventKind::HookSeen,
+        None,
+        Some(agent_secret.clone()),
+        Some(event_secret.clone()),
+        "hook seen".to_owned(),
+    )];
     let secret_summary = EventSummary {
         total: 1,
         hook_seen: 1,
@@ -940,14 +940,14 @@ fn seed_telemetry_repo(tmp: &Path) -> Result<TelemetryFixture, Box<dyn Error>> {
         ),
         (103, "claude", "note-d", "verdict=valid delivery=full_body"),
     ] {
-        log.append(EventEntry {
-            timestamp_unix: ts,
-            kind: EventKind::Shown,
-            note_id: Some(note_id.to_owned()),
-            agent: Some(agent.to_owned()),
-            event: Some("PreToolUse".to_owned()),
-            detail: detail.to_owned(),
-        })?;
+        log.append(EventEntry::new(
+            ts,
+            EventKind::Shown,
+            Some(note_id.to_owned()),
+            Some(agent.to_owned()),
+            Some("PreToolUse".to_owned()),
+            detail.to_owned(),
+        ))?;
     }
     let secret_id = synthetic_gh_token();
     let xss_guard_id = "bad<script>&\"'guard";
@@ -1393,14 +1393,14 @@ fn status_and_mcp_surface_sanitized_silence_reasons_and_cap_preserves_them(
         (14, "agy PostToolUse missing overwrite base text"),
         (15, poisoned.as_str()),
     ] {
-        log.append(EventEntry {
-            timestamp_unix: ts,
-            kind: EventKind::Silent,
-            note_id: None,
-            agent: Some("claude".to_owned()),
-            event: Some("PreToolUse".to_owned()),
-            detail: detail.to_owned(),
-        })?;
+        log.append(EventEntry::new(
+            ts,
+            EventKind::Silent,
+            None,
+            Some("claude".to_owned()),
+            Some("PreToolUse".to_owned()),
+            detail.to_owned(),
+        ))?;
     }
 
     let expected = json!({
@@ -1511,14 +1511,14 @@ fn shared_note_by_path_logs_manual_show_and_clears_pointer() -> Result<(), Box<d
 
     let (_, _, paths) = load_project(&repo, &data)?.ok_or("project not found")?;
     let log = EventLog::new(paths.state_dir.join("events.jsonl"));
-    log.append(EventEntry {
-        timestamp_unix: 100,
-        kind: EventKind::Shown,
-        note_id: Some("shared-ptr".to_owned()),
-        agent: Some("codex".to_owned()),
-        event: Some("PreToolUse".to_owned()),
-        detail: "verdict=valid delivery=pointers_only".to_owned(),
-    })?;
+    log.append(EventEntry::new(
+        100,
+        EventKind::Shown,
+        Some("shared-ptr".to_owned()),
+        Some("codex".to_owned()),
+        Some("PreToolUse".to_owned()),
+        "verdict=valid delivery=pointers_only".to_owned(),
+    ))?;
 
     let before: Value = serde_json::from_slice(
         &run_cli(&["status", "--repo", r, "--data-dir", d, "--format", "json"])?.stdout,
@@ -1650,14 +1650,14 @@ fn open_hub_singular_attention_grammar_and_hook_table_cards() -> Result<(), Box<
         remote_url: None,
         project_id: "0123456789abcdef".to_owned(),
     };
-    let events = [EventEntry {
-        timestamp_unix: 1,
-        kind: EventKind::HookSeen,
-        note_id: None,
-        agent: Some("claude".to_owned()),
-        event: Some("PostToolUseFailure".to_owned()),
-        detail: "ok".to_owned(),
-    }];
+    let events = [EventEntry::new(
+        1,
+        EventKind::HookSeen,
+        None,
+        Some("claude".to_owned()),
+        Some("PostToolUseFailure".to_owned()),
+        "ok".to_owned(),
+    )];
     let html = render_hub_html(&HubOptions {
         repo: &repo_info,
         notes: &[stale_note],
