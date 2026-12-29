@@ -57,12 +57,16 @@ python3 -m unittest discover -s scripts/hook-probes -p 'test_*.py'
 
 ## Outputs
 
-Sanitized summaries (with local home paths and path usernames redacted) are
-written to `scripts/hook-probes/results/latest.json` for live runs when
-`--output` is not overridden. `--dry-run` leaves `results/latest.json` untouched
-unless `--output <path>` is passed explicitly. Raw per-case hook event logs are
-created under `/tmp/passdown-probe-*` and deleted when the run finishes unless
-`--keep-tmp` is passed.
+- `run_probes.py` writes sanitized summaries (with local home paths and path
+  usernames redacted) to `scripts/hook-probes/results/latest.json` for live runs
+  when `--output` is not overridden. `--dry-run` leaves `results/latest.json`
+  untouched unless `--output <path>` is passed explicitly. Raw per-case hook
+  event logs are created under `/tmp/passdown-probe-*` and deleted when the run
+  finishes unless `--keep-tmp` is passed.
+- `probe_extensions.py` prints sanitized JSON to stdout unless `--output <path>`
+  is passed (never touching `results/latest.json`). Throwaway workspaces and
+  event logs are created under `${TMPDIR:-/var/tmp}/passdown-probe-*` and deleted
+  when the run finishes unless `--keep-tmp` is passed.
 
 ## Files
 

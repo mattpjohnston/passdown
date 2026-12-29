@@ -19,6 +19,12 @@ sys.path.insert(0, str(HERE))
 import probe_extensions  # noqa: E402
 
 
+def _write_exec(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
 class SanitizeTests(unittest.TestCase):
     def test_sanitize_text_and_obj_redacts_home_paths(self) -> None:
         raw = {
@@ -54,39 +60,74 @@ class GeneratorTests(unittest.TestCase):
             self.assertIn(f'"{event_name}"', src)
         self.assertIn("PASSDOWN_PROBE_LOG", src)
 
-    def test_make_opencode_plugin_source_uses_v2_shape_and_nonce(self) -> None:
-        src = probe_extensions.make_opencode_plugin_source("PDPROBE_TEST1234")
+    def test_make_opencode_plugin_source_uses_distinct_nonces_and_v2_shape(self) -> None:
+        src = probe_extensions.make_opencode_plugin_source("PDHOLD_1111AAAA", "PDAPPEND_2222BBBB")
         self.assertIn('id: "passdown-probe"', src)
         self.assertIn("async setup(ctx)", src)
         self.assertIn('ctx.tool.hook("execute.before"', src)
         self.assertIn('ctx.tool.hook("execute.after"', src)
         self.assertIn('ctx.session.hook("compaction"', src)
         self.assertIn("event.result.content.push", src)
-        self.assertIn("PDPROBE_TEST1234", src)
+        self.assertIn("PDHOLD_1111AAAA", src)
+        self.assertIn("PDAPPEND_2222BBBB", src)
+        self.assertIn("${HOLD_NONCE}", src)
+        self.assertIn("${APPEND_NONCE}", src)
 
 
-class WorkspaceAndDryRunTests(unittest.TestCase):
+class WorkspaceAndIsolationTests(unittest.TestCase):
+    def test_isolated_git_env_scrubs_git_vars(self) -> None:
+        dirty = {
+            "PATH": "/usr/bin",
+            "GIT_DIR": "/some/repo/.git",
+            "GIT_WORK_TREE": "/some/repo",
+            "GIT_INDEX_FILE": "/some/index",
+            "GIT_COMMON_DIR": "/some/common",
+            "GIT_OBJECT_DIRECTORY": "/some/objs",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/some/alt",
+        }
+        cleaned = probe_extensions.isolated_git_env(dirty)
+        for key in probe_extensions.GIT_SCRUB_KEYS:
+            self.assertNotIn(key, cleaned)
+        self.assertEqual(cleaned["GIT_CONFIG_GLOBAL"], "/dev/null")
+        self.assertEqual(cleaned["GIT_CONFIG_NOSYSTEM"], "1")
+
     def test_resolve_agent_binary_skips_agent_launch_wrapper(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bin_a = Path(td) / "a"
             bin_b = Path(td) / "b"
             bin_a.mkdir()
             bin_b.mkdir()
-            wrapper = bin_a / "agent-launch"
-            wrapper.write_text("#!/bin/sh\n", encoding="utf-8")
-            wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
+            wrapper = _write_exec(bin_a / "agent-launch", "#!/bin/sh\n")
             (bin_a / "pi").symlink_to(wrapper)
-            real = bin_b / "pi"
-            real.write_text("#!/bin/sh\n", encoding="utf-8")
-            real.chmod(real.stat().st_mode | stat.S_IEXEC)
+            real = _write_exec(bin_b / "pi", "#!/bin/sh\n")
             resolved = probe_extensions.resolve_agent_binary(
                 "pi",
                 path_env=os.pathsep.join((str(bin_a), str(bin_b))),
             )
             self.assertEqual(resolved, str(real))
 
-    def test_dry_run_pi_creates_isolated_env_and_cleans_up(self) -> None:
+    def test_dry_run_pi_isolates_home_and_xdg_dirs_and_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "ws"
+            paths = probe_extensions.setup_workspace(
+                "pi", root, "PDHOLD_AAAA1111", "PDAPPEND_BBBB2222"
+            )
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fake-not-passed"}, clear=False):
+                env = probe_extensions.build_base_env("pi", paths, paths["logs"] / "events.jsonl")
+            for key in (
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+                "TMPDIR",
+                "PI_CODING_AGENT_DIR",
+                "PI_CODING_AGENT_SESSION_DIR",
+            ):
+                self.assertTrue(env[key].startswith(str(root)), f"{key}={env[key]}")
+            self.assertEqual(env["PI_OFFLINE"], "1")
+            self.assertNotIn("OPENAI_API_KEY", env)
+
             with mock.patch.dict(os.environ, {"TMPDIR": td}, clear=False):
                 kept = probe_extensions.run_probe("pi", "/usr/bin/pi", dry_run=True, keep_tmp=True)
                 kept_root = Path(kept["workspace_root"])
@@ -107,7 +148,9 @@ class WorkspaceAndDryRunTests(unittest.TestCase):
     def test_dry_run_opencode_isolates_xdg_dirs_and_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "ws"
-            paths = probe_extensions.setup_workspace("opencode", root, "PDPROBE_ABCD1234")
+            paths = probe_extensions.setup_workspace(
+                "opencode", root, "PDHOLD_CCCC3333", "PDAPPEND_DDDD4444"
+            )
             env = probe_extensions.build_base_env("opencode", paths, paths["logs"] / "events.jsonl")
             for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
                 self.assertTrue(env[key].startswith(str(root)))
@@ -177,25 +220,40 @@ class ParsingAndSummaryTests(unittest.TestCase):
             {"phase": "execute.before", "tool": "read"},
             {"phase": "execute.after", "tool": "read", "hasResult": True, "hasOutput": False},
         ]
-        read_summary = probe_extensions.summarize_case(
+        hold_only_summary = probe_extensions.summarize_case(
             agent="opencode",
             case_id="run_read_hooks",
             exit_code=0,
-            stdout="ORIGINAL_ALPHA_CONTENT\nPDPROBE_9999AAAA\n",
-            stderr="Error: PASSDOWN_PROBE_HOLD_ONCE: retry reading alpha.txt (PDPROBE_9999AAAA).",
+            stdout="ORIGINAL_ALPHA_CONTENT\nPDHOLD_1111AAAA\n",
+            stderr="Error: PASSDOWN_PROBE_HOLD_ONCE: retry reading alpha.txt (PDHOLD_1111AAAA).",
             events=read_events,
             parse_errors=0,
-            expected_token="PDPROBE_9999AAAA",
+            expected_hold_token="PDHOLD_1111AAAA",
+            expected_token="PDAPPEND_2222BBBB",
         )
-        self.assertTrue(read_summary["setup_called"])
-        self.assertTrue(read_summary["compaction_hook_registered"])
-        self.assertTrue(read_summary["execute_after_has_result"])
-        self.assertFalse(read_summary["execute_after_has_output"])
-        self.assertTrue(read_summary["hold_once_triggered"])
-        self.assertTrue(read_summary["injected_token_echoed"])
+        self.assertTrue(hold_only_summary["hold_once_triggered"])
+        self.assertFalse(hold_only_summary["injected_token_echoed"])
+
+        append_summary = probe_extensions.summarize_case(
+            agent="opencode",
+            case_id="run_read_hooks",
+            exit_code=0,
+            stdout="ORIGINAL_ALPHA_CONTENT\nPDAPPEND_2222BBBB\n",
+            stderr="Error: PASSDOWN_PROBE_HOLD_ONCE: retry reading alpha.txt (PDHOLD_1111AAAA).",
+            events=read_events,
+            parse_errors=0,
+            expected_hold_token="PDHOLD_1111AAAA",
+            expected_token="PDAPPEND_2222BBBB",
+        )
+        self.assertTrue(append_summary["setup_called"])
+        self.assertTrue(append_summary["compaction_hook_registered"])
+        self.assertTrue(append_summary["execute_after_has_result"])
+        self.assertFalse(append_summary["execute_after_has_output"])
+        self.assertTrue(append_summary["hold_once_triggered"])
+        self.assertTrue(append_summary["injected_token_echoed"])
 
 
-class CliTests(unittest.TestCase):
+class CliAndSubprocessTests(unittest.TestCase):
     def test_cli_dry_run_writes_sanitized_output_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env = {**os.environ, "TMPDIR": td}
@@ -222,6 +280,84 @@ class CliTests(unittest.TestCase):
                 parsed = json.loads(raw)
                 self.assertEqual(parsed["agent"], agent)
                 self.assertEqual(parsed["status"], "not_run")
+
+    def test_cli_missing_binary_fails_cleanly_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {**os.environ, "TMPDIR": td}
+            for agent, flag in (("pi", "--pi-bin"), ("opencode", "--opencode-bin")):
+                missing = Path(td) / f"missing-{agent}"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(HERE / "probe_extensions.py"),
+                        "--agent",
+                        agent,
+                        flag,
+                        str(missing),
+                    ],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(flag, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertNotIn(str(Path.home()), proc.stderr)
+                self.assertEqual(len(proc.stderr.strip().splitlines()), 1)
+
+    def test_run_probe_non_dry_handles_devnull_stdin_and_non_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake = _write_exec(
+                Path(td) / "fake-pi",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    "if sys.argv[1:] == ['--version']:\n"
+                    "    sys.stdout.write('1.12.0-fake\\n')\n"
+                    "    raise SystemExit(0)\n"
+                    "data = sys.stdin.read()\n"
+                    "assert data == '', f'expected EOF stdin, got {data!r}'\n"
+                    "log = os.environ['PASSDOWN_PROBE_LOG']\n"
+                    "with open(log, 'a', encoding='utf-8') as fh:\n"
+                    "    fh.write(json.dumps({'phase': 'module_top_level'}) + '\\n')\n"
+                    "    fh.write(json.dumps({'phase': 'factory_init', 'hasOn': True, 'apiMethods': ['on']}) + '\\n')\n"
+                    "sys.stdout.buffer.write(b'ok \\xff\\xfe\\n')\n"
+                    "sys.stderr.buffer.write(b'warn \\x80\\n')\n"
+                ),
+            )
+            with mock.patch.dict(os.environ, {"TMPDIR": td}, clear=False):
+                report = probe_extensions.run_probe("pi", str(fake), dry_run=False, keep_tmp=False, timeout_s=10)
+            self.assertEqual(report["version"], "1.12.0-fake")
+            self.assertEqual(len(report["cases"]), 4)
+            for case in report["cases"]:
+                self.assertEqual(case["status"], "ok")
+                self.assertTrue(case["extension_loaded"])
+                self.assertIn("\ufffd", case["stdout_preview"])
+                self.assertIn("\ufffd", case["stderr_preview"])
+
+    def test_run_probe_timeout_kills_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "child.pid"
+            fake = _write_exec(
+                Path(td) / "fake-hang",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import subprocess, sys, time\n"
+                    "if sys.argv[1:] == ['--version']:\n"
+                    "    sys.stdout.write('2.7.0-fake\\n')\n"
+                    "    raise SystemExit(0)\n"
+                    "child = subprocess.Popen(['sleep', '30'])\n"
+                    f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
+                    "time.sleep(30)\n"
+                ),
+            )
+            with mock.patch.dict(os.environ, {"TMPDIR": td}, clear=False):
+                report = probe_extensions.run_probe("opencode", str(fake), dry_run=False, keep_tmp=False, timeout_s=1)
+            self.assertTrue(all(case["status"] == "timeout" for case in report["cases"]))
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
 
 
 if __name__ == "__main__":
