@@ -100,6 +100,10 @@ Or through the project check runner:
 
 See [scripts/hook-probes/README.md](scripts/hook-probes/README.md) to run live or dry-run hook capability probes in throwaway workspaces.
 
+## Benchmark
+
+See [docs/BENCHMARK.md](docs/BENCHMARK.md) for the reproducible 20-task drifted-`CLAUDE.md` benchmark (`raw` vs `drifted_claude_md` vs `passdown`) and its raw telemetry in [scripts/benchmark/results/latest.json](scripts/benchmark/results/latest.json).
+
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE).

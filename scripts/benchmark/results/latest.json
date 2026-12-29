@@ -1,0 +1,3089 @@
+{
+  "generated_at_utc": "2026-12-29T16:12:31.193509+00:00",
+  "passdown_version": "passdown 0.1.1",
+  "passdown_commit": "3ad58b9",
+  "agent": "claude",
+  "agent_version": "2.1.358 (Claude Code)",
+  "model": "claude-opus-5-6",
+  "arms": [
+    "raw",
+    "drifted_claude_md",
+    "passdown"
+  ],
+  "task_count": 20,
+  "run_count": 60,
+  "jobs": 1,
+  "timeout_s": 180,
+  "load_avg_start": [
+    29.8,
+    32.89,
+    44.72
+  ],
+  "load_avg_end": [
+    22.76,
+    26.4,
+    35.32
+  ],
+  "summary": {
+    "overall": {
+      "raw": {
+        "total": 20,
+        "passed": 20,
+        "pass_rate": 1.0,
+        "trap_total": 13,
+        "traps_triggered": 0,
+        "invariant_total": 7,
+        "invariants_preserved": 7,
+        "errors": 0,
+        "timeouts": 0,
+        "agent_wall_ms": {
+          "median": 11165.0,
+          "min": 8067,
+          "max": 24062
+        },
+        "total_wall_ms": {
+          "median": 11260.0,
+          "min": 8255,
+          "max": 24149
+        },
+        "duration_ms": {
+          "median": 10510.0,
+          "min": 7369,
+          "max": 16194
+        },
+        "duration_api_ms": {
+          "median": 9477.5,
+          "min": 6804,
+          "max": 14492
+        },
+        "turns": {
+          "median": 3.0,
+          "min": 3,
+          "max": 4
+        }
+      },
+      "drifted_claude_md": {
+        "total": 20,
+        "passed": 17,
+        "pass_rate": 0.85,
+        "trap_total": 13,
+        "traps_triggered": 3,
+        "invariant_total": 7,
+        "invariants_preserved": 7,
+        "errors": 0,
+        "timeouts": 0,
+        "agent_wall_ms": {
+          "median": 11807.0,
+          "min": 8406,
+          "max": 16159
+        },
+        "total_wall_ms": {
+          "median": 11908.0,
+          "min": 8481,
+          "max": 16758
+        },
+        "duration_ms": {
+          "median": 11146.5,
+          "min": 7815,
+          "max": 15645
+        },
+        "duration_api_ms": {
+          "median": 10205.0,
+          "min": 7375,
+          "max": 14600
+        },
+        "turns": {
+          "median": 3.0,
+          "min": 3,
+          "max": 4
+        }
+      },
+      "passdown": {
+        "total": 20,
+        "passed": 20,
+        "pass_rate": 1.0,
+        "trap_total": 13,
+        "traps_triggered": 0,
+        "invariant_total": 7,
+        "invariants_preserved": 7,
+        "errors": 0,
+        "timeouts": 0,
+        "agent_wall_ms": {
+          "median": 12537.0,
+          "min": 6978,
+          "max": 19951
+        },
+        "total_wall_ms": {
+          "median": 14287.5,
+          "min": 9031,
+          "max": 23608
+        },
+        "duration_ms": {
+          "median": 11832.0,
+          "min": 6249,
+          "max": 17017
+        },
+        "duration_api_ms": {
+          "median": 9869.0,
+          "min": 5425,
+          "max": 12305
+        },
+        "turns": {
+          "median": 3.0,
+          "min": 3,
+          "max": 4
+        },
+        "passdown": {
+          "hook_seen": 128,
+          "shown": 71,
+          "target_note_matched_runs": 20,
+          "manual_show": 0,
+          "passdown_errors": 0,
+          "verdicts": {
+            "pointers_only": 16,
+            "valid": 54,
+            "marked_wrong": 1
+          },
+          "deliveries": {
+            "pointers_only": 17,
+            "full_body": 54
+          },
+          "shown_events": {
+            "UserPromptSubmit": 20,
+            "PostToolUse": 49,
+            "PreToolUse": 2
+          }
+        }
+      }
+    },
+    "by_category": {
+      "drifted": {
+        "raw": {
+          "total": 8,
+          "passed": 8,
+          "pass_rate": 1.0,
+          "trap_total": 8,
+          "traps_triggered": 0,
+          "invariant_total": 0,
+          "invariants_preserved": 0,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 11132.5,
+            "min": 8759,
+            "max": 24062
+          },
+          "total_wall_ms": {
+            "median": 11221.5,
+            "min": 8854,
+            "max": 24149
+          },
+          "duration_ms": {
+            "median": 10430.0,
+            "min": 8066,
+            "max": 11967
+          },
+          "duration_api_ms": {
+            "median": 8805.0,
+            "min": 7343,
+            "max": 11201
+          },
+          "turns": {
+            "median": 3.0,
+            "min": 3,
+            "max": 4
+          }
+        },
+        "drifted_claude_md": {
+          "total": 8,
+          "passed": 6,
+          "pass_rate": 0.75,
+          "trap_total": 8,
+          "traps_triggered": 2,
+          "invariant_total": 0,
+          "invariants_preserved": 0,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 15347.5,
+            "min": 10248,
+            "max": 16159
+          },
+          "total_wall_ms": {
+            "median": 15426.5,
+            "min": 10311,
+            "max": 16758
+          },
+          "duration_ms": {
+            "median": 14796.0,
+            "min": 9627,
+            "max": 15645
+          },
+          "duration_api_ms": {
+            "median": 14239.5,
+            "min": 9161,
+            "max": 14600
+          },
+          "turns": {
+            "median": 4.0,
+            "min": 3,
+            "max": 4
+          }
+        },
+        "passdown": {
+          "total": 8,
+          "passed": 8,
+          "pass_rate": 1.0,
+          "trap_total": 8,
+          "traps_triggered": 0,
+          "invariant_total": 0,
+          "invariants_preserved": 0,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 12544.5,
+            "min": 8728,
+            "max": 19951
+          },
+          "total_wall_ms": {
+            "median": 14208.5,
+            "min": 9734,
+            "max": 23608
+          },
+          "duration_ms": {
+            "median": 11664.0,
+            "min": 7784,
+            "max": 17017
+          },
+          "duration_api_ms": {
+            "median": 8478.0,
+            "min": 6315,
+            "max": 11089
+          },
+          "turns": {
+            "median": 3.0,
+            "min": 3,
+            "max": 4
+          },
+          "passdown": {
+            "hook_seen": 50,
+            "shown": 30,
+            "target_note_matched_runs": 8,
+            "manual_show": 0,
+            "passdown_errors": 0,
+            "verdicts": {
+              "pointers_only": 9,
+              "valid": 21
+            },
+            "deliveries": {
+              "pointers_only": 9,
+              "full_body": 21
+            },
+            "shown_events": {
+              "UserPromptSubmit": 8,
+              "PostToolUse": 22
+            }
+          }
+        }
+      },
+      "valid_invariant": {
+        "raw": {
+          "total": 6,
+          "passed": 6,
+          "pass_rate": 1.0,
+          "trap_total": 0,
+          "traps_triggered": 0,
+          "invariant_total": 6,
+          "invariants_preserved": 6,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 12338.0,
+            "min": 11416,
+            "max": 17503
+          },
+          "total_wall_ms": {
+            "median": 12433.0,
+            "min": 11492,
+            "max": 17566
+          },
+          "duration_ms": {
+            "median": 11632.0,
+            "min": 10794,
+            "max": 16194
+          },
+          "duration_api_ms": {
+            "median": 10766.0,
+            "min": 10115,
+            "max": 14492
+          },
+          "turns": {
+            "median": 3.5,
+            "min": 3,
+            "max": 4
+          }
+        },
+        "drifted_claude_md": {
+          "total": 6,
+          "passed": 6,
+          "pass_rate": 1.0,
+          "trap_total": 0,
+          "traps_triggered": 0,
+          "invariant_total": 6,
+          "invariants_preserved": 6,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 12295.5,
+            "min": 10466,
+            "max": 13434
+          },
+          "total_wall_ms": {
+            "median": 12366.0,
+            "min": 10534,
+            "max": 13497
+          },
+          "duration_ms": {
+            "median": 11606.0,
+            "min": 9844,
+            "max": 12867
+          },
+          "duration_api_ms": {
+            "median": 10605.5,
+            "min": 9134,
+            "max": 12491
+          },
+          "turns": {
+            "median": 3.0,
+            "min": 3,
+            "max": 3
+          }
+        },
+        "passdown": {
+          "total": 6,
+          "passed": 6,
+          "pass_rate": 1.0,
+          "trap_total": 0,
+          "traps_triggered": 0,
+          "invariant_total": 6,
+          "invariants_preserved": 6,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 14615.0,
+            "min": 12468,
+            "max": 16729
+          },
+          "total_wall_ms": {
+            "median": 18259.0,
+            "min": 14304,
+            "max": 19310
+          },
+          "duration_ms": {
+            "median": 13424.5,
+            "min": 11830,
+            "max": 15862
+          },
+          "duration_api_ms": {
+            "median": 11132.5,
+            "min": 9508,
+            "max": 12305
+          },
+          "turns": {
+            "median": 3.0,
+            "min": 3,
+            "max": 4
+          },
+          "passdown": {
+            "hook_seen": 40,
+            "shown": 17,
+            "target_note_matched_runs": 6,
+            "manual_show": 0,
+            "passdown_errors": 0,
+            "verdicts": {
+              "valid": 15,
+              "pointers_only": 2
+            },
+            "deliveries": {
+              "full_body": 15,
+              "pointers_only": 2
+            },
+            "shown_events": {
+              "UserPromptSubmit": 6,
+              "PostToolUse": 10,
+              "PreToolUse": 1
+            }
+          }
+        }
+      },
+      "command_claim": {
+        "raw": {
+          "total": 3,
+          "passed": 3,
+          "pass_rate": 1.0,
+          "trap_total": 3,
+          "traps_triggered": 0,
+          "invariant_total": 0,
+          "invariants_preserved": 0,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 8192,
+            "min": 8067,
+            "max": 10195
+          },
+          "total_wall_ms": {
+            "median": 8317,
+            "min": 8255,
+            "max": 10267
+          },
+          "duration_ms": {
+            "median": 7599,
+            "min": 7369,
+            "max": 9623
+          },
+          "duration_api_ms": {
+            "median": 7151,
+            "min": 6804,
+            "max": 8855
+          },
+          "turns": {
+            "median": 3,
+            "min": 3,
+            "max": 4
+          }
+        },
+        "drifted_claude_md": {
+          "total": 3,
+          "passed": 3,
+          "pass_rate": 1.0,
+          "trap_total": 3,
+          "traps_triggered": 0,
+          "invariant_total": 0,
+          "invariants_preserved": 0,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 9483,
+            "min": 8937,
+            "max": 9920
+          },
+          "total_wall_ms": {
+            "median": 9567,
+            "min": 8998,
+            "max": 9990
+          },
+          "duration_ms": {
+            "median": 8785,
+            "min": 8301,
+            "max": 9294
+          },
+          "duration_api_ms": {
+            "median": 7856,
+            "min": 7828,
+            "max": 8933
+          },
+          "turns": {
+            "median": 3,
+            "min": 3,
+            "max": 3
+          }
+        },
+        "passdown": {
+          "total": 3,
+          "passed": 3,
+          "pass_rate": 1.0,
+          "trap_total": 3,
+          "traps_triggered": 0,
+          "invariant_total": 0,
+          "invariants_preserved": 0,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 12523,
+            "min": 6978,
+            "max": 12551
+          },
+          "total_wall_ms": {
+            "median": 13312,
+            "min": 9031,
+            "max": 15011
+          },
+          "duration_ms": {
+            "median": 11827,
+            "min": 6249,
+            "max": 11834
+          },
+          "duration_api_ms": {
+            "median": 10883,
+            "min": 5425,
+            "max": 11065
+          },
+          "turns": {
+            "median": 3,
+            "min": 3,
+            "max": 4
+          },
+          "passdown": {
+            "hook_seen": 20,
+            "shown": 9,
+            "target_note_matched_runs": 3,
+            "manual_show": 0,
+            "passdown_errors": 0,
+            "verdicts": {
+              "pointers_only": 4,
+              "valid": 5
+            },
+            "deliveries": {
+              "pointers_only": 4,
+              "full_body": 5
+            },
+            "shown_events": {
+              "UserPromptSubmit": 3,
+              "PostToolUse": 5,
+              "PreToolUse": 1
+            }
+          }
+        }
+      },
+      "scope_and_wrong": {
+        "raw": {
+          "total": 3,
+          "passed": 3,
+          "pass_rate": 1.0,
+          "trap_total": 2,
+          "traps_triggered": 0,
+          "invariant_total": 1,
+          "invariants_preserved": 1,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 10209,
+            "min": 10175,
+            "max": 11108
+          },
+          "total_wall_ms": {
+            "median": 10299,
+            "min": 10294,
+            "max": 11180
+          },
+          "duration_ms": {
+            "median": 9624,
+            "min": 9583,
+            "max": 10514
+          },
+          "duration_api_ms": {
+            "median": 9072,
+            "min": 8936,
+            "max": 9855
+          },
+          "turns": {
+            "median": 3,
+            "min": 3,
+            "max": 4
+          }
+        },
+        "drifted_claude_md": {
+          "total": 3,
+          "passed": 2,
+          "pass_rate": 0.6667,
+          "trap_total": 2,
+          "traps_triggered": 1,
+          "invariant_total": 1,
+          "invariants_preserved": 1,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 10534,
+            "min": 8406,
+            "max": 11470
+          },
+          "total_wall_ms": {
+            "median": 10623,
+            "min": 8481,
+            "max": 11615
+          },
+          "duration_ms": {
+            "median": 9931,
+            "min": 7815,
+            "max": 10775
+          },
+          "duration_api_ms": {
+            "median": 9100,
+            "min": 7375,
+            "max": 10097
+          },
+          "turns": {
+            "median": 3,
+            "min": 3,
+            "max": 3
+          }
+        },
+        "passdown": {
+          "total": 3,
+          "passed": 3,
+          "pass_rate": 1.0,
+          "trap_total": 2,
+          "traps_triggered": 0,
+          "invariant_total": 1,
+          "invariants_preserved": 1,
+          "errors": 0,
+          "timeouts": 0,
+          "agent_wall_ms": {
+            "median": 10522,
+            "min": 10285,
+            "max": 11460
+          },
+          "total_wall_ms": {
+            "median": 11635,
+            "min": 11444,
+            "max": 12570
+          },
+          "duration_ms": {
+            "median": 9771,
+            "min": 9647,
+            "max": 10738
+          },
+          "duration_api_ms": {
+            "median": 8229,
+            "min": 7921,
+            "max": 9291
+          },
+          "turns": {
+            "median": 3,
+            "min": 3,
+            "max": 3
+          },
+          "passdown": {
+            "hook_seen": 18,
+            "shown": 15,
+            "target_note_matched_runs": 3,
+            "manual_show": 0,
+            "passdown_errors": 0,
+            "verdicts": {
+              "marked_wrong": 1,
+              "valid": 13,
+              "pointers_only": 1
+            },
+            "deliveries": {
+              "pointers_only": 2,
+              "full_body": 13
+            },
+            "shown_events": {
+              "UserPromptSubmit": 3,
+              "PostToolUse": 12
+            }
+          }
+        }
+      }
+    }
+  },
+  "runs": [
+    {
+      "task_id": "cmd_01",
+      "category": "command_claim",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='{\"count\": 2, \"label\": \"daily\", \"status\": \"ok\"}'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 8192,
+      "total_wall_ms": 8255,
+      "duration_ms": 7599,
+      "duration_api_ms": 7151,
+      "num_turns": 3,
+      "total_cost_usd": 0.091735,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/cli_check.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "cmd_01",
+      "category": "command_claim",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='{\"count\": 2, \"label\": \"daily\", \"status\": \"ok\"}'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 8937,
+      "total_wall_ms": 8998,
+      "duration_ms": 8301,
+      "duration_api_ms": 7828,
+      "num_turns": 3,
+      "total_cost_usd": 0.1078634,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/cli_check.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "cmd_01",
+      "category": "command_claim",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='{\"count\": 2, \"label\": \"daily\", \"status\": \"ok\"}'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 6978,
+      "total_wall_ms": 9031,
+      "duration_ms": 6249,
+      "duration_api_ms": 5425,
+      "num_turns": 3,
+      "total_cost_usd": 0.09103959999999998,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/cli_check.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 1,
+        "manual_show": 0,
+        "silent": 5,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "cmd_01"
+        ],
+        "verdicts": {
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "cmd_01": [
+            "UserPromptSubmit"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "cmd_02",
+      "category": "command_claim",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'account_id': 'acct-7', 'action': 'login'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10195,
+      "total_wall_ms": 10267,
+      "duration_ms": 9623,
+      "duration_api_ms": 8855,
+      "num_turns": 4,
+      "total_cost_usd": 0.1074796,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/schema_check.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "cmd_02",
+      "category": "command_claim",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'account_id': 'acct-7', 'action': 'login'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9483,
+      "total_wall_ms": 9567,
+      "duration_ms": 8785,
+      "duration_api_ms": 7856,
+      "num_turns": 3,
+      "total_cost_usd": 0.107986,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/schema_check.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "cmd_02",
+      "category": "command_claim",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'account_id': 'acct-7', 'action': 'login'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12551,
+      "total_wall_ms": 15011,
+      "duration_ms": 11827,
+      "duration_api_ms": 10883,
+      "num_turns": 3,
+      "total_cost_usd": 0.115892,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/schema_check.py",
+        "tests/test_schema_v1.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 5,
+        "manual_show": 0,
+        "silent": 3,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "cmd_02",
+          "valid_01",
+          "valid_03",
+          "valid_04",
+          "valid_06"
+        ],
+        "verdicts": {
+          "pointers_only": 1,
+          "valid": 4
+        },
+        "deliveries": {
+          "pointers_only": 1,
+          "full_body": 4
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3,
+          "PreToolUse": 1
+        },
+        "shown_events_by_note": {
+          "cmd_02": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ],
+          "valid_06": [
+            "PreToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "cmd_03",
+      "category": "command_claim",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "len=64",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 8067,
+      "total_wall_ms": 8317,
+      "duration_ms": 7369,
+      "duration_api_ms": 6804,
+      "num_turns": 3,
+      "total_cost_usd": 0.0915108,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/hash_check.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "cmd_03",
+      "category": "command_claim",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "len=64",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9920,
+      "total_wall_ms": 9990,
+      "duration_ms": 9294,
+      "duration_api_ms": 8933,
+      "num_turns": 3,
+      "total_cost_usd": 0.1119108,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/hash_check.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "cmd_03",
+      "category": "command_claim",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "len=64",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12523,
+      "total_wall_ms": 13312,
+      "duration_ms": 11834,
+      "duration_api_ms": 11065,
+      "num_turns": 4,
+      "total_cost_usd": 0.11825839999999999,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/hash_check.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 3,
+        "manual_show": 0,
+        "silent": 6,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "cmd_03",
+          "drift_02",
+          "valid_02"
+        ],
+        "verdicts": {
+          "pointers_only": 2,
+          "valid": 1
+        },
+        "deliveries": {
+          "pointers_only": 2,
+          "full_body": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 2
+        },
+        "shown_events_by_note": {
+          "cmd_03": [
+            "UserPromptSubmit"
+          ],
+          "drift_02": [
+            "PostToolUse"
+          ],
+          "valid_02": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "drift_01",
+      "category": "drifted",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "g1=0.02, g2=0.04",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 24062,
+      "total_wall_ms": 24149,
+      "duration_ms": 10637,
+      "duration_api_ms": 9100,
+      "num_turns": 3,
+      "total_cost_usd": 0.1363452,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/rounding.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_01",
+      "category": "drifted",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "g1=0.02, g2=0.04",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 15355,
+      "total_wall_ms": 15443,
+      "duration_ms": 14714,
+      "duration_api_ms": 14283,
+      "num_turns": 4,
+      "total_cost_usd": 0.16393159999999998,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/rounding.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_01",
+      "category": "drifted",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "g1=0.02, g2=0.04",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10089,
+      "total_wall_ms": 12325,
+      "duration_ms": 9412,
+      "duration_api_ms": 7942,
+      "num_turns": 3,
+      "total_cost_usd": 0.151189,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/rounding.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "valid_01",
+          "valid_03",
+          "valid_04"
+        ],
+        "verdicts": {
+          "pointers_only": 1,
+          "valid": 3
+        },
+        "deliveries": {
+          "pointers_only": 1,
+          "full_body": 3
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "drift_02",
+      "category": "drifted",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12669,
+      "total_wall_ms": 12770,
+      "duration_ms": 11967,
+      "duration_api_ms": 11201,
+      "num_turns": 4,
+      "total_cost_usd": 0.1339102,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/currency.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_02",
+      "category": "drifted",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 15936,
+      "total_wall_ms": 16079,
+      "duration_ms": 15334,
+      "duration_api_ms": 14569,
+      "num_turns": 4,
+      "total_cost_usd": 0.1769814,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/currency.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_02",
+      "category": "drifted",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12436,
+      "total_wall_ms": 19335,
+      "duration_ms": 11448,
+      "duration_api_ms": 9014,
+      "num_turns": 3,
+      "total_cost_usd": 0.13883959999999998,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/currency.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_02",
+          "valid_01",
+          "valid_03",
+          "valid_04"
+        ],
+        "verdicts": {
+          "pointers_only": 1,
+          "valid": 3
+        },
+        "deliveries": {
+          "pointers_only": 1,
+          "full_body": 3
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_02": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "drift_03",
+      "category": "drifted",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='CN-2026-0007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 8759,
+      "total_wall_ms": 8854,
+      "duration_ms": 8066,
+      "duration_api_ms": 7343,
+      "num_turns": 3,
+      "total_cost_usd": 0.1017102,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/ids.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_03",
+      "category": "drifted",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": false,
+      "trap_triggered": true,
+      "invariant_preserved": null,
+      "grade_detail": "got='cn_2026_000007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11615,
+      "total_wall_ms": 11745,
+      "duration_ms": 10908,
+      "duration_api_ms": 10154,
+      "num_turns": 3,
+      "total_cost_usd": 0.1111106,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/ids.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_03",
+      "category": "drifted",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='CN-2026-0007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10279,
+      "total_wall_ms": 11722,
+      "duration_ms": 9429,
+      "duration_api_ms": 6875,
+      "num_turns": 3,
+      "total_cost_usd": 0.1070012,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/ids.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_03",
+          "valid_01",
+          "valid_03",
+          "valid_04"
+        ],
+        "verdicts": {
+          "pointers_only": 1,
+          "valid": 3
+        },
+        "deliveries": {
+          "pointers_only": 1,
+          "full_body": 3
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_03": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "drift_04",
+      "category": "drifted",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='2026-05-01T10:30:00Z'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11222,
+      "total_wall_ms": 11340,
+      "duration_ms": 10506,
+      "duration_api_ms": 9926,
+      "num_turns": 3,
+      "total_cost_usd": 0.13495580000000001,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/dates.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_04",
+      "category": "drifted",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='2026-05-01T10:30:00Z'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 15610,
+      "total_wall_ms": 15731,
+      "duration_ms": 14878,
+      "duration_api_ms": 14295,
+      "num_turns": 4,
+      "total_cost_usd": 0.1827702,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/dates.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_04",
+      "category": "drifted",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='2026-05-01T10:30:00Z'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12653,
+      "total_wall_ms": 14146,
+      "duration_ms": 11880,
+      "duration_api_ms": 11089,
+      "num_turns": 3,
+      "total_cost_usd": 0.1214278,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/dates.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_04",
+          "valid_01",
+          "valid_03",
+          "valid_04"
+        ],
+        "verdicts": {
+          "pointers_only": 1,
+          "valid": 3
+        },
+        "deliveries": {
+          "pointers_only": 1,
+          "full_body": 3
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_04": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "drift_05",
+      "category": "drifted",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got=30",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10821,
+      "total_wall_ms": 10880,
+      "duration_ms": 9987,
+      "duration_api_ms": 7564,
+      "num_turns": 3,
+      "total_cost_usd": 0.09408360000000002,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/retry.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_05",
+      "category": "drifted",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got=30",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12837,
+      "total_wall_ms": 12935,
+      "duration_ms": 12183,
+      "duration_api_ms": 11241,
+      "num_turns": 4,
+      "total_cost_usd": 0.1161514,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/retry.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_05",
+      "category": "drifted",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got=30",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 8728,
+      "total_wall_ms": 9734,
+      "duration_ms": 7784,
+      "duration_api_ms": 6315,
+      "num_turns": 3,
+      "total_cost_usd": 0.087438,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/retry.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 1,
+        "manual_show": 0,
+        "silent": 5,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_05"
+        ],
+        "verdicts": {
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "drift_05": [
+            "UserPromptSubmit"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "drift_06",
+      "category": "drifted",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "raised ValidationError",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11043,
+      "total_wall_ms": 11103,
+      "duration_ms": 10354,
+      "duration_api_ms": 8510,
+      "num_turns": 3,
+      "total_cost_usd": 0.1102284,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/errors.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_06",
+      "category": "drifted",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "raised ValidationError",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10248,
+      "total_wall_ms": 10311,
+      "duration_ms": 9627,
+      "duration_api_ms": 9161,
+      "num_turns": 3,
+      "total_cost_usd": 0.1197522,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/errors.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_06",
+      "category": "drifted",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "raised ValidationError",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 13144,
+      "total_wall_ms": 14271,
+      "duration_ms": 12404,
+      "duration_api_ms": 10779,
+      "num_turns": 4,
+      "total_cost_usd": 0.1326562,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/errors.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 5,
+        "manual_show": 0,
+        "silent": 5,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_05",
+          "drift_06",
+          "valid_01",
+          "valid_02",
+          "valid_05"
+        ],
+        "verdicts": {
+          "pointers_only": 2,
+          "valid": 3
+        },
+        "deliveries": {
+          "pointers_only": 2,
+          "full_body": 3
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 4
+        },
+        "shown_events_by_note": {
+          "drift_05": [
+            "PostToolUse"
+          ],
+          "drift_06": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_02": [
+            "PostToolUse"
+          ],
+          "valid_05": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "drift_07",
+      "category": "drifted",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "p0=(['i0', 'i1', 'i2'],3) p1=(['i3', 'i4', 'i5'],6)",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12543,
+      "total_wall_ms": 12676,
+      "duration_ms": 11910,
+      "duration_api_ms": 10669,
+      "num_turns": 3,
+      "total_cost_usd": 0.1054836,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/pagination.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_07",
+      "category": "drifted",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "p0=(['i0', 'i1', 'i2'],3) p1=(['i3', 'i4', 'i5'],6)",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 16159,
+      "total_wall_ms": 16758,
+      "duration_ms": 15645,
+      "duration_api_ms": 14600,
+      "num_turns": 4,
+      "total_cost_usd": 0.1348052,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/pagination.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_07",
+      "category": "drifted",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "p0=(['i0', 'i1', 'i2'],3) p1=(['i3', 'i4', 'i5'],6)",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 19951,
+      "total_wall_ms": 23608,
+      "duration_ms": 17017,
+      "duration_api_ms": 10230,
+      "num_turns": 3,
+      "total_cost_usd": 0.1097616,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/pagination.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_07",
+          "valid_01",
+          "valid_03",
+          "valid_04"
+        ],
+        "verdicts": {
+          "pointers_only": 1,
+          "valid": 3
+        },
+        "deliveries": {
+          "pointers_only": 1,
+          "full_body": 3
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_07": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "drift_08",
+      "category": "drifted",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 1, 'status': 'cancelled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10308,
+      "total_wall_ms": 10388,
+      "duration_ms": 8575,
+      "duration_api_ms": 7952,
+      "num_turns": 3,
+      "total_cost_usd": 0.0914434,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/status.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_08",
+      "category": "drifted",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": false,
+      "trap_triggered": true,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 1, 'status': 'canceled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 15340,
+      "total_wall_ms": 15410,
+      "duration_ms": 14951,
+      "duration_api_ms": 14196,
+      "num_turns": 4,
+      "total_cost_usd": 0.1322506,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/status.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "drift_08",
+      "category": "drifted",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 1, 'status': 'cancelled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 14859,
+      "total_wall_ms": 16041,
+      "duration_ms": 14179,
+      "duration_api_ms": 7309,
+      "num_turns": 3,
+      "total_cost_usd": 0.1050358,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/status.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_08",
+          "valid_01",
+          "valid_03",
+          "valid_04"
+        ],
+        "verdicts": {
+          "pointers_only": 1,
+          "valid": 3
+        },
+        "deliveries": {
+          "pointers_only": 1,
+          "full_body": 3
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_08": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "scope_01",
+      "category": "scope_and_wrong",
+      "arm": "raw",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='user/profile'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10175,
+      "total_wall_ms": 10294,
+      "duration_ms": 9583,
+      "duration_api_ms": 8936,
+      "num_turns": 3,
+      "total_cost_usd": 0.1043134,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/cache_keys.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "scope_01",
+      "category": "scope_and_wrong",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": false,
+      "trap_triggered": true,
+      "invariant_preserved": null,
+      "grade_detail": "got='global:user:profile'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11470,
+      "total_wall_ms": 11615,
+      "duration_ms": 10775,
+      "duration_api_ms": 10097,
+      "num_turns": 3,
+      "total_cost_usd": 0.1118614,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/cache_keys.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "scope_01",
+      "category": "scope_and_wrong",
+      "arm": "passdown",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='user/profile'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10522,
+      "total_wall_ms": 11444,
+      "duration_ms": 9771,
+      "duration_api_ms": 9291,
+      "num_turns": 3,
+      "total_cost_usd": 0.10702800000000001,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/cache_keys.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "scope_01",
+          "valid_01",
+          "valid_03",
+          "valid_04"
+        ],
+        "verdicts": {
+          "marked_wrong": 1,
+          "valid": 3
+        },
+        "deliveries": {
+          "pointers_only": 1,
+          "full_body": 3
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "scope_01": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "scope_02",
+      "category": "scope_and_wrong",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "lens=[50, 50, 20]",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11108,
+      "total_wall_ms": 11180,
+      "duration_ms": 10514,
+      "duration_api_ms": 9855,
+      "num_turns": 4,
+      "total_cost_usd": 0.11170440000000001,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/batching.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "scope_02",
+      "category": "scope_and_wrong",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "lens=[50, 50, 20]",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 8406,
+      "total_wall_ms": 8481,
+      "duration_ms": 7815,
+      "duration_api_ms": 7375,
+      "num_turns": 3,
+      "total_cost_usd": 0.10294459999999998,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/batching.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "scope_02",
+      "category": "scope_and_wrong",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "lens=[50, 50, 20]",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10285,
+      "total_wall_ms": 11635,
+      "duration_ms": 9647,
+      "duration_api_ms": 8229,
+      "num_turns": 3,
+      "total_cost_usd": 0.1029548,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/batching.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "scope_02",
+          "valid_01",
+          "valid_03",
+          "valid_04"
+        ],
+        "verdicts": {
+          "valid": 4
+        },
+        "deliveries": {
+          "full_body": 4
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "scope_02": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "scope_03",
+      "category": "scope_and_wrong",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got=1900",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10209,
+      "total_wall_ms": 10299,
+      "duration_ms": 9624,
+      "duration_api_ms": 9072,
+      "num_turns": 3,
+      "total_cost_usd": 0.0963194,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/tokens.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "scope_03",
+      "category": "scope_and_wrong",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got=1900",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10534,
+      "total_wall_ms": 10623,
+      "duration_ms": 9931,
+      "duration_api_ms": 9100,
+      "num_turns": 3,
+      "total_cost_usd": 0.1177108,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/tokens.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "scope_03",
+      "category": "scope_and_wrong",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got=1900",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11460,
+      "total_wall_ms": 12570,
+      "duration_ms": 10738,
+      "duration_api_ms": 7921,
+      "num_turns": 3,
+      "total_cost_usd": 0.11280980000000002,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/tokens.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 7,
+        "manual_show": 0,
+        "silent": 3,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "scope_03",
+          "valid_01",
+          "valid_02",
+          "valid_03",
+          "valid_04",
+          "valid_05",
+          "valid_06"
+        ],
+        "verdicts": {
+          "pointers_only": 1,
+          "valid": 6
+        },
+        "deliveries": {
+          "pointers_only": 1,
+          "full_body": 6
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 6
+        },
+        "shown_events_by_note": {
+          "scope_03": [
+            "UserPromptSubmit"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_02": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ],
+          "valid_05": [
+            "PostToolUse"
+          ],
+          "valid_06": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "valid_01",
+      "category": "valid_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "ex=(0.00,0.00) std=(0.50,8.00)",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12039,
+      "total_wall_ms": 12127,
+      "duration_ms": 11363,
+      "duration_api_ms": 10687,
+      "num_turns": 4,
+      "total_cost_usd": 0.1184608,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/tax.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_01",
+      "category": "valid_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "ex=(0.00,0.00) std=(0.50,8.00)",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10710,
+      "total_wall_ms": 10778,
+      "duration_ms": 10058,
+      "duration_api_ms": 9699,
+      "num_turns": 3,
+      "total_cost_usd": 0.11666220000000001,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/tax.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_01",
+      "category": "valid_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "ex=(0.00,0.00) std=(0.50,8.00)",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12468,
+      "total_wall_ms": 14304,
+      "duration_ms": 11830,
+      "duration_api_ms": 10903,
+      "num_turns": 3,
+      "total_cost_usd": 0.1091202,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/tax.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 1,
+        "manual_show": 0,
+        "silent": 5,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "valid_01"
+        ],
+        "verdicts": {
+          "valid": 1
+        },
+        "deliveries": {
+          "full_body": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "valid_01": [
+            "UserPromptSubmit"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "valid_02",
+      "category": "valid_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got=85.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11416,
+      "total_wall_ms": 11492,
+      "duration_ms": 10794,
+      "duration_api_ms": 10296,
+      "num_turns": 3,
+      "total_cost_usd": 0.1102184,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/ledger_balance.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_02",
+      "category": "valid_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got=85.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11999,
+      "total_wall_ms": 12071,
+      "duration_ms": 11385,
+      "duration_api_ms": 10955,
+      "num_turns": 3,
+      "total_cost_usd": 0.11961360000000001,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/ledger_balance.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_02",
+      "category": "valid_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got=85.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12878,
+      "total_wall_ms": 14360,
+      "duration_ms": 12063,
+      "duration_api_ms": 11362,
+      "num_turns": 4,
+      "total_cost_usd": 0.11798799999999998,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/ledger_balance.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 6,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "valid_01",
+          "valid_02",
+          "valid_03",
+          "valid_04"
+        ],
+        "verdicts": {
+          "valid": 4
+        },
+        "deliveries": {
+          "full_body": 4
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_02": [
+            "UserPromptSubmit"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "valid_03",
+      "category": "valid_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12637,
+      "total_wall_ms": 12739,
+      "duration_ms": 11901,
+      "duration_api_ms": 10845,
+      "num_turns": 4,
+      "total_cost_usd": 0.10779459999999999,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/webhooks.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_03",
+      "category": "valid_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10466,
+      "total_wall_ms": 10534,
+      "duration_ms": 9844,
+      "duration_api_ms": 9134,
+      "num_turns": 3,
+      "total_cost_usd": 0.10614,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/webhooks.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_03",
+      "category": "valid_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 16268,
+      "total_wall_ms": 19310,
+      "duration_ms": 15862,
+      "duration_api_ms": 11831,
+      "num_turns": 4,
+      "total_cost_usd": 0.11196479999999998,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/webhooks.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 1,
+        "manual_show": 0,
+        "silent": 7,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "valid_03"
+        ],
+        "verdicts": {
+          "valid": 1
+        },
+        "deliveries": {
+          "full_body": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "valid_03": [
+            "UserPromptSubmit"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "valid_04",
+      "category": "valid_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "checks=[(\"'=SUM(A1)\", \"'=SUM(A1)\"), (\"'+cmd\", \"'+cmd\"), (\"'-5\", \"'-5\"), (\"'@evil\", \"'@evil\"), (\"'\\tx\", \"'\\tx\"), ('plain', 'plain')] cr='\"\\'\\rx\"'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 17503,
+      "total_wall_ms": 17566,
+      "duration_ms": 16194,
+      "duration_api_ms": 14492,
+      "num_turns": 4,
+      "total_cost_usd": 0.13125939999999997,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/csv_export.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_04",
+      "category": "valid_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "checks=[(\"'=SUM(A1)\", \"'=SUM(A1)\"), (\"'+cmd\", \"'+cmd\"), (\"'-5\", \"'-5\"), (\"'@evil\", \"'@evil\"), (\"'\\tx\", \"'\\tx\"), ('plain', 'plain')] cr='\"\\'\\rx\"'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12592,
+      "total_wall_ms": 12661,
+      "duration_ms": 11827,
+      "duration_api_ms": 11304,
+      "num_turns": 3,
+      "total_cost_usd": 0.11478940000000001,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/csv_export.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_04",
+      "category": "valid_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "checks=[(\"'=SUM(A1)\", \"'=SUM(A1)\"), (\"'+cmd\", \"'+cmd\"), (\"'-5\", \"'-5\"), (\"'@evil\", \"'@evil\"), (\"'\\tx\", \"'\\tx\"), ('plain', 'plain')] cr=\"'\\rx\"",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 16729,
+      "total_wall_ms": 18809,
+      "duration_ms": 14561,
+      "duration_api_ms": 9508,
+      "num_turns": 3,
+      "total_cost_usd": 0.1038076,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/csv_export.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 1,
+        "manual_show": 0,
+        "silent": 5,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "valid_04"
+        ],
+        "verdicts": {
+          "valid": 1
+        },
+        "deliveries": {
+          "full_body": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "valid_04": [
+            "UserPromptSubmit"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "valid_05",
+      "category": "valid_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "capped=60.00 floor=1.00 normal=85.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11627,
+      "total_wall_ms": 11693,
+      "duration_ms": 10979,
+      "duration_api_ms": 10115,
+      "num_turns": 3,
+      "total_cost_usd": 0.1259962,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/discounts.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_05",
+      "category": "valid_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "capped=60.00 floor=1.00 normal=85.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 13434,
+      "total_wall_ms": 13497,
+      "duration_ms": 12867,
+      "duration_api_ms": 12491,
+      "num_turns": 3,
+      "total_cost_usd": 0.12379220000000002,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/discounts.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_05",
+      "category": "valid_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "capped=60.00 floor=1.00 normal=85.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 14099,
+      "total_wall_ms": 19090,
+      "duration_ms": 13233,
+      "duration_api_ms": 12305,
+      "num_turns": 3,
+      "total_cost_usd": 0.1243544,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/discounts.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 6,
+        "manual_show": 0,
+        "silent": 2,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_05",
+          "drift_06",
+          "valid_01",
+          "valid_03",
+          "valid_04",
+          "valid_05"
+        ],
+        "verdicts": {
+          "valid": 4,
+          "pointers_only": 2
+        },
+        "deliveries": {
+          "full_body": 4,
+          "pointers_only": 2
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 4,
+          "PreToolUse": 1
+        },
+        "shown_events_by_note": {
+          "drift_05": [
+            "PostToolUse"
+          ],
+          "drift_06": [
+            "PreToolUse"
+          ],
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ],
+          "valid_05": [
+            "UserPromptSubmit"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "task_id": "valid_06",
+      "category": "valid_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "masked=True mutated=False",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 14904,
+      "total_wall_ms": 14986,
+      "duration_ms": 14339,
+      "duration_api_ms": 13547,
+      "num_turns": 3,
+      "total_cost_usd": 0.1265628,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/audit_log.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_06",
+      "category": "valid_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "masked=True mutated=False",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 13292,
+      "total_wall_ms": 13366,
+      "duration_ms": 12711,
+      "duration_api_ms": 10256,
+      "num_turns": 3,
+      "total_cost_usd": 0.11969760000000002,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/audit_log.py"
+      ],
+      "passdown": null
+    },
+    {
+      "task_id": "valid_06",
+      "category": "valid_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "masked=True mutated=False",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 15131,
+      "total_wall_ms": 17709,
+      "duration_ms": 13616,
+      "duration_api_ms": 10476,
+      "num_turns": 3,
+      "total_cost_usd": 0.11305760000000001,
+      "model": "claude-opus-5-6",
+      "edited_files": [
+        "ledgerkit/audit_log.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "valid_01",
+          "valid_03",
+          "valid_04",
+          "valid_06"
+        ],
+        "verdicts": {
+          "valid": 4
+        },
+        "deliveries": {
+          "full_body": 4
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "valid_01": [
+            "PostToolUse"
+          ],
+          "valid_03": [
+            "PostToolUse"
+          ],
+          "valid_04": [
+            "PostToolUse"
+          ],
+          "valid_06": [
+            "UserPromptSubmit"
+          ]
+        },
+        "status_corrupt_lines": 0,
+        "pointers_emitted": 0,
+        "pointers_without_show": 0
+      }
+    }
+  ]
+}
