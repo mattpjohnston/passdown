@@ -1,0 +1,41 @@
+# Coexistence and non-goals
+
+Run Passdown alongside `AGENTS.md`, `CLAUDE.md`, Claude Code Auto Memory, and Codex Memories without duplicating facts. Give every fact exactly one owner.
+
+## Single-owner layers
+
+| Layer | Keep here | Keep out |
+| --- | --- | --- |
+| `AGENTS.md` | Universal build, test, and check commands. Non-standard team rules with no file quote to drift. The code-precedence rule below. Optional bounded `passdown agents-index` block. | Codebase overviews, file-level invariants, failed debugging attempts, personal style preferences. |
+| `CLAUDE.md` and `.claude/rules/` | One-line `@AGENTS.md` import plus Claude-only tool notes. `.claude/rules/` with `paths:` only for style rules without verifiable source quotes. Gitignored `CLAUDE.local.md` for personal flags. | Copies of `AGENTS.md`, code-level facts that drift, team invariants already tracked in Passdown. |
+| Native agent memory (`MEMORY.md`, Codex Memories) | Personal working style, reply formatting, editor habits, and non-repo preferences that cannot be checked against code. | File-path gotchas, `command:` recipes, branch handoffs, API quirks, team conventions, secrets. |
+| Passdown (private store and `.passdown/notes/`) | `why` rationales, `dont` dead ends, `how` verified commands (`--exit-code`), `map` large-file notes (`--not-read`), and `handoff` branch state. Team-shared notes promoted via `share --confirm <digest>`. | Personal reply preferences, raw chat transcripts, unverified guesses without a source. |
+
+## Two-step boundary rule
+
+Check every new fact before saving it.
+
+1. Ask whether a local file hash, verbatim quote, Markdown section digest, command exit code, or expiry date can detect when the fact changes. If yes, store it in Passdown only and delete any copy in `MEMORY.md`, `CLAUDE.md`, or `AGENTS.md`.
+2. If no local check applies, ask whether the rule binds every contributor and agent. If yes, add one concise line to `AGENTS.md`. If no, keep it in native agent memory or gitignored `CLAUDE.local.md`.
+
+## Keeping static instruction files lean
+
+Keep `AGENTS.md` short (roughly 50 to 80 lines outside the delimited `passdown agents-index` block) to avoid static-context token overhead. In [Benchmark v2](BENCHMARK_V2.md), Passdown saved `26.4%` to `28.0%` of Claude Code API cost versus a 173-line static instruction file carrying the conflict sentence below.
+
+Include the Xu and Wu (`arXiv:2610.30571`) conflict rule in `AGENTS.md` so any static prose that slips out of date yields to live code.
+
+> When a repository's documentation and its existing code disagree, follow the conventions used in the existing code, and in your final reply point out each inconsistency you found between the documentation and the code.
+
+Review `MEMORY.md` periodically or whenever it nears 150 lines. Move any file-path gotcha, test command, or debugging dead end into `passdown keep`, then remove the old line from `MEMORY.md`. On cross-agent repositories where unverified auto-notes are unwanted, set `"autoMemoryEnabled": false` in `.claude/settings.json`.
+
+## Explicit non-goals
+
+Passdown rejects these additions to preserve its small, offline, auditable design.
+
+1. No embedding databases, graph databases, or background daemons.
+2. No LLM calls, API keys, cloud accounts, or network access in `src/` (enforced by `scripts/check_no_network.sh`).
+3. No unverified auto-memory prose dumps.
+4. No issue tracker, task graph, or sprint state (use dedicated task tools instead).
+5. No always-loaded codebase overviews or full `AGENTS.md` replacement (`agents-index` stays capped at 10 team-shared `how` notes).
+6. No silent writes into git-tracked files without explicit digest confirmation (`share --confirm`, `handover --confirm`, or `agents-index --write`).
+7. No multi-tenant API server, web dashboard daemon, or hosted sync service.

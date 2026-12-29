@@ -81,6 +81,10 @@ Local storage, secret scanning, search, truth checking, hook wiring, layered tea
 - Output strips ANSI escapes, control characters, bidirectional overrides, and hidden Unicode characters, and wraps answers in `<untrusted-note>` tags marked as historical evidence rather than instructions.
 - `passdown hook` fails open on bad arguments, malformed JSON, duplicate keys, oversized stdin, invalid UTF-8, unsupported host environments, or corrupt state files so an agent session is never blocked.
 
+## Coexistence
+
+See [docs/COEXISTENCE.md](docs/COEXISTENCE.md) for the single-owner split across `AGENTS.md`, `CLAUDE.md`, native agent memory, and Passdown, plus Passdown's explicit non-goals.
+
 ## Checks
 
 Run all repository checks:
