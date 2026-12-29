@@ -358,8 +358,10 @@ pub const MAX_GLOB_PATH_BYTES: usize = 1024;
 pub const MAX_GLOB_PATH_SEGMENTS: usize = 64;
 /// Exact DP cell upper bound (`32 * 64 = 2048`, allocating at most `33 * 65 = 2,145`
 /// booleans) enforced by [`MAX_GLOB_SEGMENTS`] and [`MAX_GLOB_PATH_SEGMENTS`].
+/// Applies only to [`bounded_glob_matches`]; direct [`glob_matches`] callers in guard
+/// checks do not apply these caps.
 pub const MAX_GLOB_DP_CELLS: usize = MAX_GLOB_SEGMENTS * MAX_GLOB_PATH_SEGMENTS;
-const _: () = assert!(MAX_GLOB_DP_CELLS == MAX_GLOB_SEGMENTS * MAX_GLOB_PATH_SEGMENTS);
+const _: () = assert!(MAX_GLOB_DP_CELLS <= 2048);
 
 /// Validate a safe repo-relative path or `*`/`**` glob pattern with byte,
 /// segment, and wildcard bounds for `PinKind::Glob` pins.

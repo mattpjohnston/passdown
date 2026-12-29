@@ -2283,7 +2283,7 @@ fn build_mcp_sources(
 }
 
 fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
-    let display = sanitize_single_line_capped(&path.display().to_string(), 160);
+    let display = sanitize_or_redact_secret("path", &path.display().to_string(), 160, "[redacted]");
     let file =
         fs::File::open(path).map_err(|err| format!("failed to read {label} {display}: {err}"))?;
     let bytes = read_bounded(file, max_bytes).map_err(|err| match err {
@@ -2326,6 +2326,36 @@ fn generate_note_id(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn sample_keep_input(pin: &str, location: &str) -> KeepInput {
+        KeepInput {
+            id: None,
+            label: Label::Why,
+            pins: vec![PinTarget {
+                kind: PinKind::File,
+                value: pin.to_owned(),
+            }],
+            raw_sources: vec![RawSourceInput {
+                kind: SourceKind::Code,
+                location: location.to_owned(),
+                version: None,
+                section: None,
+                quotes: vec!["pub fn ok()".to_owned()],
+            }],
+            body: "Keep check.".to_owned(),
+            evidence: Evidence::Measured,
+            owner: "self".to_owned(),
+            author: "agent".to_owned(),
+            expires: None,
+            last_worked_on: None,
+            exit_code: None,
+            git_tree_hash: None,
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            allow_personal: false,
+            replace_wrong: false,
+        }
+    }
 
     #[test]
     fn passdown_keep_redacts_secret_shaped_paths() -> Result<(), Box<dyn std::error::Error>> {
@@ -2373,33 +2403,7 @@ mod tests {
         // Also exercise the source builder directly so redaction in
         // truth_check::resolve_repo_file_checked is covered without the
         // pre-scan short-circuit.
-        let keep_input = KeepInput {
-            id: None,
-            label: Label::Why,
-            pins: vec![PinTarget {
-                kind: PinKind::File,
-                value: "src/lib.rs".to_owned(),
-            }],
-            raw_sources: vec![RawSourceInput {
-                kind: SourceKind::Code,
-                location: format!("src/{secret}.rs"),
-                version: None,
-                section: None,
-                quotes: vec!["pub fn ok()".to_owned()],
-            }],
-            body: "Keep check.".to_owned(),
-            evidence: Evidence::Measured,
-            owner: "self".to_owned(),
-            author: "agent".to_owned(),
-            expires: None,
-            last_worked_on: None,
-            exit_code: None,
-            git_tree_hash: None,
-            trigger_phrases: Vec::new(),
-            not_read: Vec::new(),
-            allow_personal: false,
-            replace_wrong: false,
-        };
+        let keep_input = sample_keep_input("src/lib.rs", &format!("src/{secret}.rs"));
         let err = build_mcp_sources(repo.path(), Label::Why, &keep_input)
             .err()
             .ok_or("missing secret path must fail")?;
@@ -2408,6 +2412,76 @@ mod tests {
             "secret leaked in source error: {err}"
         );
         assert!(err.contains("[redacted]"), "expected [redacted] in: {err}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passdown_keep_redacts_symlink_target_secret_on_read_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let git_dir = repo.path().join(".git");
+        fs::create_dir(&git_dir)?;
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(
+            git_dir.join("config"),
+            "[remote \"origin\"]\n\turl = https://example.com/org/repo.git\n",
+        )?;
+        crate::project::init_project(repo.path(), data.path())?;
+
+        let secret = ["gh", "p_", "a1b2c3d4e5f6g7h8i9j0k1l2"].concat();
+        let target = repo.path().join(&secret);
+        fs::write(&target, [0xffu8, 0xfeu8])?;
+        std::os::unix::fs::symlink(&target, repo.path().join("safe.rs"))?;
+
+        let direct_err = read_file_bounded(&target, MAX_SOURCE_BYTES, "source file")
+            .err()
+            .ok_or("invalid UTF-8 file must fail")?;
+        assert!(!direct_err.contains(&secret), "{direct_err}");
+        assert!(direct_err.contains("[redacted]"), "{direct_err}");
+
+        let keep_input = sample_keep_input("safe.rs", "safe.rs");
+        let build_err = build_mcp_sources(repo.path(), Label::Why, &keep_input)
+            .err()
+            .ok_or("symlink to invalid UTF-8 file must fail")?;
+        assert!(!build_err.contains(&secret), "{build_err}");
+        assert!(build_err.contains("[redacted]"), "{build_err}");
+
+        let config = McpConfig::new(
+            repo.path().to_path_buf(),
+            Some(data.path().to_path_buf()),
+            Some(CalendarDate::new(2026, 12, 29)?),
+        );
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "passdown_keep",
+                "arguments": {
+                    "label": "why",
+                    "pins": [{ "kind": "file", "value": "safe.rs" }],
+                    "sources": [{
+                        "kind": "code",
+                        "location": "safe.rs",
+                        "quotes": ["pub fn ok()"]
+                    }],
+                    "body": "Keep check."
+                }
+            }
+        });
+        let mut input = serde_json::to_vec(&req)?;
+        input.push(b'\n');
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output, &config)?;
+        let resp: Value = serde_json::from_slice(&output)?;
+        assert_eq!(resp["result"]["isError"], Value::Bool(true));
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing MCP tool reply text")?;
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
         Ok(())
     }
 }

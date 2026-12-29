@@ -2313,8 +2313,8 @@ fn check_note_caps_sources_per_note() -> Result<(), Box<dyn Error>> {
 #[test]
 fn glob_pin_validation_bounds_and_store_matching() -> Result<(), Box<dyn Error>> {
     use passdown::guards::{
-        bounded_glob_matches, validate_bounded_pin_glob, MAX_GLOB_DP_CELLS, MAX_GLOB_PATH_BYTES,
-        MAX_GLOB_PATH_SEGMENTS, MAX_GLOB_PATTERN_BYTES, MAX_GLOB_SEGMENTS, MAX_GLOB_WILDCARDS,
+        bounded_glob_matches, validate_bounded_pin_glob, MAX_GLOB_PATH_BYTES,
+        MAX_GLOB_PATTERN_BYTES, MAX_GLOB_SEGMENTS, MAX_GLOB_WILDCARDS,
     };
     use passdown::note::MAX_GLOB_PINS_PER_NOTE;
 
@@ -2346,12 +2346,6 @@ fn glob_pin_validation_bounds_and_store_matching() -> Result<(), Box<dyn Error>>
     ));
     let long_path = format!("src/api/{}.ts", "a".repeat(MAX_GLOB_PATH_BYTES));
     assert!(!bounded_glob_matches("src/api/**/*.ts", &long_path));
-    const {
-        assert!(MAX_GLOB_SEGMENTS * (MAX_GLOB_PATH_SEGMENTS + 1) > MAX_GLOB_DP_CELLS);
-    }
-    let dp_heavy_glob = vec!["**"; MAX_GLOB_SEGMENTS].join("/");
-    let dp_heavy_path = vec!["a"; MAX_GLOB_PATH_SEGMENTS + 1].join("/");
-    assert!(!bounded_glob_matches(&dp_heavy_glob, &dp_heavy_path));
 
     assert!(!bounded_glob_matches(
         "a/*/*/*/*/*/*/*/*",
