@@ -1251,7 +1251,7 @@ def apply_patch(ws: Path, patch: dict[str, str]) -> None:
     _write_files(ws, patch)
 
 
-def resolve_passdown_bin(override: str | None = None, *, prefer_release: bool = True) -> str:
+def resolve_passdown_bin(override: str | None = None, *, prefer_release: bool = False) -> str:
     """Resolve the Passdown executable path for tests or live runs."""
     if override:
         return os.path.abspath(override)
