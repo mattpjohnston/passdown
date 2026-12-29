@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
@@ -130,7 +130,7 @@ fn hash_worktree_entry(
     }
 
     let safe_path = safe_path_label(&entry.path);
-    let candidate = join_git_path(canon_worktree, &entry.path);
+    let candidate = canon_worktree.join(&entry.path);
     match fs::symlink_metadata(&candidate) {
         Err(err) if err.kind() == ErrorKind::NotFound => {
             hasher.update(b"D\0");
@@ -477,36 +477,13 @@ fn hash_regular_file(
     Ok(file_hasher.finalize().into())
 }
 
-fn join_git_path(base: &Path, raw: &str) -> PathBuf {
-    let raw_path = Path::new(raw);
-    if raw_path.is_absolute() {
-        return raw_path.to_path_buf();
-    }
-    let mut out = base.to_path_buf();
-    #[cfg(windows)]
-    let parts = raw.split(['/', '\\']);
-    #[cfg(not(windows))]
-    let parts = raw.split('/');
-    for seg in parts {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            out.pop();
-        } else {
-            out.push(seg);
-        }
-    }
-    out
-}
-
 fn read_submodule_head_oid(
     canon_worktree: &Path,
     canon_common_dir: &Path,
     rel_path: &str,
 ) -> Result<Option<Vec<u8>>, String> {
     let safe_path = safe_path_label(rel_path);
-    let sub_root = join_git_path(canon_worktree, rel_path);
+    let sub_root = canon_worktree.join(rel_path);
     let sub_meta = match fs::symlink_metadata(&sub_root) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("cannot inspect submodule {safe_path}: {err}")),
@@ -543,7 +520,12 @@ fn read_submodule_head_oid(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("invalid submodule .git file: {safe_path}"))?;
-        let candidate = join_git_path(&canon_sub_root, target);
+        let target_path = Path::new(target);
+        let candidate = if target_path.is_absolute() {
+            target_path.to_path_buf()
+        } else {
+            canon_sub_root.join(target_path)
+        };
         fs::canonicalize(candidate)
             .map_err(|err| format!("cannot resolve submodule gitdir {safe_path}: {err}"))?
     } else {
@@ -607,7 +589,12 @@ fn resolve_submodule_common_dir(
     if target.is_empty() {
         return Err(format!("empty submodule commondir: {safe_path}"));
     }
-    let candidate = join_git_path(sub_git_dir, target);
+    let target_path = Path::new(target);
+    let candidate = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        sub_git_dir.join(target_path)
+    };
     let canon = fs::canonicalize(candidate)
         .map_err(|err| format!("cannot resolve submodule commondir {safe_path}: {err}"))?;
     if !canon.is_dir() {
@@ -659,7 +646,7 @@ fn read_loose_submodule_ref(
     rel_ref: &str,
     safe_path: &str,
 ) -> Result<Option<String>, String> {
-    let ref_path = join_git_path(base_dir, rel_ref);
+    let ref_path = base_dir.join(rel_ref);
     let meta = match fs::symlink_metadata(&ref_path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
