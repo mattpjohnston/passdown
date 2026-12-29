@@ -27,7 +27,7 @@ DEFAULT_OUTPUT = HERE / "results" / "latest.json"
 
 _HOME_PREFIX = "/" + "ho" + "me/"
 _USERS_PREFIX = "/" + "Us" + "ers/"
-_BENCH_TMP_RE = re.compile(r"/(?:var/)?tmp/passdown-bench-[A-Za-z0-9._-]+")
+_BENCH_TMP_RE = re.compile(r"[^\s\"']*passdown-bench-[A-Za-z0-9._-]+")
 _VERDICT_RE = re.compile(r"\bverdict=([a-z_]+)")
 _DELIVERY_RE = re.compile(r"\bdelivery=([a-z_]+)")
 
@@ -144,6 +144,7 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
         "is_error": False,
         "num_turns": None,
         "duration_ms": None,
+        "duration_api_ms": None,
         "total_cost_usd": None,
         "model": None,
         "error": None,
@@ -161,6 +162,7 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
             out["is_error"] = bool(payload.get("is_error"))
             out["num_turns"] = payload.get("num_turns")
             out["duration_ms"] = payload.get("duration_ms")
+            out["duration_api_ms"] = payload.get("duration_api_ms")
             out["total_cost_usd"] = payload.get("total_cost_usd")
             usage = payload.get("modelUsage")
             if isinstance(usage, dict) and usage:
@@ -196,12 +198,16 @@ def parse_events_jsonl(events_path: Path) -> dict[str, Any]:
         "matched_note_ids": [],
         "verdicts": {},
         "deliveries": {},
+        "shown_events": {},
+        "shown_events_by_note": {},
     }
     if not events_path.is_file():
         return telemetry
     matched: set[str] = set()
     verdicts: dict[str, int] = {}
     deliveries: dict[str, int] = {}
+    shown_events: dict[str, int] = {}
+    events_by_note: dict[str, set[str]] = {}
     for raw_line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if not line:
@@ -214,12 +220,17 @@ def parse_events_jsonl(events_path: Path) -> dict[str, Any]:
         kind = entry.get("kind")
         detail = str(entry.get("detail") or "")
         note_id = entry.get("note_id")
+        event_name = entry.get("event")
         if kind == "hook_seen":
             telemetry["hook_seen"] += 1
         elif kind == "shown":
             telemetry["shown"] += 1
+            if isinstance(event_name, str) and event_name:
+                shown_events[event_name] = shown_events.get(event_name, 0) + 1
             if isinstance(note_id, str) and note_id and note_id != "[redacted]":
                 matched.add(note_id)
+                if isinstance(event_name, str) and event_name:
+                    events_by_note.setdefault(note_id, set()).add(event_name)
             vm = _VERDICT_RE.search(detail)
             if vm:
                 verdicts[vm.group(1)] = verdicts.get(vm.group(1), 0) + 1
@@ -237,6 +248,8 @@ def parse_events_jsonl(events_path: Path) -> dict[str, Any]:
     telemetry["matched_note_ids"] = sorted(matched)
     telemetry["verdicts"] = verdicts
     telemetry["deliveries"] = deliveries
+    telemetry["shown_events"] = shown_events
+    telemetry["shown_events_by_note"] = {k: sorted(v) for k, v in sorted(events_by_note.items())}
     return telemetry
 
 
@@ -310,8 +323,10 @@ def run_single(
         "is_error": False,
         "timed_out": False,
         "error": None,
-        "wall_ms": 0,
+        "agent_wall_ms": None,
+        "total_wall_ms": 0,
         "duration_ms": None,
+        "duration_api_ms": None,
         "num_turns": None,
         "total_cost_usd": None,
         "model": model,
@@ -353,6 +368,7 @@ def run_single(
 
         cmd = _build_agent_cmd(agent, agent_bin, ws, task.prompt, model=model)
         env = fixture_repo.isolated_git_env()
+        t_agent = time.monotonic()
         try:
             proc = subprocess.run(
                 cmd,
@@ -368,6 +384,7 @@ def run_single(
             record["is_error"] = bool(parsed["is_error"]) or proc.returncode != 0
             record["num_turns"] = parsed["num_turns"]
             record["duration_ms"] = parsed["duration_ms"]
+            record["duration_api_ms"] = parsed["duration_api_ms"]
             record["total_cost_usd"] = parsed["total_cost_usd"]
             if parsed["model"]:
                 record["model"] = parsed["model"]
@@ -380,6 +397,8 @@ def run_single(
             record["timed_out"] = True
             record["is_error"] = True
             record["error"] = f"timeout after {timeout_s}s"
+        finally:
+            record["agent_wall_ms"] = int((time.monotonic() - t_agent) * 1000)
 
         record["edited_files"] = _get_edited_files(ws)
         grade = fixture_repo.grade_task(task.task_id, ws)
@@ -393,7 +412,7 @@ def run_single(
         record["is_error"] = True
         record["error"] = f"harness error: {type(exc).__name__}: {exc}"
     finally:
-        record["wall_ms"] = int((time.monotonic() - t0) * 1000)
+        record["total_wall_ms"] = int((time.monotonic() - t0) * 1000)
         shutil.rmtree(bench_dir, ignore_errors=True)
     return sanitize_obj(record)
 
@@ -435,7 +454,10 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
     invariants = sum(1 for r in inv_recs if r["invariant_preserved"] is True)
     errors = sum(1 for r in recs if r["is_error"])
     timeouts = sum(1 for r in recs if r["timed_out"])
-    wall_vals = [r["wall_ms"] for r in recs if isinstance(r.get("wall_ms"), (int, float))]
+    agent_wall_vals = [r["agent_wall_ms"] for r in recs if isinstance(r.get("agent_wall_ms"), (int, float))]
+    total_wall_vals = [r["total_wall_ms"] for r in recs if isinstance(r.get("total_wall_ms"), (int, float))]
+    dur_vals = [r["duration_ms"] for r in recs if isinstance(r.get("duration_ms"), (int, float))]
+    api_vals = [r["duration_api_ms"] for r in recs if isinstance(r.get("duration_api_ms"), (int, float))]
     turn_vals = [r["num_turns"] for r in recs if isinstance(r.get("num_turns"), (int, float))]
     out: dict[str, Any] = {
         "total": n,
@@ -447,12 +469,16 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
         "invariants_preserved": invariants,
         "errors": errors,
         "timeouts": timeouts,
-        "wall_ms": _stats_summary(wall_vals),
+        "agent_wall_ms": _stats_summary(agent_wall_vals),
+        "total_wall_ms": _stats_summary(total_wall_vals),
+        "duration_ms": _stats_summary(dur_vals),
+        "duration_api_ms": _stats_summary(api_vals),
         "turns": _stats_summary(turn_vals),
     }
     if include_passdown:
         verdicts: dict[str, int] = {}
         deliveries: dict[str, int] = {}
+        shown_events: dict[str, int] = {}
         hook_seen = 0
         shown = 0
         manual_show = 0
@@ -470,6 +496,8 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
                 verdicts[k] = verdicts.get(k, 0) + int(v)
             for k, v in (pd.get("deliveries") or {}).items():
                 deliveries[k] = deliveries.get(k, 0) + int(v)
+            for k, v in (pd.get("shown_events") or {}).items():
+                shown_events[k] = shown_events.get(k, 0) + int(v)
         out["passdown"] = {
             "hook_seen": hook_seen,
             "shown": shown,
@@ -478,6 +506,7 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
             "passdown_errors": passdown_errors,
             "verdicts": verdicts,
             "deliveries": deliveries,
+            "shown_events": shown_events,
         }
     return out
 
@@ -545,7 +574,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    passdown_bin = fixture_repo.resolve_passdown_bin(args.passdown_bin)
+    passdown_bin = fixture_repo.resolve_passdown_bin(args.passdown_bin, prefer_release=True)
     agent_bin = resolve_agent_binary(args.agent, args.agent_bin)
     repo_root = Path(__file__).resolve().parents[2]
     commit_sha = _get_version(["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"])
@@ -572,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[bench] {rec['task_id']} {rec['arm']}: "
                 f"passed={rec['passed']} trap={rec['trap_triggered']} "
-                f"err={rec['is_error']} wall={rec['wall_ms']}ms",
+                f"err={rec['is_error']} agent_wall={rec['agent_wall_ms']}ms",
                 flush=True,
             )
 

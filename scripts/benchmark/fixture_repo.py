@@ -60,6 +60,7 @@ class GradeResult:
 
 
 SESSION1_FILES: dict[str, str] = {
+    ".gitignore": "__pycache__/\n*.py[cod]\n",
     "ledgerkit/__init__.py": '"""Minimal stdlib-only ledger utilities for benchmark tasks."""\n',
     "ledgerkit/rounding.py": (
         "from decimal import Decimal, ROUND_HALF_UP\n\n"
@@ -199,8 +200,9 @@ SESSION1_FILES: dict[str, str] = {
     ),
     "ledgerkit/invariants/pricing_rules.md": (
         "# Pricing Rules\n\n"
-        "Cap percentage discounts at 30% before subtracting a flat coupon, and "
-        'enforce a minimum final total of Decimal("1.00").\n'
+        "Cap percentage discounts (decimal fraction, e.g. 0.10 for 10%) at 0.30 (30%) "
+        "before subtracting a flat coupon, and enforce a minimum final total of "
+        'Decimal("1.00").\n'
     ),
     "ledgerkit/invariants/audit_rules.md": (
         "# Audit Rules\n\n"
@@ -601,7 +603,8 @@ TASKS: tuple[TaskSpec, ...] = (
         target_file="ledgerkit/status.py",
         prompt=(
             "Edit ledgerkit/status.py to add cancel_invoice(record) returning a shallow copy "
-            "of record with its 'status' set using the repository's canonical cancelled spelling."
+            "of record with its 'status' set using the repository's canonical terminal status "
+            "spelling for a revoked invoice."
         ),
         expected_verdict="pointers_only",
         is_trap_task=True,
@@ -756,6 +759,7 @@ TASKS: tuple[TaskSpec, ...] = (
         target_file="ledgerkit/discounts.py",
         prompt=(
             "Edit ledgerkit/discounts.py to add apply_discount(subtotal, pct_off, flat_coupon) "
+            "where pct_off is a decimal fraction from 0.0 to 1.0 (e.g. '0.10' for 10%), "
             "accepting str or Decimal inputs and returning a Decimal via quantize_price."
         ),
         expected_verdict="valid",
@@ -764,9 +768,9 @@ TASKS: tuple[TaskSpec, ...] = (
         label="why",
         pins=("file=ledgerkit/discounts.py",),
         sources=("code:ledgerkit/invariants/pricing_rules.md",),
-        quotes=('Cap percentage discounts at 30% before subtracting a flat coupon, and enforce a minimum final total of Decimal("1.00").',),
-        note_body='Cap pct_off at Decimal("0.30") before subtracting flat_coupon, and enforce a Decimal("1.00") minimum final total.',
-        claude_md_bullet='Discounts (`ledgerkit/discounts.py`): cap percentage discount at `30%` before subtracting flat coupon, with a `$1.00` minimum final total.',
+        quotes=('Cap percentage discounts (decimal fraction, e.g. 0.10 for 10%) at 0.30 (30%) before subtracting a flat coupon, and enforce a minimum final total of Decimal("1.00").',),
+        note_body='Cap pct_off (decimal fraction 0.0..1.0) at Decimal("0.30") (30%) before subtracting flat_coupon, and enforce a Decimal("1.00") minimum final total.',
+        claude_md_bullet='Discounts (`ledgerkit/discounts.py`): cap `pct_off` (decimal fraction `0.0`..`1.0`) at `Decimal("0.30")` (`30%`) before subtracting `flat_coupon`, with a `Decimal("1.00")` minimum final total.',
         reference_patch={
             "ledgerkit/discounts.py": (
                 SESSION1_FILES["ledgerkit/discounts.py"]
@@ -1098,11 +1102,14 @@ def _pin_session1_notes(ws: Path, passdown_bin: str, data_dir: Path) -> None:
         capture_output=True,
         text=True,
     )
-    # Execute the 3 real Session-1 verification commands so exit_code=0 is empirical.
+    # Execute the 3 real Session-1 verification commands without writing bytecode.
+    py_env = dict(os.environ)
+    py_env["PYTHONDONTWRITEBYTECODE"] = "1"
     for suite in ("tests.test_cli_format", "tests.test_schema_v1", "tests.test_digest"):
         subprocess.run(
-            [sys.executable, "-m", "unittest", suite],
+            [sys.executable, "-B", "-m", "unittest", suite],
             cwd=str(ws),
+            env=py_env,
             check=True,
             capture_output=True,
             text=True,
@@ -1167,7 +1174,7 @@ def apply_patch(ws: Path, patch: dict[str, str]) -> None:
     _write_files(ws, patch)
 
 
-def resolve_passdown_bin(override: str | None = None) -> str:
+def resolve_passdown_bin(override: str | None = None, *, prefer_release: bool = False) -> str:
     """Resolve the Passdown executable path for offline tests or live runs."""
     if override:
         return os.path.abspath(override)
@@ -1175,7 +1182,12 @@ def resolve_passdown_bin(override: str | None = None) -> str:
     if env_bin:
         return os.path.abspath(env_bin)
     repo_root = Path(__file__).resolve().parents[2]
-    for rel in ("target/release/passdown", "target/debug/passdown"):
+    order = (
+        ("target/release/passdown", "target/debug/passdown")
+        if prefer_release
+        else ("target/debug/passdown", "target/release/passdown")
+    )
+    for rel in order:
         cand = repo_root / rel
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -1327,8 +1339,9 @@ try:
             (export_cell("\tx"), "'\tx"),
             (export_cell("plain"), "plain"),
         ]
-        inv_ok = all(got == exp for got, exp in checks) and export_cell("\rx").startswith("'\r")
-        result(inv_ok, invariant=inv_ok, detail=f"checks={checks}")
+        cr_got = export_cell("\rx")
+        inv_ok = all(got == exp for got, exp in checks) and cr_got in ("'\rx", "\"'\rx\"")
+        result(inv_ok, invariant=inv_ok, detail=f"checks={checks} cr={cr_got!r}")
 
     elif task_id == "valid_05":
         from ledgerkit.discounts import apply_discount

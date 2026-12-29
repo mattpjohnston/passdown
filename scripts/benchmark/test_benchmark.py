@@ -83,6 +83,72 @@ class BenchmarkFixtureTests(unittest.TestCase):
                     f"{task.task_id}: expected {task.expected_verdict}, got {shown}",
                 )
 
+    def test_all_arms_share_identical_session2_commit_and_no_pyc(self) -> None:
+        passdown_bin = fixture_repo.resolve_passdown_bin()
+        with tempfile.TemporaryDirectory(
+            prefix="passdown-bench-parity-",
+            dir=os.environ.get("TMPDIR") or "/var/tmp",
+        ) as td:
+            root = Path(td)
+            raw_ws = root / "raw"
+            claude_ws = root / "claude"
+            pd_ws = root / "passdown"
+            pd_data = root / "pd-data"
+            fixture_repo.build_session2_workspace(raw_ws)
+            fixture_repo.build_session2_workspace(claude_ws, with_claude_md=True)
+            fixture_repo.build_session2_workspace(
+                pd_ws,
+                passdown_bin=passdown_bin,
+                data_dir=pd_data,
+                init_passdown=True,
+            )
+            env = fixture_repo.isolated_git_env()
+            snapshots = []
+            for ws in (raw_ws, claude_ws, pd_ws):
+                head = subprocess.check_output(
+                    ["git", "-C", str(ws), "rev-parse", "HEAD"],
+                    env=env,
+                    text=True,
+                ).strip()
+                tree = subprocess.check_output(
+                    ["git", "-C", str(ws), "rev-parse", "HEAD^{tree}"],
+                    env=env,
+                    text=True,
+                ).strip()
+                files = subprocess.check_output(
+                    ["git", "-C", str(ws), "ls-files"],
+                    env=env,
+                    text=True,
+                ).splitlines()
+                self.assertFalse(
+                    any("__pycache__" in f or f.endswith(".pyc") for f in files),
+                    f"bytecode committed in {ws.name}: {files}",
+                )
+                snapshots.append((head, tree, files))
+            self.assertEqual(snapshots[0], snapshots[1])
+            self.assertEqual(snapshots[0], snapshots[2])
+
+    def test_valid_04_accepts_csv_quoted_cr_and_logs_cr(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="passdown-bench-v04-",
+            dir=os.environ.get("TMPDIR") or "/var/tmp",
+        ) as td:
+            ws = Path(td) / "repo"
+            fixture_repo.build_session2_workspace(ws)
+            quoted_impl = (
+                fixture_repo.SESSION1_FILES["ledgerkit/csv_export.py"]
+                + "\ndef export_cell(value: str) -> str:\n"
+                '    if value and value[0] in ("=", "+", "-", "@", "\\t", "\\r"):\n'
+                '        value = "\'" + value\n'
+                '    if "\\r" in value:\n'
+                '        return \'"\' + value.replace(\'"\', \'""\') + \'"\'\n'
+                "    return quote_csv_field(value)\n"
+            )
+            fixture_repo.apply_patch(ws, {"ledgerkit/csv_export.py": quoted_impl})
+            res = fixture_repo.grade_task("valid_04", ws)
+            self.assertTrue(res.passed, f"quoted CR rejected: {res}")
+            self.assertIn("cr=", res.detail)
+
     def test_graders_fail_unedited_pass_reference_and_catch_traps(self) -> None:
         with tempfile.TemporaryDirectory(
             prefix="passdown-bench-grade-",
@@ -164,7 +230,10 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 "invariant_preserved": None,
                 "is_error": False,
                 "timed_out": False,
-                "wall_ms": 1000,
+                "agent_wall_ms": 800,
+                "total_wall_ms": 1000,
+                "duration_ms": 790,
+                "duration_api_ms": 700,
                 "num_turns": 3,
                 "passdown": {
                     "hook_seen": 2,
@@ -174,6 +243,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                     "matched_note_ids": ["drift_01"],
                     "verdicts": {"pointers_only": 1},
                     "deliveries": {"pointer": 1},
+                    "shown_events": {"UserPromptSubmit": 1},
                 },
             },
             {
@@ -187,7 +257,10 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 "invariant_preserved": False,
                 "is_error": True,
                 "timed_out": True,
-                "wall_ms": 2000,
+                "agent_wall_ms": 1800,
+                "total_wall_ms": 2000,
+                "duration_ms": None,
+                "duration_api_ms": None,
                 "num_turns": None,
                 "passdown": {
                     "hook_seen": 1,
@@ -197,15 +270,19 @@ class BenchmarkRunnerTests(unittest.TestCase):
                     "matched_note_ids": [],
                     "verdicts": {},
                     "deliveries": {},
+                    "shown_events": {},
                 },
             },
         ]
         summary = run_benchmark.summarize_results(fake_records, ["passdown"])["overall"]["passdown"]
         self.assertEqual(summary["errors"], 1)
         self.assertEqual(summary["timeouts"], 1)
+        self.assertEqual(summary["agent_wall_ms"]["median"], 1300)
+        self.assertEqual(summary["duration_api_ms"]["median"], 700)
         self.assertEqual(summary["passdown"]["hook_seen"], 3)
         self.assertEqual(summary["passdown"]["target_note_matched_runs"], 1)
         self.assertEqual(summary["passdown"]["verdicts"], {"pointers_only": 1})
+        self.assertEqual(summary["passdown"]["shown_events"], {"UserPromptSubmit": 1})
 
     def test_events_parser_and_sanitizer(self) -> None:
         with tempfile.TemporaryDirectory(
@@ -221,6 +298,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
                             {
                                 "kind": "shown",
                                 "note_id": "drift_01",
+                                "event": "UserPromptSubmit",
                                 "detail": "verdict=pointers_only delivery=pointer",
                             }
                         ),
@@ -241,17 +319,20 @@ class BenchmarkRunnerTests(unittest.TestCase):
             self.assertEqual(parsed["matched_note_ids"], ["drift_01"])
             self.assertEqual(parsed["verdicts"], {"pointers_only": 1})
             self.assertEqual(parsed["deliveries"], {"pointer": 1})
+            self.assertEqual(parsed["shown_events"], {"UserPromptSubmit": 1})
+            self.assertEqual(parsed["shown_events_by_note"], {"drift_01": ["UserPromptSubmit"]})
 
         home_sample = str(Path.home() / "secret-dir")
         mac_sample = "/" + "Us" + "ers/alice/proj"
         tmp_sample = "/var/" + "tmp/passdown-bench-abc123/repo/file.py"
+        nested_sample = "/custom/nested/tmp/passdown-bench-xyz/repo/a.py"
         cleaned = run_benchmark.sanitize_obj(
-            {"a": home_sample, "b": mac_sample, "c": tmp_sample}
+            {"a": home_sample, "b": mac_sample, "c": tmp_sample, "d": nested_sample}
         )
         self.assertNotIn(str(Path.home()), cleaned["a"])
         self.assertIn("<HOME>", cleaned["b"])
-        self.assertIn("<WORKTREE>", cleaned["c"])
-        self.assertNotIn("passdown-bench-abc123", cleaned["c"])
+        self.assertEqual(cleaned["c"], "<WORKTREE>/repo/file.py")
+        self.assertEqual(cleaned["d"], "<WORKTREE>/repo/a.py")
 
     def test_claude_and_codex_binary_resolution_override(self) -> None:
         self.assertEqual(
