@@ -1337,6 +1337,7 @@ fn run_git(repo: &std::path::Path, args: &[&str]) -> Result<(), Box<dyn Error>> 
     let status = Command::new("git")
         .arg("-C")
         .arg(repo)
+        .args(["-c", "core.autocrlf=false"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
@@ -1711,6 +1712,33 @@ fn verified_command_claims_reject_split_index_and_v4_path_bomb() -> Result<(), B
     Ok(())
 }
 
+fn add_test_submodule(
+    parent: &std::path::Path,
+    sub_origin: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(parent)
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_origin.to_string_lossy(),
+            "sub",
+        ])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .status()?;
+    assert!(status.success(), "git submodule add failed");
+    run_git(parent, &["commit", "-m", "add sub"])?;
+    Ok(())
+}
+
 #[test]
 fn verified_command_claims_detect_conflict_edits_and_submodule_commits(
 ) -> Result<(), Box<dyn Error>> {
@@ -1732,7 +1760,11 @@ fn verified_command_claims_detect_conflict_edits_and_submodule_commits(
     let _ = Command::new("git")
         .arg("-C")
         .arg(&conf_repo)
-        .args(["merge", "side"])
+        .args(["-c", "core.autocrlf=false", "merge", "side"])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .status()?;
     let h_before = compute_repo_tree_hash(&conf_repo)?;
     write_file(&conf_repo.join("file.txt"), "edited conflict\n")?;
@@ -1750,24 +1782,7 @@ fn verified_command_claims_detect_conflict_edits_and_submodule_commits(
     let parent = tmp_sub.path().join("parent");
     fs::create_dir_all(&parent)?;
     run_git(&parent, &["init", "-b", "main"])?;
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&parent)
-        .args([
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            &sub_origin.to_string_lossy(),
-            "sub",
-        ])
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .status()?;
-    assert!(status.success(), "git submodule add failed");
-    run_git(&parent, &["commit", "-m", "add sub"])?;
+    add_test_submodule(&parent, &sub_origin)?;
     run_git(&parent.join("sub"), &["checkout", "main"])?;
     let p_before = compute_repo_tree_hash(&parent)?;
     write_file(&parent.join("sub/s.txt"), "v2\n")?;
@@ -1793,24 +1808,7 @@ fn verified_command_claims_submodule_fail_closed_and_commondir() -> Result<(), B
     let parent = tmp.path().join("parent");
     fs::create_dir_all(&parent)?;
     run_git(&parent, &["init", "-b", "main"])?;
-    let add_status = Command::new("git")
-        .arg("-C")
-        .arg(&parent)
-        .args([
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            &sub_origin.to_string_lossy(),
-            "sub",
-        ])
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .status()?;
-    assert!(add_status.success(), "git submodule add failed");
-    run_git(&parent, &["commit", "-m", "add sub"])?;
+    add_test_submodule(&parent, &sub_origin)?;
 
     // Unchecked-out submodule directory (no .git) hashes cleanly.
     let sub_dot_git = parent.join("sub/.git");
@@ -1861,6 +1859,10 @@ fn verified_command_claims_submodule_fail_closed_and_commondir() -> Result<(), B
     let main_ref_commit = main_ref_commit.trim();
     fs::write(wt_gitdir.join("commondir"), "../..\n")?;
     fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/main\n")?;
+    fs::write(
+        wt_gitdir.join("gitdir"),
+        format!("{}\n", sub_dot_git.to_string_lossy().replace('\\', "/")),
+    )?;
     fs::create_dir_all(orig_gitdir.join("refs/heads"))?;
     fs::write(
         orig_gitdir.join("refs/heads/main"),

@@ -512,8 +512,11 @@ fn read_submodule_head_oid(
     } else if dot_git_meta.is_file() {
         let text = read_small_utf8(&dot_git, MAX_SUBMODULE_HEAD_BYTES, &safe_path)?;
         let target = text
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(&text)
             .trim()
             .strip_prefix("gitdir:")
+            .and_then(|rest| rest.lines().next())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("invalid submodule .git file: {safe_path}"))?;
