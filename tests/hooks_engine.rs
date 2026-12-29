@@ -4158,7 +4158,7 @@ fn user_prompt_submit_extracts_safe_repo_paths_for_glob_and_folder_pins(
     std::os::unix::fs::symlink(&outside, repo.join("src/escape_dir"))?;
 
     let double_slash_repo_file = format!(
-        "//{}/src/retry.rs",
+        "//{}/src/api/v2/unc.ts",
         path_str(&repo)?.trim_start_matches('/')
     );
     let prompt = format!(
