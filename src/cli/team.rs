@@ -300,21 +300,50 @@ fn build_layered_reverify_report(
     let mut report = build_reverify_report(priv_note, repo_root, today);
     "team".clone_into(&mut report.sharing);
     if scan_note(priv_note).has_secrets() {
+        report.notices = vec!["blocked: secret detected in private copy; fields hidden".to_owned()];
         return report;
     }
+    let team_report = build_reverify_report(preferred, repo_root, today);
+    let team_has_secret = scan_note(preferred).has_secrets();
     if report.needs_refresh {
+        if team_has_secret {
+            report.command_ready = false;
+            report.suggested_command = None;
+            report.follow_up = None;
+            report.notices.push(
+                "team copy was blocked by secret detection; review both copies before refreshing or sharing"
+                    .to_owned(),
+            );
+            return report;
+        }
+        if !team_report.needs_refresh {
+            report.command_ready = false;
+            report.suggested_command = None;
+            report.follow_up = None;
+            report.notices.push(
+                "team copy is already valid while the private copy is stale; review both before overwriting or sharing"
+                    .to_owned(),
+            );
+            return report;
+        }
+        if priv_note.body != preferred.body {
+            report.command_ready = false;
+            report.notices.push(
+                "private and team copies both need refresh and have different bodies; review both before refreshing or sharing"
+                    .to_owned(),
+            );
+        }
         report.follow_up = Some(format!(
             "After refreshing the private note, update the team copy with: passdown share {}",
             priv_note.header.id.as_str()
         ));
         return report;
     }
-    let team_report = build_reverify_report(preferred, repo_root, today);
     if team_report.needs_refresh {
         report.needs_refresh = true;
         report.command_ready = false;
         report.suggested_command = None;
-        let team_notice = if scan_note(preferred).has_secrets() {
+        let team_notice = if team_has_secret {
             "private note is already valid, but the team copy was blocked by secret detection"
         } else {
             "private note is already valid, but the team copy needs updating"
@@ -328,36 +357,58 @@ fn build_layered_reverify_report(
     report
 }
 
-fn append_explicit_reverify_paths(
-    report: &mut ReverifyReport,
-    repo_arg: Option<&Path>,
-    data_dir_arg: Option<&Path>,
-) {
-    let Some(mut cmd) = report.suggested_command.take() else {
-        return;
-    };
+fn format_explicit_path_suffix(repo_arg: Option<&Path>, data_dir_arg: Option<&Path>) -> String {
+    let mut suffix = String::new();
     if let Some(repo_path) = repo_arg {
         let _ = write!(
-            cmd,
+            suffix,
             " --repo {}",
             quote_shell_arg(&repo_path.to_string_lossy())
         );
     }
     if let Some(data_path) = data_dir_arg {
         let _ = write!(
-            cmd,
+            suffix,
             " --data-dir {}",
             quote_shell_arg(&data_path.to_string_lossy())
         );
     }
-    if sanitize_text(&cmd) == cmd {
-        report.suggested_command = Some(cmd);
-    } else {
-        report.command_ready = false;
-        report.notices.push(
-            "suggested command omitted because note text contains control characters or escape sequences"
-                .to_owned(),
-        );
+    suffix
+}
+
+fn append_explicit_reverify_paths(
+    report: &mut ReverifyReport,
+    repo_arg: Option<&Path>,
+    data_dir_arg: Option<&Path>,
+) {
+    let suffix = format_explicit_path_suffix(repo_arg, data_dir_arg);
+    if suffix.is_empty() {
+        return;
+    }
+    if let Some(mut cmd) = report.suggested_command.take() {
+        cmd.push_str(&suffix);
+        if sanitize_text(&cmd) == cmd {
+            report.suggested_command = Some(cmd);
+        } else {
+            report.command_ready = false;
+            report.notices.push(
+                "suggested command omitted because note text contains control characters or escape sequences"
+                    .to_owned(),
+            );
+        }
+    }
+    if let Some(mut follow_up) = report.follow_up.take() {
+        if follow_up.contains("passdown share ") {
+            follow_up.push_str(&suffix);
+        }
+        if sanitize_text(&follow_up) == follow_up {
+            report.follow_up = Some(follow_up);
+        } else {
+            report.notices.push(
+                "follow-up command omitted because path contains control characters or escape sequences"
+                    .to_owned(),
+            );
+        }
     }
 }
 

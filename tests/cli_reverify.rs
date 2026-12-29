@@ -549,10 +549,12 @@ fn reverify_team_note_drift_emits_share_follow_up() -> Result<(), Box<dyn Error>
     let team_report = reverify_json("team-note", &repo, &data)?;
     assert_eq!(team_report["sharing"], "team");
     assert_eq!(team_report["needs_refresh"], true);
-    assert_eq!(
-        team_report["follow_up"],
-        "After refreshing the private note, update the team copy with: passdown share team-note"
+    let expected_follow_up = format!(
+        "After refreshing the private note, update the team copy with: passdown share team-note --repo {} --data-dir {}",
+        path_str(&repo)?,
+        path_str(&data)?
     );
+    assert_eq!(team_report["follow_up"], expected_follow_up);
     Ok(())
 }
 
@@ -963,6 +965,39 @@ fn reverify_hides_multiline_pem_private_key_mid_window() -> Result<(), Box<dyn E
     Ok(())
 }
 
+fn share_note_confirmed(id: &str, repo: &Path, data: &Path) -> Result<(), Box<dyn Error>> {
+    let preview = run_cli(&[
+        "share",
+        "--repo",
+        path_str(repo)?,
+        "--data-dir",
+        path_str(data)?,
+        "--today",
+        TODAY,
+        id,
+    ])?;
+    assert!(preview.status.success());
+    let digest = String::from_utf8_lossy(&preview.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("Digest: "))
+        .ok_or("missing digest")?
+        .to_owned();
+    let share = run_cli(&[
+        "share",
+        "--repo",
+        path_str(repo)?,
+        "--data-dir",
+        path_str(data)?,
+        "--today",
+        TODAY,
+        "--confirm",
+        &digest,
+        id,
+    ])?;
+    assert!(share.status.success());
+    Ok(())
+}
+
 #[test]
 fn reverify_divergent_private_and_team_copies() -> Result<(), Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
@@ -993,34 +1028,7 @@ fn reverify_divergent_private_and_team_copies() -> Result<(), Box<dyn Error>> {
         TODAY,
     ])?;
     assert!(keep.status.success());
-    let preview = run_cli(&[
-        "share",
-        "--repo",
-        path_str(&repo)?,
-        "--data-dir",
-        path_str(&data)?,
-        "--today",
-        TODAY,
-        "div-note",
-    ])?;
-    let digest = String::from_utf8_lossy(&preview.stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("Digest: "))
-        .ok_or("missing digest")?
-        .to_owned();
-    let share = run_cli(&[
-        "share",
-        "--repo",
-        path_str(&repo)?,
-        "--data-dir",
-        path_str(&data)?,
-        "--today",
-        TODAY,
-        "--confirm",
-        &digest,
-        "div-note",
-    ])?;
-    assert!(share.status.success());
+    share_note_confirmed("div-note", &repo, &data)?;
 
     // Refresh private copy to v2 with a new body while leaving team copy on v1.
     write_file(&repo.join("src/ver.rs"), src_v2)?;
@@ -1053,14 +1061,22 @@ fn reverify_divergent_private_and_team_copies() -> Result<(), Box<dyn Error>> {
     assert!(fresh_priv["suggested_command"].is_null());
     assert_eq!(
         fresh_priv["follow_up"],
-        "Private note is already current; update the team copy with: passdown share div-note"
+        format!(
+            "Private note is already current; update the team copy with: passdown share div-note --repo {} --data-dir {}",
+            path_str(&repo)?,
+            path_str(&data)?
+        )
     );
 
-    // Case B: both stale (file advances to v3) -> suggested_command uses newer private body.
+    // Case B: both stale (file advances to v3) with divergent bodies -> command_ready=false, uses newer private body.
     write_file(&repo.join("src/ver.rs"), src_v3)?;
     let both_stale = reverify_json("div-note", &repo, &data)?;
     assert_eq!(both_stale["sharing"], "team");
     assert_eq!(both_stale["needs_refresh"], true);
+    assert_eq!(both_stale["command_ready"], false);
+    assert!(both_stale["notices"].as_array().is_some_and(|arr| arr
+        .iter()
+        .any(|v| v.as_str().unwrap_or_default().contains("different bodies"))));
     let cmd = both_stale["suggested_command"]
         .as_str()
         .ok_or("missing suggested_command")?;
@@ -1068,8 +1084,94 @@ fn reverify_divergent_private_and_team_copies() -> Result<(), Box<dyn Error>> {
     assert!(!cmd.contains("Old team body."), "{cmd}");
     assert_eq!(
         both_stale["follow_up"],
-        "After refreshing the private note, update the team copy with: passdown share div-note"
+        format!(
+            "After refreshing the private note, update the team copy with: passdown share div-note --repo {} --data-dir {}",
+            path_str(&repo)?,
+            path_str(&data)?
+        )
     );
+    Ok(())
+}
+
+#[test]
+fn reverify_team_valid_private_stale_refuses_overwrite() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let src_v1 = "pub fn shared() { let n = 1; }\n";
+    let src_v2 = "pub fn shared() { let n = 2; }\n";
+    write_file(&repo.join("src/shared.rs"), src_v1)?;
+
+    // Save older private copy at v1.
+    let keep_old = run_cli(&[
+        "keep",
+        "--id",
+        "team-ahead",
+        "--label",
+        "why",
+        "--source",
+        "code:src/shared.rs",
+        "--lines",
+        "1-1",
+        "--body",
+        "Older private body.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep_old.status.success());
+
+    // Simulate a teammate updating the source and committing a valid team copy at v2.
+    write_file(&repo.join("src/shared.rs"), src_v2)?;
+    let team_note = Note {
+        header: NoteHeader {
+            id: NoteId::parse("team-ahead")?,
+            label: Label::Why,
+            evidence: Evidence::Measured,
+            owner: "teammate".to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing: Sharing::Team,
+            created: CalendarDate::new(2026, 12, 29)?,
+            last_worked_on: None,
+            expires: None,
+            links: Vec::new(),
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            pinned_to: vec![PinTarget {
+                kind: PinKind::File,
+                value: "src/shared.rs".to_owned(),
+            }],
+            sources: vec![Source {
+                kind: SourceKind::Code,
+                location: "src/shared.rs".to_owned(),
+                version: None,
+                file_sha256: Some(sha256_normalized(src_v2)),
+                quotes: vec!["pub fn shared() { let n = 2; }".to_owned()],
+                section: None,
+                command_claim: None,
+            }],
+        },
+        body: "Valid team body from teammate.".to_owned(),
+    };
+    let serialized = passdown::note::serialize_note(&team_note)?;
+    write_file(&repo.join(".passdown/notes/team-ahead.md"), &serialized)?;
+
+    let report = reverify_json("team-ahead", &repo, &data)?;
+    assert_eq!(report["sharing"], "team");
+    assert_eq!(report["needs_refresh"], true);
+    assert_eq!(report["command_ready"], false);
+    assert!(report["suggested_command"].is_null());
+    assert!(report["follow_up"].is_null());
+    assert!(report["notices"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v
+            .as_str()
+            .unwrap_or_default()
+            .contains("team copy is already valid"))));
     Ok(())
 }
 
