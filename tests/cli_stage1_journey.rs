@@ -4412,12 +4412,30 @@ fn keep_lines_rejects_bad_ranges_quote_combo_and_multi_sources() -> Result<(), B
     write_file(&repo.join("scripts/b.sh"), "#!/bin/sh\necho hi\n")?;
     let (repo_s, data_s) = (path_str(&repo)?, path_str(&data)?);
 
-    for bad in ["0", "0-2", "3-1", "1-2-3", "abc", "1-", "-2"] {
+    for bad in [
+        "0",
+        "0-2",
+        "3-1",
+        "1-2-3",
+        "abc",
+        "1-",
+        "999999999999999999999",
+    ] {
         let mut args = keep_base_args(repo_s, data_s, "why", "bad range");
         args.extend(["--source", "code:src/a.rs", "--lines", bad]);
         let out = run_cli(&args, b"", None, &[])?;
         assert!(!out.status.success(), "expected failure for --lines {bad}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid --lines"),
+            "bad={bad} stderr={stderr}"
+        );
     }
+    let mut neg = keep_base_args(repo_s, data_s, "why", "neg range");
+    neg.extend(["--source", "code:src/a.rs", "--lines=-2"]);
+    let neg_out = run_cli(&neg, b"", None, &[])?;
+    assert!(!neg_out.status.success());
+    assert!(String::from_utf8_lossy(&neg_out.stderr).contains("invalid --lines"));
 
     let mut dup_lines = keep_base_args(repo_s, data_s, "why", "dup lines");
     dup_lines.extend(["--source", "code:src/a.rs", "--lines", "1", "--lines", "2"]);

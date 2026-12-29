@@ -2060,6 +2060,15 @@ Use hooks carefully.
 
 # #define FOO
 Macro rule.
+
+## # of Workers
+Worker count rule.
+
+## # of Retries
+Retry count rule.
+
+## of Retries
+Plain retries rule.
 ";
     let sections = split_sections("docs/agents.md", doc);
 
@@ -2070,22 +2079,38 @@ Macro rule.
         "###\tClaude Code",
         "###\u{00a0}Claude Code",
     ] {
-        let sec = find_section(&sections, Some(query))
-            .ok_or_else(|| format!("expected match for {query:?}"))?;
-        assert_eq!(sec.heading.as_deref(), Some("Claude Code"));
+        let sec_ref = validate_quotes_for_source(
+            "docs/agents.md",
+            doc,
+            Some(query),
+            &["Use hooks carefully.".to_owned()],
+        )?
+        .ok_or("missing SectionRef")?;
+        assert_eq!(sec_ref.heading.as_deref(), Some("Claude Code"));
     }
 
-    let sec_ref = validate_quotes_for_source(
+    let workers = validate_quotes_for_source(
         "docs/agents.md",
         doc,
-        Some("### Claude Code"),
-        &["Use hooks carefully.".to_owned()],
+        Some("# of Workers"),
+        &["Worker count rule.".to_owned()],
     )?
-    .ok_or("missing SectionRef")?;
-    assert_eq!(sec_ref.heading.as_deref(), Some("Claude Code"));
+    .ok_or("missing # of Workers SectionRef")?;
+    assert_eq!(workers.heading.as_deref(), Some("# of Workers"));
+    assert!(find_section(&sections, workers.heading.as_deref()).is_some());
+
+    let retries = validate_quotes_for_source(
+        "docs/agents.md",
+        doc,
+        Some("# of Retries"),
+        &["Retry count rule.".to_owned()],
+    )?
+    .ok_or("missing # of Retries SectionRef")?;
+    assert_eq!(retries.heading.as_deref(), Some("# of Retries"));
 
     let macro_sec = find_section(&sections, Some("#define FOO")).ok_or("missing #define FOO")?;
     assert_eq!(macro_sec.heading.as_deref(), Some("#define FOO"));
+    assert!(find_section(&sections, Some("### Claude Code")).is_none());
 
     for rejected in [
         "###   ",
@@ -2095,10 +2120,6 @@ Macro rule.
         "### claude code",
         "####### Claude Code",
     ] {
-        assert!(
-            find_section(&sections, Some(rejected)).is_none(),
-            "expected no match for {rejected:?}"
-        );
         assert!(
             matches!(
                 validate_quotes_for_source(

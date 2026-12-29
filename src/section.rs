@@ -114,16 +114,18 @@ pub fn split_sections(path_hint: &str, text: &str) -> Vec<Section> {
     sections
 }
 
-/// Locate a section by exact trimmed heading (ignoring optional leading ATX `#`
-/// markers followed by whitespace), or fall back to the single/preamble section.
+/// Locate a section by exact trimmed heading, or fall back to the single/preamble section.
 #[must_use]
 pub fn find_section<'a>(sections: &'a [Section], heading: Option<&str>) -> Option<&'a Section> {
     match heading {
         Some(target) => {
-            let normalized = normalize_heading_query(target)?;
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
             sections
                 .iter()
-                .find(|section| section.heading.as_deref() == Some(normalized))
+                .find(|section| section.heading.as_deref() == Some(trimmed))
         }
         None => {
             if sections.len() == 1 {
@@ -135,7 +137,7 @@ pub fn find_section<'a>(sections: &'a [Section], heading: Option<&str>) -> Optio
     }
 }
 
-fn normalize_heading_query(raw: &str) -> Option<&str> {
+pub(crate) fn normalize_heading_query(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
     let normalized = if (1..=6).contains(&hashes) {
