@@ -147,7 +147,12 @@ pub fn discover_repo(start: &Path) -> Result<Option<RepoInfo>, ProjectError> {
             Err(err) => {
                 return Err(ProjectError::Io(format!(
                     "cannot inspect {}: {err}",
-                    dot_git.display()
+                    crate::secrets::sanitize_or_redact_secret(
+                        "path",
+                        &dot_git.display().to_string(),
+                        240,
+                        "[redacted]"
+                    )
                 )));
             }
         }
@@ -1862,4 +1867,40 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), ProjectError> {
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::discover_repo;
+    use std::error::Error;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn discover_repo_redacts_secret_on_dot_git_metadata_error() -> Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let secret = ["ghp_", "0123456789abcdef0123456789abcdef0123"].concat();
+        let dir = tmp.path().join(&secret);
+        fs::create_dir(&dir)?;
+        let orig_mode = fs::metadata(&dir)?.permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))?;
+        let root_bypass = fs::symlink_metadata(dir.join(".git"))
+            .err()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        if root_bypass {
+            fs::set_permissions(&dir, orig_mode)?;
+            return Ok(());
+        }
+        let result = discover_repo(&dir);
+        fs::set_permissions(&dir, orig_mode)?;
+        let err = result
+            .err()
+            .ok_or("expected symlink_metadata error from discover_repo")?;
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(&secret) && msg.contains("[redacted]"),
+            "discover_repo leaked secret: {msg}"
+        );
+        Ok(())
+    }
 }

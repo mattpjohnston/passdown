@@ -3940,3 +3940,72 @@ fn assert_invalid_exit_code_args(repo: &Path, data: &Path) -> Result<(), Box<dyn
     }
     Ok(())
 }
+
+#[test]
+fn cli_followup_paths_redact_secrets_in_stderr() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let notes_dir = tmp.path().join("notes");
+    fs::create_dir_all(&notes_dir)?;
+    let settings = tmp.path().join("settings.json");
+    let secret = ["ghp_", "0123456789abcdef0123456789abcdef0123"].concat();
+    let bad_opt = format!("--{secret}");
+    let invalid_id = format!("{secret}!");
+    let inline_max_bytes = format!("--max-bytes={secret}");
+    let cases: Vec<(i32, Vec<&str>)> = vec![
+        (2, vec![&secret]),
+        (2, vec!["help", &secret]),
+        (2, vec!["--version", &secret]),
+        (2, vec!["--help", &secret]),
+        (2, vec!["share", &bad_opt]),
+        (2, vec!["wrong", &bad_opt]),
+        (2, vec!["withdraw", &bad_opt]),
+        (2, vec!["show", &bad_opt]),
+        (2, vec!["search", &bad_opt]),
+        (
+            2,
+            vec!["show", "--notes-dir", path_str(&notes_dir)?, &invalid_id],
+        ),
+        (2, vec!["show", "--now-unix", &secret, "dummy"]),
+        (2, vec!["search", "--limit", &secret, "foo"]),
+        (
+            0,
+            vec!["hook", "claude", "PreToolUse", "--max-bytes", &secret],
+        ),
+        (
+            2,
+            vec![
+                "setup-hooks",
+                "--agent",
+                "claude",
+                "--settings",
+                path_str(&settings)?,
+                "--timeout",
+                &secret,
+            ],
+        ),
+        (
+            0,
+            vec![
+                "setup-hooks",
+                "--agent",
+                "claude",
+                "--settings",
+                path_str(&settings)?,
+                "--bin",
+                &secret,
+            ],
+        ),
+        (2, vec!["inspect-hook", "--max-bytes", &secret]),
+        (2, vec!["inspect-hook", &inline_max_bytes]),
+    ];
+    for (expected_code, args) in cases {
+        let out = run_cli(&args, b"", None, &[])?;
+        assert_eq!(out.status.code(), Some(expected_code), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(&secret) && stderr.contains("[redacted]"),
+            "args={args:?} stderr={stderr}"
+        );
+    }
+    Ok(())
+}

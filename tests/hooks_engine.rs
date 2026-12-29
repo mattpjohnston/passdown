@@ -3774,7 +3774,24 @@ fn shell_search_handles_trailing_pattern_flags_and_exe_suffixes() -> Result<(), 
     for (cmd, expected) in [
         ("rg docs/ --files", vec!["docs"]),
         ("grep src/lib.rs -e foo", vec!["src/lib.rs"]),
+        ("grep src/lib.rs 2>/dev/null -e foo", vec!["src/lib.rs"]),
+        ("grep src/lib.rs -e foo >/tmp/out", vec!["src/lib.rs"]),
         ("grep src/lib.rs --regexp=foo", vec!["src/lib.rs"]),
+        ("grep src/lib.rs -ne foo", vec!["src/lib.rs"]),
+        ("rg -ie foo src/lib.rs", vec!["src/lib.rs"]),
+        ("grep -nefoo src/lib.rs", vec!["src/lib.rs"]),
+        ("grep -nf pat.txt src/lib.rs", vec!["src/lib.rs"]),
+        ("grep -nT needle src/lib.rs", vec!["src/lib.rs"]),
+        ("grep -nA 3 src/lib.rs docs/guide.md", vec!["docs/guide.md"]),
+        (
+            "grep -drecurse src/lib.rs docs/guide.md",
+            vec!["docs/guide.md"],
+        ),
+        ("rg -g*e* src/lib.rs docs/guide.md", vec!["docs/guide.md"]),
+        ("rg -rfoo src/lib.rs docs/guide.md", vec!["docs/guide.md"]),
+        ("sed -ne 's/a/b/p' src/lib.rs", vec!["src/lib.rs"]),
+        ("ag -f src/lib.rs docs/guide.md", vec!["docs/guide.md"]),
+        ("ack -f src/lib.rs", vec!["src/lib.rs"]),
         ("rg.exe foo src/lib.rs", vec!["src/lib.rs"]),
         ("grep.exe foo src/lib.rs", vec!["src/lib.rs"]),
         ("rg.exe docs/ --files", vec!["docs"]),
@@ -3828,30 +3845,47 @@ fn inspect_hooks_preserves_windows_backslashes_and_setup_hooks_checks_repo_relat
 
     let other_cwd = tmp.path().join("other");
     fs::create_dir_all(&other_cwd)?;
-    let settings = repo.join(".claude/settings-rel.json");
-    let out = run_cli_in(
-        &other_cwd,
-        &[
-            "setup-hooks",
-            "--agent",
-            "claude",
-            "--settings",
-            path_str(&settings)?,
-            "--bin",
-            rel_bin,
-        ],
-    )?;
-    assert!(
-        out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        !String::from_utf8_lossy(&out.stderr).contains("not an executable file"),
-        "setup-hooks should resolve relative --bin against settings repo root: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let rel_diag = inspect_hooks_file(AgentKind::Claude, &repo, ".claude/settings-rel.json");
-    assert_eq!(rel_diag.missing_binaries, Vec::<String>::new());
+    let subdir = repo.join("subdir");
+    fs::create_dir_all(&subdir)?;
+    let existing_settings = repo.join(".claude/settings-rel.json");
+    let nested_settings = repo.join(".n9/deep/s.json");
+    for (cwd, settings_arg, inspect_rel) in [
+        (
+            &other_cwd,
+            path_str(&existing_settings)?,
+            ".claude/settings-rel.json",
+        ),
+        (&other_cwd, path_str(&nested_settings)?, ".n9/deep/s.json"),
+        (&subdir, ".n8/s.json", "subdir/.n8/s.json"),
+    ] {
+        let out = run_cli_in(
+            cwd,
+            &[
+                "setup-hooks",
+                "--agent",
+                "claude",
+                "--settings",
+                settings_arg,
+                "--bin",
+                rel_bin,
+            ],
+        )?;
+        assert!(
+            out.status.success(),
+            "settings={settings_arg} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("not an executable file"),
+            "settings={settings_arg} warned unexpectedly: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rel_diag = inspect_hooks_file(AgentKind::Claude, &repo, inspect_rel);
+        assert_eq!(
+            rel_diag.missing_binaries,
+            Vec::<String>::new(),
+            "settings={settings_arg}"
+        );
+    }
     Ok(())
 }

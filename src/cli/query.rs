@@ -1,9 +1,9 @@
 use super::{
-    current_unix_secs, current_utc_date, log_event_best_effort, next_arg_inline,
+    current_unix_secs, current_utc_date, invalid_value_err, log_event_best_effort, next_arg_inline,
     next_checked_arg_inline, note_err, parse_audience, parse_date_arg, parse_format, project_err,
     read_text_file_bounded, reject_inline_value, require_project, resolve_data_root,
     resolve_repo_dir, resolve_version_assignments, split_eq_pair, split_flag_inline, store_err,
-    usage_err, write_stderr_warning, write_stdout, CliResult, Parsed,
+    unknown_arg_err, usage_err, write_stderr_warning, write_stdout, CliResult, Parsed,
 };
 use crate::print_subcommand_help;
 use passdown::note::{
@@ -16,6 +16,7 @@ use passdown::receipts::{
 };
 use passdown::render::{render_outcome, OutputFormat};
 use passdown::sanitize::sanitize_single_line_capped;
+use passdown::secrets::sanitize_or_redact_secret;
 use passdown::store::{
     extra_notes_dirs, search_notes, EventEntry, EventKind, EventLog, NoteStore, StoreError,
 };
@@ -185,8 +186,12 @@ fn load_target_note(parsed: &ShowArgs) -> CliResult<LoadedTarget> {
                 "cannot combine --notes-dir with a file path; pass a note ID or omit --notes-dir",
             ));
         }
-        let id = NoteId::parse(&parsed.target)
-            .map_err(|_| usage_err(format!("invalid note id {:?}", parsed.target)))?;
+        let id = NoteId::parse(&parsed.target).map_err(|_| {
+            usage_err(format!(
+                "invalid note id {:?}",
+                sanitize_or_redact_secret("id", &parsed.target, 120, "[redacted]")
+            ))
+        })?;
         let note = load_note_by_id(notes_dir, &id).map_err(|e| note_err(&e))?;
         return Ok(LoadedTarget {
             note,
@@ -387,7 +392,7 @@ fn apply_show_arg(
             let raw = next_checked_arg_inline(args, index, inline, "--now-unix", false)?;
             parsed.now_unix = Some(
                 raw.parse::<u64>()
-                    .map_err(|_| usage_err(format!("invalid --now-unix value {raw:?}")))?,
+                    .map_err(|_| invalid_value_err("--now-unix", raw))?,
             );
         }
         "--format" => {
@@ -423,9 +428,7 @@ fn apply_show_arg(
                 .push(next_arg_inline(args, index, inline, "--external-version")?.to_owned());
         }
         other if other.starts_with('-') => {
-            return Err(usage_err(format!(
-                "unknown option {other:?} for `passdown show`"
-            )));
+            return Err(unknown_arg_err("show", other));
         }
         other => {
             if !parsed.target.is_empty() {
@@ -562,7 +565,7 @@ fn parse_search_args(args: &[String]) -> CliResult<Parsed<SearchArgs>> {
                     let raw = next_checked_arg_inline(args, &mut i, inline, "--limit", false)?;
                     parsed.limit = raw
                         .parse::<usize>()
-                        .map_err(|_| usage_err(format!("invalid --limit value {raw:?}")))?;
+                        .map_err(|_| invalid_value_err("--limit", raw))?;
                 }
                 "--repo" => {
                     parsed.repo = Some(PathBuf::from(next_checked_arg_inline(
@@ -593,9 +596,7 @@ fn parse_search_args(args: &[String]) -> CliResult<Parsed<SearchArgs>> {
                     parsed.blind_review = true;
                 }
                 other if other.starts_with('-') => {
-                    return Err(usage_err(format!(
-                        "unknown option {other:?} for `passdown search`"
-                    )));
+                    return Err(unknown_arg_err("search", other));
                 }
                 other => {
                     if !parsed.query.is_empty() {

@@ -2982,33 +2982,66 @@ fn segment_has_pattern_flag(cmd_name: &str, tokens: &[ShellToken]) -> bool {
     false
 }
 
+fn short_flag_value_char(flag: &str, value_chars: &[char]) -> Option<(char, bool)> {
+    let rest = flag.strip_prefix('-')?;
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        if value_chars.contains(&ch) {
+            return Some((ch, chars.next().is_none()));
+        }
+        if !ch.is_ascii_alphabetic() {
+            return None;
+        }
+    }
+    None
+}
+
+const RG_VALUE_SHORT_FLAGS: &[char] = &[
+    'e', 'f', 'g', 't', 'T', 'm', 'A', 'B', 'C', 'j', 'r', 'E', 'M', 'd',
+];
+const GREP_VALUE_SHORT_FLAGS: &[char] = &['e', 'f', 'm', 'A', 'B', 'C', 'd', 'D'];
+
 fn flag_supplies_pattern(cmd_name: &str, flag: &str) -> bool {
     match cmd_name {
-        "rg" | "grep" | "egrep" | "fgrep" => {
-            matches!(flag, "-e" | "--regexp" | "-f" | "--file")
-                || (cmd_name == "rg" && flag == "--files")
-                || (flag.starts_with("-e") && flag.len() > 2)
-                || (flag.starts_with("-f") && flag.len() > 2)
+        "rg" => {
+            matches!(flag, "--regexp" | "--file" | "--files")
                 || flag.starts_with("--regexp=")
                 || flag.starts_with("--file=")
+                || short_flag_value_char(flag, RG_VALUE_SHORT_FLAGS)
+                    .is_some_and(|(ch, _)| matches!(ch, 'e' | 'f'))
         }
-        "ag" | "ack" => {
+        "grep" | "egrep" | "fgrep" => {
+            matches!(flag, "--regexp" | "--file")
+                || flag.starts_with("--regexp=")
+                || flag.starts_with("--file=")
+                || short_flag_value_char(flag, GREP_VALUE_SHORT_FLAGS)
+                    .is_some_and(|(ch, _)| matches!(ch, 'e' | 'f'))
+        }
+        "ag" => {
+            matches!(flag, "-e" | "--regexp")
+                || (flag.starts_with("-e") && flag.len() > 2)
+                || flag.starts_with("--regexp=")
+        }
+        "ack" => {
             matches!(flag, "-e" | "--regexp" | "-f" | "--file")
                 || (flag.starts_with("-e") && flag.len() > 2)
                 || flag.starts_with("--regexp=")
                 || flag.starts_with("--file=")
         }
         "sed" => {
-            matches!(flag, "-e" | "-f" | "--expression" | "--file")
-                || (flag.starts_with("-e") && flag.len() > 2)
-                || (flag.starts_with("-f") && flag.len() > 2)
+            matches!(flag, "--expression" | "--file")
                 || flag.starts_with("--expression=")
                 || flag.starts_with("--file=")
+                || short_flag_value_char(flag, &['e', 'f', 'i'])
+                    .is_some_and(|(ch, _)| matches!(ch, 'e' | 'f'))
         }
         "awk" => {
-            matches!(flag, "-f" | "--file")
-                || (flag.starts_with("-f") && flag.len() > 2)
+            flag == "--file"
                 || flag.starts_with("--file=")
+                || short_flag_value_char(flag, &['f', 'F', 'v']).is_some_and(|(ch, _)| ch == 'f')
         }
         _ => false,
     }
@@ -3016,29 +3049,40 @@ fn flag_supplies_pattern(cmd_name: &str, flag: &str) -> bool {
 
 fn flag_takes_separate_value(cmd_name: &str, flag: &str) -> bool {
     match cmd_name {
-        "rg" | "grep" | "egrep" | "fgrep" => matches!(
-            flag,
-            "-e" | "--regexp"
-                | "-f"
-                | "--file"
-                | "-g"
-                | "--glob"
-                | "-t"
-                | "--type"
-                | "-T"
-                | "--type-not"
-                | "-m"
-                | "--max-count"
-                | "-A"
-                | "-B"
-                | "-C"
-                | "--context"
-                | "--after-context"
-                | "--before-context"
-                | "-j"
-                | "--threads"
-                | "--max-depth"
-        ),
+        "rg" => {
+            matches!(
+                flag,
+                "--regexp"
+                    | "--file"
+                    | "--glob"
+                    | "--type"
+                    | "--type-not"
+                    | "--max-count"
+                    | "--context"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--threads"
+                    | "--max-depth"
+                    | "--replace"
+                    | "--encoding"
+                    | "--max-columns"
+            ) || short_flag_value_char(flag, RG_VALUE_SHORT_FLAGS)
+                .is_some_and(|(_, needs_next)| needs_next)
+        }
+        "grep" | "egrep" | "fgrep" => {
+            matches!(
+                flag,
+                "--regexp"
+                    | "--file"
+                    | "--max-count"
+                    | "--context"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--directories"
+                    | "--devices"
+            ) || short_flag_value_char(flag, GREP_VALUE_SHORT_FLAGS)
+                .is_some_and(|(_, needs_next)| needs_next)
+        }
         "ag" | "ack" => matches!(
             flag,
             "-e" | "--regexp"
@@ -3061,8 +3105,16 @@ fn flag_takes_separate_value(cmd_name: &str, flag: &str) -> bool {
                 | "--max-depth"
         ),
         "head" | "tail" => matches!(flag, "-n" | "-c" | "--lines" | "--bytes"),
-        "sed" => matches!(flag, "-e" | "--expression" | "-f" | "--file"),
-        "awk" => matches!(flag, "-F" | "-v" | "-f" | "--file"),
+        "sed" => {
+            matches!(flag, "--expression" | "--file")
+                || short_flag_value_char(flag, &['e', 'f', 'i'])
+                    .is_some_and(|(ch, needs_next)| matches!(ch, 'e' | 'f') && needs_next)
+        }
+        "awk" => {
+            flag == "--file"
+                || short_flag_value_char(flag, &['f', 'F', 'v'])
+                    .is_some_and(|(_, needs_next)| needs_next)
+        }
         "python" | "python3" | "node" | "bash" | "sh" => matches!(flag, "-c" | "-m" | "-e"),
         _ => false,
     }
@@ -3994,6 +4046,20 @@ mod tests {
         assert_eq!(
             escape_toml_basic_string("C:\\bob's \"repo\"\t\n\x08\x0c\r\x1b"),
             r#"C:\\bob's \"repo\"\t\n\b\f\r\u001B"#
+        );
+    }
+
+    #[test]
+    fn extract_command_binary_handles_double_quote_escapes_and_windows_paths() {
+        assert_eq!(
+            extract_command_binary(
+                r#""C:\Program Files\passdown\passdown.exe" hook claude PreToolUse"#
+            ),
+            Some(r"C:\Program Files\passdown\passdown.exe".to_owned())
+        );
+        assert_eq!(
+            extract_command_binary(r#""/opt/a\"b\\c\$d/passdown" hook claude PreToolUse"#),
+            Some(r#"/opt/a"b\c$d/passdown"#.to_owned())
         );
     }
 }
