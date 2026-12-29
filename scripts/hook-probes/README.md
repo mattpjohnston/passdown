@@ -6,8 +6,8 @@ They resolve past `agent-launch` PATH wrappers (and support `--claude-bin`,
 `--agy-bin`, and `--codex-bin` overrides, normalizing relative paths that
 contain `/` before changing into the workspace) so live probes invoke the
 underlying agent binaries directly without modifying global agent configuration
-or running sessions. For Codex probes that run with `bypass_hook_trust=True`, `_build_codex_cmd`
-passes an inline
+or running sessions. For Codex probes that run with `bypass_hook_trust=True`,
+`_build_codex_cmd` passes an inline
 `-c 'projects = { "<realpath>" = { trust_level = "trusted" } }'` override
 before `exec` instead of editing `~/.codex`. The `trust_gate_without_bypass`
 case omits that override. The `trust_gate_project_trust_only` case passes

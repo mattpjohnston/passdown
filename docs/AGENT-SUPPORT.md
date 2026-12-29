@@ -1,6 +1,6 @@
 # Agent Support Matrix
 
-This page records what Passdown has actually verified against real agent CLIs and what remains untested or constrained. Probe data comes from `scripts/hook-probes/results/latest.json`, updated `2026-12-29T19:12:07Z` for Codex. Claude Code and Antigravity entries remain from `2026-12-26T13:41:31Z`. Live MCP and throwaway `agy` hook checks below were run on `2026-12-27` in isolated temporary workspaces.
+This page records what Passdown has actually verified against real agent CLIs and what remains untested or constrained. Probe data comes from `scripts/hook-probes/results/latest.json`, updated `2026-12-29T19:12:07Z` for Codex. Claude Code and Antigravity entries are unchanged from the previous results file. Their recorded timestamps are from `2026-12-25`. Live MCP and throwaway `agy` hook checks below were run on `2026-12-27` in isolated temporary workspaces.
 
 ## Summary
 
