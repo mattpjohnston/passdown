@@ -1047,7 +1047,7 @@ fn write_verified_note(path: &Path, note: &Note) -> Result<(), StoreError> {
             reason: "serialized note did not match original after reparsing".to_owned(),
         });
     }
-    write_atomic(path, serialized.as_bytes())
+    write_atomic_private(path, serialized.as_bytes())
 }
 
 fn normalize_status_reason(reason: Option<String>) -> Option<String> {
@@ -1981,7 +1981,7 @@ impl DeliveryState {
             serde_json::to_vec_pretty(self)?
         };
         bytes.push(b'\n');
-        write_atomic(path, &bytes)
+        write_atomic_private(path, &bytes)
     }
 
     /// Return `true` if `note_id` should be shown at `level` to
@@ -2226,6 +2226,8 @@ pub struct EventSummary {
     #[serde(default)]
     pub pointers_without_show: usize,
     #[serde(default)]
+    pub drift_pointers_only: usize,
+    #[serde(default)]
     pub silent: usize,
     #[serde(default)]
     pub silent_reasons: BTreeMap<String, usize>,
@@ -2335,7 +2337,7 @@ impl EventLog {
             out.push_str(&line);
             out.push('\n');
         }
-        write_atomic(&self.path, out.as_bytes())
+        write_atomic_private(&self.path, out.as_bytes())
     }
 
     fn quarantine_corrupt_lines(&self, corrupt_raw: &[Vec<u8>]) -> Result<(), StoreError> {
@@ -2353,7 +2355,7 @@ impl EventLog {
             let excess = combined.len() - MAX_STATE_BYTES;
             combined.drain(..excess);
         }
-        write_atomic(&corrupt_path, &combined)
+        write_atomic_private(&corrupt_path, &combined)
     }
 
     /// Read all valid entries currently stored in the JSONL event log, skipping
@@ -2426,16 +2428,17 @@ struct EventReadResult {
     corrupt_raw: Vec<Vec<u8>>,
 }
 
-fn is_codex_pointer_delivery(entry: &EventEntry) -> bool {
-    if entry.agent.as_deref() != Some("codex") {
-        return false;
-    }
-    let mut tokens = entry.detail.split_ascii_whitespace();
+fn is_pointer_delivery_detail(detail: &str) -> bool {
+    let mut tokens = detail.split_ascii_whitespace();
     match (tokens.next(), tokens.next()) {
         (Some("delivery=pointers_only"), _) => true,
         (Some(first), Some("delivery=pointers_only")) => first.starts_with("verdict="),
         _ => false,
     }
+}
+
+fn is_codex_pointer_delivery(entry: &EventEntry) -> bool {
+    entry.agent.as_deref() == Some("codex") && is_pointer_delivery_detail(&entry.detail)
 }
 
 /// Collapse raw silent details to fixed labels so poisoned `events.jsonl`
@@ -2474,6 +2477,8 @@ fn summarize_entries(entries: &[EventEntry], corrupt_lines: usize) -> EventSumma
                             unattributed_pointers += 1;
                         }
                     }
+                } else if is_pointer_delivery_detail(&entry.detail) {
+                    summary.drift_pointers_only += 1;
                 }
             }
             EventKind::ManualShow => {

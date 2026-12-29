@@ -7,7 +7,7 @@ use passdown::project::{
 use passdown::render::OutputFormat;
 use passdown::sanitize::sanitize_single_line_capped;
 use passdown::secrets::{has_secret_text, sanitize_or_redact_secret};
-use passdown::store::{write_atomic, EventEntry, EventLog, StoreError};
+use passdown::store::{write_atomic_private, EventEntry, EventLog, StoreError};
 use passdown::truth_check::Audience;
 use passdown::{read_bounded, HookInputError};
 use std::collections::BTreeMap;
@@ -279,34 +279,35 @@ pub(crate) fn log_event_best_effort(log: &EventLog, entry: EventEntry) {
 }
 
 pub(crate) fn resolve_repo_file_checked(repo_root: &Path, rel_path: &str) -> CliResult<PathBuf> {
+    let safe_display = || sanitize_or_redact_secret("path", rel_path, 160, "[redacted]");
     if !is_safe_repo_relative_path(rel_path) {
-        return Err(usage_err(
-            NoteError::UnsafePath(rel_path.to_owned()).to_string(),
-        ));
+        return Err(usage_err(NoteError::UnsafePath(safe_display()).to_string()));
     }
     let canon_root = fs::canonicalize(repo_root)
         .map_err(|err| usage_err(format!("cannot resolve repository root: {err}")))?;
     let candidate = canon_root.join(rel_path);
     let meta = fs::symlink_metadata(&candidate).map_err(|err| {
-        let display = sanitize_single_line_capped(rel_path, 160);
-        usage_err(format!("cannot inspect source {display}: {err}"))
+        let display = safe_display();
+        let err_msg = sanitize_or_redact_secret("error", &err.to_string(), 200, "[redacted]");
+        usage_err(format!("cannot inspect source {display}: {err_msg}"))
     })?;
     let canon_target = fs::canonicalize(&candidate).map_err(|err| {
-        let display = sanitize_single_line_capped(rel_path, 160);
+        let display = safe_display();
         if err.kind() == io::ErrorKind::NotFound && meta.file_type().is_symlink() {
             usage_err(format!("source {display} is a dangling symlink"))
         } else {
-            usage_err(format!("cannot resolve source {display}: {err}"))
+            let err_msg = sanitize_or_redact_secret("error", &err.to_string(), 200, "[redacted]");
+            usage_err(format!("cannot resolve source {display}: {err_msg}"))
         }
     })?;
     if !canon_target.starts_with(&canon_root) {
-        let display = sanitize_single_line_capped(rel_path, 160);
+        let display = safe_display();
         return Err(usage_err(format!(
             "source {display} escapes repository root"
         )));
     }
     if !canon_target.is_file() {
-        let display = sanitize_single_line_capped(rel_path, 160);
+        let display = safe_display();
         return Err(usage_err(format!("source {display} is not a regular file")));
     }
     Ok(canon_target)
@@ -445,7 +446,47 @@ pub(crate) fn record_hook_seen_marker_unlocked(
         return;
     };
     bytes.push(b'\n');
-    if let Err(err) = write_atomic(&state_dir.join(HOOKS_SEEN_FILE), &bytes) {
+    if let Err(err) = write_atomic_private(&state_dir.join(HOOKS_SEEN_FILE), &bytes) {
         write_stderr_warning(&format!("failed to update {HOOKS_SEEN_FILE}: {err}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_repo_file_checked;
+    use std::error::Error;
+
+    #[test]
+    fn resolve_repo_file_checked_redacts_secret_paths() -> Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let secret = ["gh", "p_", "a1b2c3d4e5f6g7h8i9j0k1l2"].concat();
+
+        let Err((_, missing_msg)) =
+            resolve_repo_file_checked(tmp.path(), &format!("src/{secret}.rs"))
+        else {
+            return Err("missing secret path must fail".into());
+        };
+        assert!(!missing_msg.contains(&secret), "{missing_msg}");
+        assert!(missing_msg.contains("[redacted]"), "{missing_msg}");
+
+        let Err((_, unsafe_msg)) =
+            resolve_repo_file_checked(tmp.path(), &format!("../{secret}.rs"))
+        else {
+            return Err("unsafe secret path must fail".into());
+        };
+        assert!(!unsafe_msg.contains(&secret), "{unsafe_msg}");
+        assert!(unsafe_msg.contains("[redacted]"), "{unsafe_msg}");
+
+        #[cfg(unix)]
+        {
+            let link_name = format!("link-{secret}");
+            std::os::unix::fs::symlink(tmp.path().join("absent"), tmp.path().join(&link_name))?;
+            let Err((_, dangling_msg)) = resolve_repo_file_checked(tmp.path(), &link_name) else {
+                return Err("dangling symlink must fail".into());
+            };
+            assert!(!dangling_msg.contains(&secret), "{dangling_msg}");
+            assert!(dangling_msg.contains("[redacted]"), "{dangling_msg}");
+        }
+        Ok(())
     }
 }

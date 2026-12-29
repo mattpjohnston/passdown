@@ -34,13 +34,16 @@ Passdown separates private state from repository checkouts.
 - Mutations write to a unique sibling temporary file, call `sync_all()`, and atomically rename over the target. Note writes, event-log appends, guard-stats updates, review dismissals, share writes, and `passdown handover` applies take the advisory OS lock (`.passdown.lock`). Guard TOML saves, `project.toml` writes in `passdown init`, `hub.html` writes in `passdown open`, and `AGENTS.md` writes in `passdown agents-index --write` are atomic but unlocked.
 - `passdown handover` stages all modified notes across private, repo-shared, and external layers before renaming (unique sibling `.handover.tmp.<pid>.<seq>` files created with `create_new(true)` and `sync_all()`; un-renamed temp files are removed on RAII `Drop`). Immediately before each `fs::rename`, it re-reads the destination to verify exact byte equality with the preflight snapshot. On failure, prior renamed files are rolled back in reverse order only if each still holds the bytes handover wrote; concurrently modified or unreadable files are left untouched and listed separately in the `partial` report (`rollback_skipped_notes`).
 - `passdown agents-index --write` rejects symlinks, non-regular files, git metadata paths, and files over `2 MiB`, re-reads `AGENTS.md` immediately before writing to detect concurrent changes, and writes via `store::write_atomic`.
-- On Unix, the following files enforce restrictive `0600` permissions:
-  - Static HTML hub (`passdown open`, default `hub.html`) via `store::write_atomic_private` (mode `0600`).
+- On Unix, all private state files enforce mode `0600`:
+  - `project.toml` via `project::write_atomic` (`OpenOptionsExt::mode(0o600)`).
+  - Private notes written by `keep`, `wrong`, and `withdraw` via `store::write_atomic_private`.
+  - `events.jsonl`, `events.jsonl.corrupt`, `deliveries.json`, `external_receipts.json`, and `hooks_seen.json` via `store::write_atomic_private`.
+  - Static HTML hub (`passdown open`, default `hub.html`) via `store::write_atomic_private`.
   - Guard TOML records and `guard_stats.json` via `guards::write_atomic_private` (mode `0600` with explicit `set_permissions`).
   - Private-layer note staging and rollback writes during `passdown handover` (`OpenOptionsExt::mode(0o600)` when staging; `store::write_atomic_private` on rollback).
 - On Unix, `passdown self-test` creates its temporary workspace and subdirectories with mode `0700` and removes them via RAII `Drop` on `TempWorkspace` (not guaranteed on `SIGKILL` or process abort).
 - When `setup-hooks` updates an existing agent settings file, it preserves the file's existing Unix permission mode.
-- Other private state files (`project.toml`, private notes written by `keep`/`wrong`/`withdraw`, `events.jsonl`, `deliveries.json`, `external_receipts.json`, `hooks_seen.json`), team-shared/external notes, and `AGENTS.md` currently use atomic temp-file writes that inherit the process umask rather than forcing `0600`. Operators on multi-user hosts should keep the parent data directory `0700`.
+- Team-shared notes (`.passdown/notes/`), external notes, and `AGENTS.md` use `store::write_atomic` and inherit the process umask. Operators on multi-user hosts should keep the parent data directory `0700`.
 
 ## Opt-in isolation
 

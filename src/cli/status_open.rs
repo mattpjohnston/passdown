@@ -371,13 +371,14 @@ fn render_plain_status(ctx: &PlainStatusContext<'_>) -> CliResult<()> {
     }
     let _ = writeln!(
         out,
-        "Events: {} total (saved={}, shown={}, manual_show={}, pointers_emitted={}, pointers_without_show={}, silent={}, skipped={}, wrong={}, withdrawn={}, hook_seen={}, error={})",
+        "Events: {} total (saved={}, shown={}, manual_show={}, pointers_emitted={}, pointers_without_show={}, drift_pointers_only={}, silent={}, skipped={}, wrong={}, withdrawn={}, hook_seen={}, error={})",
         events.total,
         events.saved,
         events.shown,
         events.manual_show,
         events.pointers_emitted,
         events.pointers_without_show,
+        events.drift_pointers_only,
         events.silent,
         events.skipped,
         events.wrong,
