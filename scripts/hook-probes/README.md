@@ -40,6 +40,15 @@ python3 scripts/hook-probes/run_probes.py --agent codex --jobs 4
 python3 scripts/hook-probes/run_probes.py --agent claude --case read_add_note_post
 ```
 
+Run Pi (`1.12.0+`) or OpenCode (`v2.7.0+`) extension/plugin lifecycle probes inside isolated `${TMPDIR:-/var/tmp}/passdown-probe-*` workspaces without modifying `~/.pi` or `~/.config/opencode`:
+
+```bash
+python3 scripts/hook-probes/probe_extensions.py --agent pi --dry-run
+python3 scripts/hook-probes/probe_extensions.py --agent pi
+python3 scripts/hook-probes/probe_extensions.py --agent opencode --dry-run --output /var/tmp/opencode-dry-run.json
+python3 scripts/hook-probes/probe_extensions.py --agent opencode --keep-tmp
+```
+
 Run offline unit tests (also executed by `./scripts/check`):
 
 ```bash
@@ -61,4 +70,6 @@ created under `/tmp/passdown-probe-*` and deleted when the run finishes unless
 - `hook_driver.py`: universal hook executable handling observe, refuse, annotate, rewrite, hold-once, weight, and failure modes.
 - `check_stability.py`: compares two captures of a public page for exact, normalized, quote, and section stability.
 - `run_probes.py`: orchestrates throwaway workspaces, live runs, dry-runs, and sanitized reporting.
-- `test_hook_probes.py`: offline unit tests for all helpers above.
+- `probe_extensions.py`: isolated Pi (`1.12.0+`) and OpenCode (`v2.7.0+`) extension/plugin probe runner with `--dry-run`, `--output`, `--keep-tmp`, and `<HOME>` path sanitization.
+- `test_hook_probes.py`: offline unit tests for the JSON command-hook probe helpers.
+- `test_probe_extensions.py`: offline unit tests for `probe_extensions.py` (generation, isolation, event-log parsing, dry-run output, and path sanitization).
