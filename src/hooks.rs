@@ -386,6 +386,12 @@ pub fn extract_targets(ev: &NormalizedHookEvent, repo_root: Option<&Path>) -> Ex
         extract_event_errors(ev, is_shell_tool, &mut targets.errors);
     }
 
+    // 7. Existing repo-relative paths (or new files under existing repo dirs)
+    // mentioned in user prompts so glob and folder pins match on UserPromptSubmit.
+    if let Some(prompt) = &ev.prompt_text {
+        extract_prompt_paths(prompt, path_ctx, &mut targets.paths);
+    }
+
     targets
 }
 
@@ -3515,6 +3521,99 @@ fn extract_result_paths(text: &str, ctx: PathContext<'_>, out: &mut Vec<String>)
                 if out.len() > prev_len {
                     added += 1;
                 }
+            }
+        }
+    }
+}
+
+fn strip_trailing_line_col(token: &str) -> &str {
+    let search_start = windows_drive_prefix_len(token);
+    let Some(rel_colon) = token.get(search_start..).and_then(|s| s.rfind(':')) else {
+        return token;
+    };
+    let idx = search_start + rel_colon;
+    let suffix = &token[idx + 1..];
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return token;
+    }
+    let before = &token[..idx];
+    if let Some(prev_rel) = before.get(search_start..).and_then(|s| s.rfind(':')) {
+        let prev_idx = search_start + prev_rel;
+        let mid = &before[prev_idx + 1..];
+        if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
+            return &before[..prev_idx];
+        }
+    }
+    before
+}
+
+fn extract_prompt_paths(prompt: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
+    const MAX_PROMPT_SCAN_BYTES: usize = 64 * 1024;
+    const MAX_PROMPT_TOKEN_BYTES: usize = 4 * 1024;
+    const MAX_EXTRACTED_PROMPT_PATHS: usize = 64;
+    const WRAP_CHARS: &[char] = &[
+        '\'', '"', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '!', '?', ':',
+    ];
+    let Some(root) = ctx.canon_root.or(ctx.cleaned_root) else {
+        return;
+    };
+    let cleaned = strip_untrusted_note_blocks(prompt);
+    let mut scanned = 0usize;
+    let mut added = 0usize;
+
+    for raw_tok in cleaned.split_ascii_whitespace() {
+        if scanned >= MAX_PROMPT_SCAN_BYTES || added >= MAX_EXTRACTED_PROMPT_PATHS {
+            break;
+        }
+        scanned = scanned.saturating_add(raw_tok.len()).saturating_add(1);
+        if raw_tok.len() > MAX_PROMPT_TOKEN_BYTES {
+            continue;
+        }
+        let trimmed = raw_tok
+            .trim_start_matches(|c| c == '@' || WRAP_CHARS.contains(&c))
+            .trim_end_matches(|c| c == '.' || WRAP_CHARS.contains(&c));
+        let candidate = strip_trailing_line_col(trimmed);
+        let check_path = candidate.strip_prefix(r"\\?\").unwrap_or(candidate);
+        let has_sep = candidate.contains('/') || (cfg!(windows) && candidate.contains('\\'));
+        let is_unc = candidate.starts_with("//")
+            || (candidate.starts_with(r"\\") && !candidate.starts_with(r"\\?\"))
+            || candidate
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"));
+        if !has_sep
+            || is_unc
+            || check_path.is_empty()
+            || candidate == "."
+            || candidate == ".."
+            || has_url_scheme(candidate)
+            || check_path
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '*' | '?'))
+        {
+            continue;
+        }
+        let PathResolution::InsideRepo(rel) = normalize_path(candidate, ctx) else {
+            continue;
+        };
+        let full = root.join(&rel);
+        let valid_target = if full.exists() {
+            true
+        } else {
+            Path::new(&rel).parent().is_some_and(|parent| {
+                !parent.as_os_str().is_empty() && {
+                    let parent_full = root.join(parent);
+                    parent_full.is_dir()
+                        && ctx.canon_root.is_none_or(|cr| {
+                            fs::canonicalize(&parent_full).is_ok_and(|cp| cp.starts_with(cr))
+                        })
+                }
+            })
+        };
+        if valid_target {
+            let prev_len = out.len();
+            push_unique(out, rel);
+            if out.len() > prev_len {
+                added += 1;
             }
         }
     }

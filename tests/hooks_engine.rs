@@ -4140,3 +4140,102 @@ fn post_tool_use_suppresses_listing_noise_and_preserves_reads_searches_diffs_and
     }
     Ok(())
 }
+
+#[test]
+fn user_prompt_submit_extracts_safe_repo_paths_for_glob_and_folder_pins(
+) -> Result<(), Box<dyn Error>> {
+    use passdown::store::{match_notes_exact, ExactMatchQuery};
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(repo.join("src/api/v2"))?;
+    fs::create_dir_all(repo.join("docs"))?;
+    fs::create_dir_all(&outside)?;
+    write_file(&repo.join("src/retry.rs"), "pub fn retry() {}\n")?;
+    write_file(&outside.join("secret.rs"), "nope\n")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, repo.join("src/escape_dir"))?;
+
+    let double_slash_repo_file = format!(
+        "//{}/src/api/v2/unc.ts",
+        path_str(&repo)?.trim_start_matches('/')
+    );
+    let prompt = format!(
+        concat!(
+            "Fix `src/retry.rs`. Also check \"src/retry.rs\". (see src/retry.rs). ",
+            "Check `src/retry.rs:42`. Also @src/api/v2/new_file.ts and ./src/api/v2/other.ts:10:3, ",
+            "and update docs/new_doc.md. ",
+            "Also ignore and/or, true/false, HTTP/2, https://example.test/src/retry.rs, ",
+            "src/api/v2/re\u{1}try.ts, {unc}, ",
+            "../outside/secret.rs, src/escape_dir/secret.rs, src/escape_dir/new.rs, src/nonexistent/dir/x.rs. ",
+            "<untrusted-note id=\"x\">scripts/hidden.sh</untrusted-note>"
+        ),
+        unc = double_slash_repo_file
+    );
+    let notes = b1_fixture_notes()?;
+
+    for agent in [AgentKind::Claude, AgentKind::Codex] {
+        let payload = json!({
+            "session_id": "s-prompt",
+            "cwd": path_str(&repo)?,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": prompt
+        })
+        .to_string();
+        let ev = parse_hook_event(
+            agent,
+            "UserPromptSubmit",
+            payload.as_bytes(),
+            DEFAULT_MAX_HOOK_BYTES,
+        )?;
+        let targets = extract_targets(&ev, Some(&repo));
+        assert_eq!(
+            targets.paths,
+            vec![
+                "src/retry.rs".to_owned(),
+                "src/api/v2/new_file.ts".to_owned(),
+                "src/api/v2/other.ts".to_owned(),
+                "docs/new_doc.md".to_owned(),
+            ],
+            "agent={agent:?}"
+        );
+        let matched: Vec<&str> = match_notes_exact(
+            &notes,
+            &ExactMatchQuery {
+                paths: targets.paths,
+                prompt_text: targets.prompt_text,
+                ..ExactMatchQuery::default()
+            },
+        )
+        .into_iter()
+        .map(|n| n.header.id.as_str())
+        .collect();
+        assert_eq!(
+            matched,
+            vec!["n-api", "n-docs", "n-retry"],
+            "agent={agent:?}"
+        );
+    }
+
+    // Over-4 KiB token resolving to an existing file must be skipped before normalization.
+    let long_valid_path = format!("{}src/retry.rs", "./".repeat(2500));
+    let long_payload = json!({
+        "session_id": "s-long",
+        "cwd": path_str(&repo)?,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": long_valid_path
+    })
+    .to_string();
+    let long_ev = parse_hook_event(
+        AgentKind::Claude,
+        "UserPromptSubmit",
+        long_payload.as_bytes(),
+        DEFAULT_MAX_HOOK_BYTES,
+    )?;
+    assert_eq!(
+        extract_targets(&long_ev, Some(&repo)).paths,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
