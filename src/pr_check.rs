@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::note::{is_safe_repo_relative_path, CalendarDate, Note, SourceKind, Status};
+use crate::render::collect_notices;
 use crate::sanitize::sanitize_single_line_capped;
 use crate::secrets::{redact_if_secret, sanitize_or_redact_secret, scan_note};
 use crate::store::{match_notes_exact_all, CorruptNote, ExactMatchQuery};
@@ -1134,7 +1135,10 @@ pub fn evaluate_pr_check(
         let notices = if note_has_secret {
             vec!["blocked: secret detected; fields hidden".to_owned()]
         } else {
-            verdict_notices(&outcome.verdict)
+            collect_notices(&outcome)
+                .into_iter()
+                .map(|n| sanitize_single_line_capped(&n, 240))
+                .collect()
         };
         let pointers = if note_has_secret {
             Vec::new()
@@ -1243,21 +1247,6 @@ fn normalize_rel(raw: &str) -> Option<&str> {
         None
     } else {
         Some(s)
-    }
-}
-
-fn verdict_notices(verdict: &Verdict) -> Vec<String> {
-    match verdict {
-        Verdict::Valid | Verdict::Withdrawn => Vec::new(),
-        Verdict::FileChangedSince { warnings } => warnings
-            .iter()
-            .map(|w| sanitize_single_line_capped(w, 240))
-            .collect(),
-        Verdict::UncheckedHow { last_worked_on } => {
-            vec![format!("not checked, last worked on {last_worked_on}")]
-        }
-        Verdict::PointersOnly { reason } => vec![sanitize_single_line_capped(reason, 240)],
-        Verdict::MarkedWrong => vec!["marked as wrong; answer hidden".to_owned()],
     }
 }
 

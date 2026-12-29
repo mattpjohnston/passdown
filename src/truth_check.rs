@@ -163,6 +163,17 @@ pub struct CheckOutcome {
     pub source_checks: Vec<SourceCheck>,
 }
 
+impl CheckOutcome {
+    /// Returns `true` when any verified command claim on the current git tree
+    /// recorded a non-zero exit code.
+    #[must_use]
+    pub fn has_failed_command_claim(&self) -> bool {
+        self.source_checks.iter().any(
+            |sc| matches!(sc.state, SourceState::VerifiedCommand { exit_code } if exit_code != 0),
+        )
+    }
+}
+
 /// Deterministically verify whether `note` still applies under `opts`.
 ///
 /// Never makes network requests, never writes to disk, and never runs commands.

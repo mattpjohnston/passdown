@@ -1645,23 +1645,28 @@ fn verified_command_claims_cover_render_notices_notes_exclusion_and_filename_red
         );
     }
 
-    // Tracked filenames containing secrets or newlines are redacted and single-lined.
+    // Tracked filenames containing secrets or newlines are redacted and single-lined
+    // using a deterministic symlink-escape error (works even when running as root).
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        let outside_tmp = tempfile::tempdir()?;
+        let outside_dir = outside_tmp.path().join("outside");
+        fs::create_dir_all(&outside_dir)?;
         let secret = ["ghp_", "0123456789abcdef0123456789abcdef0123"].concat();
-        let bad_name = format!("bad\n{secret}.txt");
-        let bad_path = repo.join(&bad_name);
-        write_file(&bad_path, "secret-named file\n")?;
-        run_git(&repo, &["add", &bad_name])?;
-        fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o000))?;
-        let res = compute_repo_tree_hash(&repo);
-        let _ = fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o644));
-        if let Err(msg) = res {
-            assert!(!msg.contains(&secret), "secret leaked in error: {msg}");
-            assert!(!msg.contains('\n'), "raw newline leaked in error: {msg}");
-            assert!(msg.contains("[redacted]"), "missing [redacted]: {msg}");
-        }
+        let bad_dir_name = format!("bad\n{secret}");
+        let bad_dir = repo.join(&bad_dir_name);
+        let bad_rel = format!("{bad_dir_name}/file.txt");
+        write_file(&bad_dir.join("file.txt"), "secret-named file\n")?;
+        run_git(&repo, &["add", &bad_rel])?;
+        fs::remove_dir_all(&bad_dir)?;
+        std::os::unix::fs::symlink(&outside_dir, &bad_dir)?;
+        write_file(&outside_dir.join("file.txt"), "escaped\n")?;
+        let msg = compute_repo_tree_hash(&repo)
+            .err()
+            .ok_or("expected symlink escape error")?;
+        assert!(!msg.contains(&secret), "secret leaked in error: {msg}");
+        assert!(!msg.contains('\n'), "raw newline leaked in error: {msg}");
+        assert!(msg.contains("[redacted]"), "missing [redacted]: {msg}");
     }
     Ok(())
 }
@@ -1769,5 +1774,219 @@ fn verified_command_claims_detect_conflict_edits_and_submodule_commits(
     run_git(&parent.join("sub"), &["commit", "-am", "s2"])?;
     let p_after = compute_repo_tree_hash(&parent)?;
     assert_ne!(p_before, p_after, "submodule commit must change hash");
+    Ok(())
+}
+
+#[test]
+fn verified_command_claims_submodule_fail_closed_and_commondir() -> Result<(), Box<dyn Error>> {
+    use passdown::note::{Label, PinKind, PinTarget};
+    use passdown::truth_check::{check_note, compute_repo_tree_hash, Audience, CheckOptions};
+
+    let tmp = tempfile::tempdir()?;
+    let sub_origin = tmp.path().join("sub_origin");
+    fs::create_dir_all(&sub_origin)?;
+    write_file(&sub_origin.join("s.txt"), "v1\n")?;
+    run_git(&sub_origin, &["init", "-b", "main"])?;
+    run_git(&sub_origin, &["add", "s.txt"])?;
+    run_git(&sub_origin, &["commit", "-m", "s1"])?;
+
+    let parent = tmp.path().join("parent");
+    fs::create_dir_all(&parent)?;
+    run_git(&parent, &["init", "-b", "main"])?;
+    let add_status = Command::new("git")
+        .arg("-C")
+        .arg(&parent)
+        .args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_origin.to_string_lossy(),
+            "sub",
+        ])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .status()?;
+    assert!(add_status.success(), "git submodule add failed");
+    run_git(&parent, &["commit", "-m", "add sub"])?;
+
+    // Unchecked-out submodule directory (no .git) hashes cleanly.
+    let sub_dot_git = parent.join("sub/.git");
+    let orig_dot_git = fs::read_to_string(&sub_dot_git)?;
+    let orig_gitdir = parent.join(".git/modules/sub");
+    fs::remove_file(&sub_dot_git)?;
+    let uninit_hash = compute_repo_tree_hash(&parent)?;
+    assert_eq!(uninit_hash.len(), 64);
+
+    // Restoring .git with an unresolvable HEAD symref (reftable placeholder) fails closed.
+    fs::write(&sub_dot_git, &orig_dot_git)?;
+    let head_path = orig_gitdir.join("HEAD");
+    let orig_head = fs::read_to_string(&head_path)?;
+    fs::write(&head_path, "ref: refs/heads/.invalid\n")?;
+    let err = compute_repo_tree_hash(&parent)
+        .err()
+        .ok_or("expected unresolved submodule HEAD error")?;
+    assert!(err.contains("submodule"), "unexpected error: {err}");
+    let pin = PinTarget {
+        kind: PinKind::Command,
+        value: "cargo test".to_owned(),
+    };
+    let note = make_command_claim_note("sub-fail", Label::How, pin, 0, &uninit_hash)?;
+    let opts = CheckOptions {
+        repo_root: Some(&parent),
+        today: CalendarDate::new(2026, 4, 15)?,
+        audience: Audience::SelfAuthor,
+        blind_review: false,
+        external_snapshots: &[],
+    };
+    assert!(matches!(
+        check_note(&note, &opts).verdict,
+        Verdict::PointersOnly { .. }
+    ));
+
+    // Linked worktree gitdir inside .git/modules/ resolves refs via commondir.
+    let wt_gitdir = parent.join(".git/modules/sub/worktrees/wt");
+    fs::create_dir_all(&wt_gitdir)?;
+    fs::write(&head_path, &orig_head)?;
+    let main_ref_commit = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(parent.join("sub"))
+            .args(["rev-parse", "HEAD"])
+            .output()?
+            .stdout,
+    )?;
+    let main_ref_commit = main_ref_commit.trim();
+    fs::write(wt_gitdir.join("commondir"), "../..\n")?;
+    fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/main\n")?;
+    fs::create_dir_all(orig_gitdir.join("refs/heads"))?;
+    fs::write(
+        orig_gitdir.join("refs/heads/main"),
+        format!("{main_ref_commit}\n"),
+    )?;
+    fs::write(&sub_dot_git, "gitdir: ../.git/modules/sub/worktrees/wt\n")?;
+    let wt_before = compute_repo_tree_hash(&parent)?;
+    write_file(&parent.join("sub/s.txt"), "v2\n")?;
+    run_git(&parent.join("sub"), &["add", "s.txt"])?;
+    run_git(&parent.join("sub"), &["commit", "-m", "s2"])?;
+    let wt_after = compute_repo_tree_hash(&parent)?;
+    assert_ne!(
+        wt_before, wt_after,
+        "commondir submodule commit must change hash"
+    );
+
+    // External gitdir outside the parent repo fails closed.
+    let outside = tmp.path().join("outside_git");
+    fs::create_dir_all(&outside)?;
+    fs::write(outside.join("HEAD"), format!("{main_ref_commit}\n"))?;
+    fs::write(&sub_dot_git, format!("gitdir: {}\n", outside.display()))?;
+    let ext_err = compute_repo_tree_hash(&parent)
+        .err()
+        .ok_or("expected escaping submodule gitdir error")?;
+    assert!(ext_err.contains("escapes"), "unexpected error: {ext_err}");
+    Ok(())
+}
+
+#[test]
+fn verified_command_claims_hub_and_pr_check_surface_exit_code() -> Result<(), Box<dyn Error>> {
+    use passdown::note::{Label, PinKind, PinTarget};
+    use passdown::open_hub::{render_hub_html, HubOptions};
+    use passdown::pr_check::{evaluate_pr_check, render_pr_check_json, render_pr_check_plain};
+    use passdown::project::discover_repo;
+    use passdown::store::EventSummary;
+    use passdown::truth_check::compute_repo_tree_hash;
+
+    let tmp = tempfile::tempdir()?;
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(repo_dir.join("src"))?;
+    write_file(&repo_dir.join("src/a.rs"), "fn a() {}\n")?;
+    run_git(&repo_dir, &["init", "-b", "main"])?;
+    run_git(&repo_dir, &["add", "src/a.rs"])?;
+    run_git(&repo_dir, &["commit", "-m", "init"])?;
+    let repo = discover_repo(&repo_dir)?.ok_or("expected git repo")?;
+    let base_hash = compute_repo_tree_hash(&repo_dir)?;
+    let today = CalendarDate::new(2026, 4, 15)?;
+    let pin = PinTarget {
+        kind: PinKind::File,
+        value: "src/a.rs".to_owned(),
+    };
+    let fail_note = make_command_claim_note("cmd-fail", Label::How, pin.clone(), 101, &base_hash)?;
+    let pass_note = make_command_claim_note("cmd-pass", Label::How, pin, 0, &base_hash)?;
+    let summary = EventSummary::default();
+
+    let fail_html = render_hub_html(&HubOptions {
+        repo: &repo,
+        notes: std::slice::from_ref(&fail_note),
+        corrupt: &[],
+        events: &[],
+        event_summary: &summary,
+        today,
+    });
+    assert!(fail_html.contains("Command failed"), "{fail_html}");
+    assert!(fail_html.contains("badge-warn"), "{fail_html}");
+    assert!(
+        fail_html.contains("command failed (exit_code=101)"),
+        "{fail_html}"
+    );
+    assert!(
+        fail_html.contains("<dt class=\"stat-label\">Verified</dt><dd class=\"stat-value\">0</dd>"),
+        "{fail_html}"
+    );
+    assert!(
+        fail_html.contains(
+            "<dt class=\"stat-label\">Notes needing attention</dt><dd class=\"stat-value\">1</dd>"
+        ),
+        "{fail_html}"
+    );
+    assert!(
+        fail_html.contains("<span class=\"badge badge-warn\">Command failed</span>"),
+        "{fail_html}"
+    );
+    assert!(
+        !fail_html.contains("<span class=\"badge badge-ok\">Verified</span>"),
+        "{fail_html}"
+    );
+
+    let pass_html = render_hub_html(&HubOptions {
+        repo: &repo,
+        notes: &[pass_note],
+        corrupt: &[],
+        events: &[],
+        event_summary: &summary,
+        today,
+    });
+    assert!(pass_html.contains("badge-ok"), "{pass_html}");
+    assert!(
+        pass_html.contains("command succeeded (exit_code=0)"),
+        "{pass_html}"
+    );
+    assert!(
+        pass_html.contains("<dt class=\"stat-label\">Verified</dt><dd class=\"stat-value\">1</dd>"),
+        "{pass_html}"
+    );
+    assert!(
+        pass_html.contains(
+            "<dt class=\"stat-label\">Notes needing attention</dt><dd class=\"stat-value\">0</dd>"
+        ),
+        "{pass_html}"
+    );
+
+    let report = evaluate_pr_check(
+        &[fail_note],
+        &[],
+        vec!["src/a.rs".to_owned()],
+        Some(&repo_dir),
+        today,
+        false,
+    );
+    let plain = render_pr_check_plain(&report);
+    let json = render_pr_check_json(&report)?;
+    assert!(
+        plain.contains("Reason: command failed (exit_code=101) on current git tree: cargo test"),
+        "{plain}"
+    );
+    assert!(json.contains("command failed (exit_code=101)"), "{json}");
     Ok(())
 }

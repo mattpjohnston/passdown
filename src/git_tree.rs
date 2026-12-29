@@ -121,7 +121,7 @@ fn hash_worktree_entry(
         feed_len_bytes(hasher, entry.path.as_bytes());
         hasher.update(&entry.oid);
         if let Some(sub_ref) =
-            read_submodule_head_oid(canon_worktree, canon_common_dir, &entry.path)
+            read_submodule_head_oid(canon_worktree, canon_common_dir, &entry.path)?
         {
             hasher.update(b"H\0");
             feed_len_bytes(hasher, &sub_ref);
@@ -481,75 +481,214 @@ fn read_submodule_head_oid(
     canon_worktree: &Path,
     canon_common_dir: &Path,
     rel_path: &str,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, String> {
+    let safe_path = safe_path_label(rel_path);
     let sub_root = canon_worktree.join(rel_path);
-    let canon_sub_root = fs::canonicalize(&sub_root).ok()?;
+    let sub_meta = match fs::symlink_metadata(&sub_root) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot inspect submodule {safe_path}: {err}")),
+        Ok(meta) => meta,
+    };
+    if sub_meta.file_type().is_symlink() || !sub_meta.is_dir() {
+        return Err(format!("submodule path is not a directory: {safe_path}"));
+    }
+    let canon_sub_root = fs::canonicalize(&sub_root)
+        .map_err(|err| format!("cannot resolve submodule {safe_path}: {err}"))?;
     if !canon_sub_root.starts_with(canon_worktree) {
-        return None;
+        return Err(format!("submodule escapes repository root: {safe_path}"));
     }
     let dot_git = canon_sub_root.join(".git");
-    let meta = fs::symlink_metadata(&dot_git).ok()?;
-    if meta.file_type().is_symlink() {
-        return None;
+    let dot_git_meta = match fs::symlink_metadata(&dot_git) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot inspect submodule .git {safe_path}: {err}")),
+        Ok(meta) => meta,
+    };
+    if dot_git_meta.file_type().is_symlink() {
+        return Err(format!("submodule .git must not be a symlink: {safe_path}"));
     }
-    let sub_git_dir = if meta.is_dir() {
-        fs::canonicalize(&dot_git).ok()?
-    } else if meta.is_file() {
-        let text = read_small_utf8(&dot_git, MAX_SUBMODULE_HEAD_BYTES)?;
-        let target = text.trim().strip_prefix("gitdir:")?.trim();
+    let sub_git_dir = if dot_git_meta.is_dir() {
+        fs::canonicalize(&dot_git)
+            .map_err(|err| format!("cannot resolve submodule git dir {safe_path}: {err}"))?
+    } else if dot_git_meta.is_file() {
+        let text = read_small_utf8(&dot_git, MAX_SUBMODULE_HEAD_BYTES, &safe_path)?;
+        let target = text
+            .trim()
+            .strip_prefix("gitdir:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("invalid submodule .git file: {safe_path}"))?;
         let target_path = Path::new(target);
         let candidate = if target_path.is_absolute() {
             target_path.to_path_buf()
         } else {
             canon_sub_root.join(target_path)
         };
-        fs::canonicalize(candidate).ok()?
+        fs::canonicalize(candidate)
+            .map_err(|err| format!("cannot resolve submodule gitdir {safe_path}: {err}"))?
     } else {
-        return None;
+        return Err(format!("unsupported submodule .git entry: {safe_path}"));
     };
     if !sub_git_dir.starts_with(canon_worktree) && !sub_git_dir.starts_with(canon_common_dir) {
-        return None;
+        return Err(format!("submodule gitdir escapes repository: {safe_path}"));
     }
+    let sub_common_dir =
+        resolve_submodule_common_dir(&sub_git_dir, canon_worktree, canon_common_dir, &safe_path)?;
 
     let mut current_ref = "HEAD".to_owned();
     for _ in 0..4 {
-        let content = resolve_submodule_ref_content(&sub_git_dir, &current_ref)?;
+        let content =
+            resolve_submodule_ref_content(&sub_git_dir, &sub_common_dir, &current_ref, &safe_path)?;
         let trimmed = content.trim();
         if let Some(next_ref) = trimmed.strip_prefix("ref:") {
             let clean = next_ref.trim();
             if !clean.starts_with("refs/") || !is_safe_repo_relative_path(clean) {
-                return None;
+                return Err(format!("invalid submodule HEAD symref for {safe_path}"));
             }
             clean.clone_into(&mut current_ref);
+        } else if is_valid_git_oid_hex(trimmed) {
+            return Ok(Some(trimmed.as_bytes().to_vec()));
         } else {
-            return Some(trimmed.as_bytes().to_vec());
+            return Err(format!("invalid submodule HEAD object id for {safe_path}"));
         }
     }
-    None
+    Err(format!("submodule HEAD symref chain too deep: {safe_path}"))
 }
 
-fn resolve_submodule_ref_content(sub_git_dir: &Path, rel_ref: &str) -> Option<String> {
-    let ref_path = sub_git_dir.join(rel_ref);
-    if let Ok(meta) = fs::symlink_metadata(&ref_path) {
-        if meta.file_type().is_symlink() {
-            let canon_ref = fs::canonicalize(&ref_path).ok()?;
-            if !canon_ref.starts_with(sub_git_dir) {
-                return None;
+fn resolve_submodule_common_dir(
+    sub_git_dir: &Path,
+    canon_worktree: &Path,
+    canon_common_dir: &Path,
+    safe_path: &str,
+) -> Result<std::path::PathBuf, String> {
+    let commondir_path = sub_git_dir.join("commondir");
+    let meta = match fs::symlink_metadata(&commondir_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(sub_git_dir.to_path_buf()),
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect submodule commondir {safe_path}: {err}"
+            ));
+        }
+        Ok(meta) => meta,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "submodule commondir must be a regular file: {safe_path}"
+        ));
+    }
+    let raw = read_small_utf8(&commondir_path, MAX_SUBMODULE_HEAD_BYTES, safe_path)?;
+    let target = raw
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(&raw)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    if target.is_empty() {
+        return Err(format!("empty submodule commondir: {safe_path}"));
+    }
+    let target_path = Path::new(target);
+    let candidate = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        sub_git_dir.join(target_path)
+    };
+    let canon = fs::canonicalize(candidate)
+        .map_err(|err| format!("cannot resolve submodule commondir {safe_path}: {err}"))?;
+    if !canon.is_dir() {
+        return Err(format!(
+            "submodule commondir target is not a directory: {safe_path}"
+        ));
+    }
+    if !canon.starts_with(canon_worktree) && !canon.starts_with(canon_common_dir) {
+        return Err(format!(
+            "submodule commondir escapes repository: {safe_path}"
+        ));
+    }
+    Ok(canon)
+}
+
+fn is_valid_git_oid_hex(raw: &str) -> bool {
+    (raw.len() == 40 || raw.len() == 64) && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_submodule_ref_content(
+    sub_git_dir: &Path,
+    sub_common_dir: &Path,
+    rel_ref: &str,
+    safe_path: &str,
+) -> Result<String, String> {
+    if let Some(content) = read_loose_submodule_ref(sub_git_dir, rel_ref, safe_path)? {
+        return Ok(content);
+    }
+    if rel_ref.starts_with("refs/") && sub_common_dir != sub_git_dir {
+        if let Some(content) = read_loose_submodule_ref(sub_common_dir, rel_ref, safe_path)? {
+            return Ok(content);
+        }
+    }
+    if rel_ref.starts_with("refs/") {
+        if let Some(content) = read_packed_submodule_ref(sub_git_dir, rel_ref, safe_path)? {
+            return Ok(content);
+        }
+        if sub_common_dir != sub_git_dir {
+            if let Some(content) = read_packed_submodule_ref(sub_common_dir, rel_ref, safe_path)? {
+                return Ok(content);
             }
         }
-        if meta.is_file() || meta.file_type().is_symlink() {
-            return read_small_utf8(&ref_path, MAX_SUBMODULE_HEAD_BYTES);
+    }
+    Err(format!("cannot resolve submodule HEAD ref for {safe_path}"))
+}
+
+fn read_loose_submodule_ref(
+    base_dir: &Path,
+    rel_ref: &str,
+    safe_path: &str,
+) -> Result<Option<String>, String> {
+    let ref_path = base_dir.join(rel_ref);
+    let meta = match fs::symlink_metadata(&ref_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect submodule ref for {safe_path}: {err}"
+            ));
         }
+        Ok(meta) => meta,
+    };
+    if meta.file_type().is_symlink() {
+        let canon_ref = fs::canonicalize(&ref_path).map_err(|err| {
+            format!("cannot resolve submodule ref symlink for {safe_path}: {err}")
+        })?;
+        if !canon_ref.starts_with(base_dir) {
+            return Err(format!(
+                "submodule ref symlink escapes git dir: {safe_path}"
+            ));
+        }
+    } else if !meta.is_file() {
+        return Err(format!("submodule ref is not a regular file: {safe_path}"));
     }
-    if !rel_ref.starts_with("refs/") {
-        return None;
-    }
-    let packed_path = sub_git_dir.join("packed-refs");
-    let packed_meta = fs::symlink_metadata(&packed_path).ok()?;
+    read_small_utf8(&ref_path, MAX_SUBMODULE_HEAD_BYTES, safe_path).map(Some)
+}
+
+fn read_packed_submodule_ref(
+    base_dir: &Path,
+    rel_ref: &str,
+    safe_path: &str,
+) -> Result<Option<String>, String> {
+    let packed_path = base_dir.join("packed-refs");
+    let packed_meta = match fs::symlink_metadata(&packed_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect submodule packed-refs for {safe_path}: {err}"
+            ));
+        }
+        Ok(meta) => meta,
+    };
     if packed_meta.file_type().is_symlink() || !packed_meta.is_file() {
-        return None;
+        return Err(format!(
+            "submodule packed-refs must be a regular file: {safe_path}"
+        ));
     }
-    let packed = read_small_utf8(&packed_path, MAX_PACKED_REFS_BYTES)?;
+    let packed = read_small_utf8(&packed_path, MAX_PACKED_REFS_BYTES, safe_path)?;
     for line in packed.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
@@ -557,25 +696,29 @@ fn resolve_submodule_ref_content(sub_git_dir: &Path, rel_ref: &str) -> Option<St
         }
         if let Some((oid, name)) = trimmed.split_once(' ') {
             if name == rel_ref {
-                return Some(oid.to_owned());
+                return Ok(Some(oid.to_owned()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
-fn read_small_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+fn read_small_utf8(path: &Path, max_bytes: usize, safe_path: &str) -> Result<String, String> {
     let mut raw = Vec::new();
-    let limit = u64::try_from(max_bytes.saturating_add(1)).ok()?;
+    let limit = u64::try_from(max_bytes.saturating_add(1))
+        .map_err(|err| format!("invalid submodule read limit for {safe_path}: {err}"))?;
     File::open(path)
-        .ok()?
+        .map_err(|err| format!("cannot read submodule metadata for {safe_path}: {err}"))?
         .take(limit)
         .read_to_end(&mut raw)
-        .ok()?;
+        .map_err(|err| format!("cannot read submodule metadata for {safe_path}: {err}"))?;
     if raw.len() > max_bytes {
-        return None;
+        return Err(format!(
+            "submodule metadata exceeds {max_bytes} bytes: {safe_path}"
+        ));
     }
-    String::from_utf8(raw).ok()
+    String::from_utf8(raw)
+        .map_err(|_| format!("submodule metadata is not valid UTF-8: {safe_path}"))
 }
 
 fn feed_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {

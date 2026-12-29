@@ -98,7 +98,10 @@ pub fn render_outcome(
     }
 }
 
-fn collect_notices(outcome: &CheckOutcome) -> Vec<String> {
+/// Collect single-line sanitized notices describing the outcome's verdict and
+/// any verified command claims on the current git tree.
+#[must_use]
+pub fn collect_notices(outcome: &CheckOutcome) -> Vec<String> {
     let mut notices = match &outcome.verdict {
         Verdict::Valid | Verdict::Withdrawn => Vec::new(),
         Verdict::FileChangedSince { warnings } => {
