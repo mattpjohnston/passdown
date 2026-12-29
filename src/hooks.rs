@@ -363,10 +363,17 @@ pub fn extract_targets(ev: &NormalizedHookEvent, repo_root: Option<&Path>) -> Ex
         }
 
         // 4b. Moment 2: extract safe existing repo-relative paths from shell search
-        // output (rg/grep/fd/ls), skipping Passdown's own CLI output and wrapper blocks.
+        // and content output, keeping failing output and skipping pure listing
+        // commands and Passdown's own CLI output.
         if ev.event_name == "PostToolUse" && is_shell_tool && !ran_passdown_cli {
             if let Some(res) = &ev.tool_result_text {
-                extract_result_paths(res, shell_path_ctx, &mut targets.paths);
+                let has_result_error =
+                    ev.tool_error_text.is_some() || looks_like_failed_command_output(res);
+                let pure_listing = !targets.commands.is_empty()
+                    && targets.commands.iter().all(|c| command_is_listing_only(c));
+                if has_result_error || !pure_listing {
+                    extract_result_paths(res, shell_path_ctx, &mut targets.paths);
+                }
             }
         }
     }
@@ -1093,7 +1100,7 @@ fn is_passdown_command_for_agent(cmd: &str, agent: AgentKind) -> bool {
     let mut words: Vec<(&str, bool)> = Vec::with_capacity(tokens.len());
     for token in &tokens {
         match token {
-            ShellToken::Separator | ShellToken::Redirect => return false,
+            ShellToken::Separator | ShellToken::Pipe | ShellToken::Redirect => return false,
             ShellToken::Word { text, quoted } => words.push((text.as_str(), *quoted)),
         }
     }
@@ -2841,14 +2848,216 @@ fn has_url_scheme(raw: &str) -> bool {
 enum ShellToken {
     Word { text: String, quoted: bool },
     Separator,
+    Pipe,
     Redirect,
 }
 
 fn extract_shell_paths(command: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
     let tokens = tokenize_shell_command(command);
-    for segment in tokens.split(|tok| matches!(tok, ShellToken::Separator)) {
+    for segment in tokens.split(|tok| matches!(tok, ShellToken::Separator | ShellToken::Pipe)) {
         extract_paths_from_shell_segment(segment, ctx, out);
     }
+}
+
+fn skip_env_assignments(segment: &[ShellToken]) -> usize {
+    let mut idx = 0usize;
+    while let Some(ShellToken::Word {
+        text,
+        quoted: false,
+    }) = segment.get(idx)
+    {
+        if is_env_assignment(text) {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn normalized_cmd_name(cmd_raw: &str) -> String {
+    let lower = command_basename(cmd_raw).to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+fn command_is_listing_only(command: &str) -> bool {
+    let tokens = tokenize_shell_command(command);
+    let mut saw_listing = false;
+    for stmt in tokens.split(|tok| matches!(tok, ShellToken::Separator)) {
+        let stages: Vec<&[ShellToken]> = stmt
+            .split(|tok| matches!(tok, ShellToken::Pipe))
+            .filter(|stage| !stage.is_empty())
+            .collect();
+        if stages.is_empty() {
+            continue;
+        }
+        let mut stmt_has_listing = false;
+        for (stage_idx, stage) in stages.iter().enumerate() {
+            let idx = skip_env_assignments(stage);
+            let Some(ShellToken::Word { text: cmd_raw, .. }) = stage.get(idx) else {
+                return false;
+            };
+            let cmd = normalized_cmd_name(cmd_raw);
+            let args = stage.get(idx + 1..).unwrap_or(&[]);
+            if is_listing_stage(&cmd, args) {
+                stmt_has_listing = true;
+                saw_listing = true;
+            } else if !((stage_idx == 0 && matches!(cmd.as_str(), "cd" | "pushd" | "popd" | "pwd"))
+                || (stmt_has_listing && is_pipe_filter_without_files(&cmd, args)))
+            {
+                return false;
+            }
+        }
+    }
+    saw_listing
+}
+
+const FD_VALUE_SHORT_FLAGS: &[char] = &['d', 'e', 'E', 't', 'S', 'c', 'j', 'o', 'x', 'X'];
+
+fn is_listing_stage(cmd: &str, args: &[ShellToken]) -> bool {
+    match cmd {
+        "ls" | "dir" | "tree" | "eza" | "exa" | "gls" => true,
+        "fd" => !is_fd_exec_args(args),
+        "find" => !args.iter().any(|tok| {
+            matches!(
+                tok,
+                ShellToken::Word { text, .. }
+                    if matches!(text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+            )
+        }),
+        "git" => is_git_listing_args(args),
+        _ => false,
+    }
+}
+
+fn is_fd_exec_args(args: &[ShellToken]) -> bool {
+    let mut skip_next = false;
+    for tok in args {
+        let ShellToken::Word { text, .. } = tok else {
+            continue;
+        };
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if text == "--" {
+            break;
+        }
+        if matches!(text.as_str(), "--exec" | "--exec-batch")
+            || text.starts_with("--exec=")
+            || text.starts_with("--exec-batch=")
+        {
+            return true;
+        }
+        if let Some(short) = text.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            let mut chars = short.chars();
+            while let Some(ch) = chars.next() {
+                if FD_VALUE_SHORT_FLAGS.contains(&ch) {
+                    if matches!(ch, 'x' | 'X') {
+                        return true;
+                    }
+                    skip_next = chars.next().is_none();
+                    break;
+                }
+                if !ch.is_ascii_alphanumeric() {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_git_listing_args(args: &[ShellToken]) -> bool {
+    let mut idx = 0usize;
+    let mut subcmd: Option<&str> = None;
+    let mut sub_start = 0usize;
+    while let Some(tok) = args.get(idx) {
+        idx += 1;
+        let ShellToken::Word { text, .. } = tok else {
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if matches!(
+            text.as_str(),
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--exec-path"
+        ) {
+            idx += 1;
+            continue;
+        }
+        if text.starts_with('-') {
+            continue;
+        }
+        subcmd = Some(text.as_str());
+        sub_start = idx;
+        break;
+    }
+    match subcmd {
+        Some("ls-files" | "ls-tree") => true,
+        Some("status") => !args.get(sub_start..).unwrap_or(&[]).iter().any(|tok| {
+            matches!(
+                tok,
+                ShellToken::Word { text, .. }
+                    if text == "--verbose"
+                        || (!text.starts_with("--")
+                            && text.strip_prefix('-').is_some_and(|flags| flags.contains('v')))
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn is_pipe_filter_without_files(cmd: &str, args: &[ShellToken]) -> bool {
+    if !matches!(cmd, "head" | "tail" | "sort" | "uniq" | "wc") {
+        return false;
+    }
+    let mut skip_next = false;
+    let mut after_double_dash = false;
+    for tok in args {
+        let ShellToken::Word { text, .. } = tok else {
+            continue;
+        };
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !after_double_dash && text == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && text.starts_with('-') && text.len() > 1 {
+            if matches!(cmd, "sort" | "wc")
+                && (text == "--files0-from" || text.starts_with("--files0-from="))
+            {
+                return false;
+            }
+            if cmd == "sort"
+                && (text == "--output"
+                    || text.starts_with("--output=")
+                    || (text.starts_with("--out") && !text.starts_with("--output-"))
+                    || short_flag_value_char(text, &['k', 't', 'o'])
+                        .is_some_and(|(ch, _)| ch == 'o'))
+            {
+                return false;
+            }
+            skip_next = matches!(
+                (cmd, text.as_str()),
+                ("head" | "tail", "-n" | "-c" | "--lines" | "--bytes")
+                    | ("sort", "-k" | "-t" | "--key" | "--field-separator")
+                    | ("uniq", "-f" | "-s" | "-w")
+            );
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 fn command_basename(cmd_raw: &str) -> &str {
@@ -2870,19 +3079,7 @@ fn extract_paths_from_shell_segment(
     ctx: PathContext<'_>,
     out: &mut Vec<String>,
 ) {
-    let mut idx = 0usize;
-    // Skip leading environment variable assignments like FOO=bar.
-    while let Some(ShellToken::Word {
-        text,
-        quoted: false,
-    }) = segment.get(idx)
-    {
-        if is_env_assignment(text) {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
+    let mut idx = skip_env_assignments(segment);
 
     let Some(ShellToken::Word { text: cmd_raw, .. }) = segment.get(idx) else {
         return;
@@ -2908,7 +3105,7 @@ fn extract_paths_from_shell_segment(
     while let Some(token) = segment.get(idx) {
         idx += 1;
         match token {
-            ShellToken::Separator => break,
+            ShellToken::Separator | ShellToken::Pipe => break,
             ShellToken::Redirect => {
                 next_is_redirect_target = true;
             }
@@ -2952,7 +3149,7 @@ fn segment_has_pattern_flag(cmd_name: &str, tokens: &[ShellToken]) -> bool {
     let mut next_is_redirect_target = false;
     for token in tokens {
         match token {
-            ShellToken::Separator => break,
+            ShellToken::Separator | ShellToken::Pipe => break,
             ShellToken::Redirect => {
                 next_is_redirect_target = true;
             }
@@ -3122,19 +3319,8 @@ fn flag_takes_separate_value(cmd_name: &str, flag: &str) -> bool {
 
 fn command_invokes_passdown_cli(command: &str) -> bool {
     let tokens = tokenize_shell_command(command);
-    for segment in tokens.split(|tok| matches!(tok, ShellToken::Separator)) {
-        let mut idx = 0usize;
-        while let Some(ShellToken::Word {
-            text,
-            quoted: false,
-        }) = segment.get(idx)
-        {
-            if is_env_assignment(text) {
-                idx += 1;
-            } else {
-                break;
-            }
-        }
+    for segment in tokens.split(|tok| matches!(tok, ShellToken::Separator | ShellToken::Pipe)) {
+        let idx = skip_env_assignments(segment);
         if let Some(ShellToken::Word { text: cmd_raw, .. }) = segment.get(idx) {
             if is_passdown_executable(cmd_raw) {
                 return true;
@@ -3552,12 +3738,23 @@ fn tokenize_shell_command(command: &str) -> Vec<ShellToken> {
         match ch {
             '\'' => lexer.read_single_quoted(&mut chars),
             '"' => lexer.read_double_quoted(&mut chars),
-            '\\' => {
-                lexer.has_current = true;
-                if let Some(escaped) = chars.next() {
-                    lexer.current.push(escaped);
+            '\\' => match chars.peek() {
+                Some(&'\n') => {
+                    chars.next();
                 }
-            }
+                Some(&'\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                _ => {
+                    lexer.has_current = true;
+                    if let Some(escaped) = chars.next() {
+                        lexer.current.push(escaped);
+                    }
+                }
+            },
             c if c.is_whitespace() => {
                 lexer.flush_word();
                 if c == '\n' {
@@ -3568,9 +3765,18 @@ fn tokenize_shell_command(command: &str) -> Vec<ShellToken> {
                 lexer.flush_word();
                 lexer.tokens.push(ShellToken::Separator);
             }
-            '|' | '&' => {
+            '|' => {
                 lexer.flush_word();
-                if chars.peek() == Some(&ch) {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                    lexer.tokens.push(ShellToken::Separator);
+                } else {
+                    lexer.tokens.push(ShellToken::Pipe);
+                }
+            }
+            '&' => {
+                lexer.flush_word();
+                if chars.peek() == Some(&'&') {
                     chars.next();
                 }
                 lexer.tokens.push(ShellToken::Separator);

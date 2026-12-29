@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::guards::{bounded_glob_matches, validate_bounded_pin_glob};
 use crate::note::{
     load_note_by_id, load_note_from_path, parse_note, serialize_note, Label, Note, NoteError,
     NoteId, PinKind, Sharing, SourceKind, Status, MAX_NOTE_BYTES,
@@ -1438,6 +1439,7 @@ fn note_matches_exact(
         let hit = match pin.kind {
             PinKind::File => match_file_pin(&pin.value, norm_paths, prompt_raw),
             PinKind::Folder => match_folder_pin(&pin.value, norm_paths),
+            PinKind::Glob => match_glob_pin(&pin.value, norm_paths),
             PinKind::Document => {
                 match_url_pin(&pin.value, norm_urls, prompt_raw)
                     || match_file_pin(&pin.value, norm_paths, prompt_raw)
@@ -1489,6 +1491,18 @@ fn match_file_pin(pin_value: &str, norm_paths: &[String], prompt_raw: Option<&st
         }
     }
     false
+}
+
+const MAX_GLOB_PATHS_CHECKED: usize = 512;
+
+fn match_glob_pin(pin_value: &str, norm_paths: &[String]) -> bool {
+    let Ok(glob) = validate_bounded_pin_glob(pin_value) else {
+        return false;
+    };
+    norm_paths
+        .iter()
+        .take(MAX_GLOB_PATHS_CHECKED)
+        .any(|path| bounded_glob_matches(&glob, path))
 }
 
 fn match_folder_pin(pin_value: &str, norm_paths: &[String]) -> bool {

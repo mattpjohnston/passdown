@@ -630,7 +630,7 @@ fn write_grouped_targets_section(out: &mut String, evaluated: &[EvaluatedNote<'_
             .header
             .pinned_to
             .iter()
-            .any(|p| matches!(p.kind, PinKind::File | PinKind::Folder));
+            .any(|p| matches!(p.kind, PinKind::File | PinKind::Folder | PinKind::Glob));
         let has_external = item
             .note
             .header
@@ -1036,6 +1036,7 @@ fn pin_kind_str(kind: PinKind) -> &'static str {
     match kind {
         PinKind::File => "File",
         PinKind::Folder => "Folder",
+        PinKind::Glob => "Glob",
         PinKind::Document => "Document",
         PinKind::WebPage => "Web page",
         PinKind::Command => "Command",

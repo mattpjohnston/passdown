@@ -847,7 +847,7 @@ fn keep_tool_definition() -> Value {
                         "additionalProperties": false,
                         "required": ["kind", "value"],
                         "properties": {
-                            "kind": { "type": "string", "enum": ["file", "folder", "document", "web_page", "command", "workflow", "branch"] },
+                            "kind": { "type": "string", "enum": ["file", "folder", "glob", "document", "web_page", "command", "workflow", "branch"] },
                             "value": { "type": "string" }
                         }
                     }
@@ -1970,6 +1970,7 @@ fn parse_pins(args: &Map<String, Value>) -> Result<Vec<PinTarget>, String> {
         let kind = match require_str(obj, "kind")? {
             "file" => PinKind::File,
             "folder" => PinKind::Folder,
+            "glob" => PinKind::Glob,
             "document" => PinKind::Document,
             "web_page" => PinKind::WebPage,
             "command" => PinKind::Command,

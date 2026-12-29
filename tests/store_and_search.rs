@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use common::write_file;
+use common::{path_str, run_cli_full, run_cli_in, setup_project, write_file};
 
 use passdown::note::{
     contains_self_output, parse_note, serialize_note, validate_quotes_against_text,
@@ -2307,5 +2307,360 @@ fn check_note_caps_sources_per_note() -> Result<(), Box<dyn Error>> {
         other => return Err(format!("expected PointersOnly, got {other:?}").into()),
     }
     assert!(over_limit.body.is_none());
+    Ok(())
+}
+
+#[test]
+fn glob_pin_validation_bounds_and_store_matching() -> Result<(), Box<dyn Error>> {
+    use passdown::guards::{
+        bounded_glob_matches, validate_bounded_pin_glob, MAX_GLOB_DP_CELLS, MAX_GLOB_PATH_BYTES,
+        MAX_GLOB_PATH_SEGMENTS, MAX_GLOB_PATTERN_BYTES, MAX_GLOB_SEGMENTS, MAX_GLOB_WILDCARDS,
+    };
+    use passdown::note::MAX_GLOB_PINS_PER_NOTE;
+
+    assert_eq!(
+        validate_bounded_pin_glob("./src/api/**/*.ts").ok(),
+        Some("src/api/**/*.ts".to_owned())
+    );
+    for bad in [
+        "../outside/*.ts",
+        "/abs/*.ts",
+        r"src\api\*.ts",
+        "C:/src/*.ts",
+        &format!("src/{}.ts", "a".repeat(MAX_GLOB_PATTERN_BYTES)),
+        &vec!["a"; MAX_GLOB_SEGMENTS + 1].join("/"),
+        &vec!["*"; MAX_GLOB_WILDCARDS + 1].join("/"),
+    ] {
+        assert!(validate_bounded_pin_glob(bad).is_err(), "bad={bad}");
+    }
+
+    assert!(bounded_glob_matches("src/api/**/*.ts", "src/api/index.ts"));
+    assert!(bounded_glob_matches(
+        "src/api/**/*.ts",
+        "src/api/v1/users.ts"
+    ));
+    assert!(!bounded_glob_matches("src/api/**/*.ts", "src/web/users.ts"));
+    assert!(!bounded_glob_matches(
+        "src/api/**/*.ts",
+        "src/api/v1/users.rs"
+    ));
+    let long_path = format!("src/api/{}.ts", "a".repeat(MAX_GLOB_PATH_BYTES));
+    assert!(!bounded_glob_matches("src/api/**/*.ts", &long_path));
+    const {
+        assert!(MAX_GLOB_SEGMENTS * (MAX_GLOB_PATH_SEGMENTS + 1) > MAX_GLOB_DP_CELLS);
+    }
+    let dp_heavy_glob = vec!["**"; MAX_GLOB_SEGMENTS].join("/");
+    let dp_heavy_path = vec!["a"; MAX_GLOB_PATH_SEGMENTS + 1].join("/");
+    assert!(!bounded_glob_matches(&dp_heavy_glob, &dp_heavy_path));
+
+    assert!(!bounded_glob_matches(
+        "a/*/*/*/*/*/*/*/*",
+        "a/b/c/d/e/f/g/h/i/j/k/l"
+    ));
+
+    for unsupported in ["src/api/*.{ts,tsx}", "src/api/?.ts"] {
+        let mut bad = sample_code_note("bad-syntax", Label::Why, "src/lib.rs", "Body.")?;
+        bad.header.pinned_to = vec![PinTarget {
+            kind: PinKind::Glob,
+            value: unsupported.to_owned(),
+        }];
+        let err = serialize_note(&bad)
+            .err()
+            .ok_or("expected InvalidGlob for unsupported syntax")?;
+        assert!(
+            matches!(err, NoteError::InvalidGlob(ref msg) if msg.contains("only `*` and `**`")),
+            "pattern={unsupported} err={err}"
+        );
+    }
+
+    let mut brackets = sample_code_note("nextjs-glob", Label::Why, "src/lib.rs", "Body.")?;
+    brackets.header.pinned_to = vec![PinTarget {
+        kind: PinKind::Glob,
+        value: "src/app/[id]/**".to_owned(),
+    }];
+    assert!(serialize_note(&brackets).is_ok());
+
+    let mut secret_glob = sample_code_note("secret-glob", Label::Why, "src/lib.rs", "Body.")?;
+    let tok = ["ghp", "_", &"a1b2c3d4".repeat(5)].concat();
+    secret_glob.header.pinned_to = vec![PinTarget {
+        kind: PinKind::Glob,
+        value: format!("src/{tok}/*.rs"),
+    }];
+    assert!(passdown::secrets::scan_note(&secret_glob).has_secrets());
+
+    let mut invalid_glob = sample_code_note("bad-glob", Label::Why, "src/lib.rs", "Body.")?;
+    invalid_glob.header.pinned_to = vec![PinTarget {
+        kind: PinKind::Glob,
+        value: r"src\api\*.ts".to_owned(),
+    }];
+    assert!(matches!(
+        serialize_note(&invalid_glob),
+        Err(NoteError::InvalidGlob(_))
+    ));
+
+    let mut too_many = sample_code_note("too-many-globs", Label::Why, "src/lib.rs", "Body.")?;
+    too_many.header.pinned_to = (0..=MAX_GLOB_PINS_PER_NOTE)
+        .map(|i| PinTarget {
+            kind: PinKind::Glob,
+            value: format!("src/p{i}/*.rs"),
+        })
+        .collect();
+    assert!(matches!(
+        serialize_note(&too_many),
+        Err(NoteError::TooManyGlobPins { max }) if max == MAX_GLOB_PINS_PER_NOTE
+    ));
+
+    let mut glob_note = sample_code_note("glob-api", Label::Why, "src/api/index.ts", "Use types.")?;
+    glob_note.header.pinned_to = vec![PinTarget {
+        kind: PinKind::Glob,
+        value: "src/api/**/*.ts".to_owned(),
+    }];
+    assert_eq!(
+        match_notes_exact(
+            std::slice::from_ref(&glob_note),
+            &ExactMatchQuery {
+                paths: vec!["src/api/v2/auth.ts".to_owned()],
+                ..ExactMatchQuery::default()
+            }
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        match_notes_exact(
+            std::slice::from_ref(&glob_note),
+            &ExactMatchQuery {
+                prompt_text: Some("Check src/api/v2/auth.ts".to_owned()),
+                ..ExactMatchQuery::default()
+            }
+        )
+        .len(),
+        0
+    );
+    let mut padded_paths: Vec<String> = (0..512).map(|i| format!("other/f{i}.rs")).collect();
+    padded_paths.push("src/api/late.ts".to_owned());
+    assert_eq!(
+        match_notes_exact(
+            std::slice::from_ref(&glob_note),
+            &ExactMatchQuery {
+                paths: padded_paths,
+                ..ExactMatchQuery::default()
+            }
+        )
+        .len(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn glob_pin_works_end_to_end_via_cli_mcp_hub_and_hook() -> Result<(), Box<dyn Error>> {
+    use passdown::mcp::{serve_stdio, McpConfig, DEFAULT_MAX_MCP_BYTES};
+    use serde_json::{json, Value};
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(
+        &repo.join("src/api/index.ts"),
+        "export const version = 1;\nexport function ping(): string { return 'ok'; }\n",
+    )?;
+    write_file(&repo.join("src/api/v2/auth.ts"), "export const auth = 1;\n")?;
+    let (repo_s, data_s) = (path_str(&repo)?, path_str(&data)?);
+
+    let keep_glob = run_cli_in(
+        &repo,
+        &[
+            "keep",
+            "--id",
+            "api-glob",
+            "--label",
+            "why",
+            "--pin",
+            "glob=src/api/**/*.ts",
+            "--source",
+            "code:src/api/index.ts",
+            "--quote",
+            "return 'ok'",
+            "--body",
+            "Ping stays pure.",
+            "--today",
+            "2026-12-29",
+            "--repo",
+            repo_s,
+            "--data-dir",
+            data_s,
+        ],
+    )?;
+    assert!(
+        keep_glob.status.success(),
+        "{}",
+        String::from_utf8_lossy(&keep_glob.stderr)
+    );
+
+    let keep_bad = run_cli_in(
+        &repo,
+        &[
+            "keep",
+            "--id",
+            "bad-glob",
+            "--label",
+            "why",
+            "--pin",
+            "glob=../escape/*.ts",
+            "--source",
+            "code:src/api/index.ts",
+            "--quote",
+            "return 'ok'",
+            "--body",
+            "Rejected.",
+            "--today",
+            "2026-12-29",
+            "--repo",
+            repo_s,
+            "--data-dir",
+            data_s,
+        ],
+    )?;
+    assert!(!keep_bad.status.success());
+
+    let mcp_cfg = McpConfig {
+        repo_dir: repo.clone(),
+        data_dir: Some(data.clone()),
+        today: Some(date(2026, 12, 29)?),
+        max_message_bytes: DEFAULT_MAX_MCP_BYTES,
+    };
+    let mcp_ok = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "passdown_keep",
+            "arguments": {
+                "id": "mcp-glob", "label": "why",
+                "pins": [{ "kind": "glob", "value": "src/api/**/*.ts" }],
+                "sources": [{ "kind": "code", "location": "src/api/index.ts", "quotes": ["return 'ok'"] }],
+                "body": "Kept over MCP."
+            }
+        }
+    });
+    let mcp_bad = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "passdown_keep",
+            "arguments": {
+                "id": "mcp-bad-glob", "label": "why",
+                "pins": [{ "kind": "glob", "value": r"src\api\*.ts" }],
+                "sources": [{ "kind": "code", "location": "src/api/index.ts", "quotes": ["return 'ok'"] }],
+                "body": "Should fail."
+            }
+        }
+    });
+    let mut mcp_out = Vec::new();
+    serve_stdio(
+        std::io::Cursor::new(format!("{mcp_ok}\n{mcp_bad}\n").into_bytes()),
+        &mut mcp_out,
+        &mcp_cfg,
+    )?;
+    let mcp_lines: Vec<Value> = String::from_utf8(mcp_out)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        mcp_lines[0]["result"]["isError"],
+        json!(false),
+        "{}",
+        mcp_lines[0]
+    );
+    assert_eq!(
+        mcp_lines[1]["result"]["isError"],
+        json!(true),
+        "{}",
+        mcp_lines[1]
+    );
+
+    verify_glob_hub_and_hook(tmp.path(), &repo, &data)
+}
+
+fn verify_glob_hub_and_hook(
+    tmp_dir: &std::path::Path,
+    repo: &std::path::Path,
+    data: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    use serde_json::{json, Value};
+
+    let (repo_s, data_s) = (path_str(repo)?, path_str(data)?);
+    let hub_path = tmp_dir.join("hub.html");
+    let open_out = run_cli_in(
+        repo,
+        &[
+            "open",
+            "--no-open",
+            "--output",
+            path_str(&hub_path)?,
+            "--today",
+            "2026-12-29",
+            "--repo",
+            repo_s,
+            "--data-dir",
+            data_s,
+        ],
+    )?;
+    assert!(
+        open_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+    let hub_html = fs::read_to_string(&hub_path)?;
+    assert!(hub_html.contains("Glob") && hub_html.contains("src/api/**/*.ts"));
+
+    let hook_payload = serde_json::to_vec(&json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "pr-30",
+        "cwd": repo_s,
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/api/v2/auth.ts" },
+        "tool_response": "ok"
+    }))?;
+    let hook_out = run_cli_full(
+        &[
+            "hook",
+            "claude",
+            "PostToolUse",
+            "--data-dir",
+            data_s,
+            "--today",
+            "2026-12-29",
+        ],
+        &hook_payload,
+        Some(repo),
+        &[],
+    )?;
+    assert!(hook_out.status.success());
+    let hook_stdout = String::from_utf8_lossy(&hook_out.stdout);
+    assert!(hook_stdout.contains("api-glob") && hook_stdout.contains("Ping stays pure."));
+
+    let show_out = run_cli_in(
+        repo,
+        &[
+            "show",
+            "--format",
+            "json",
+            "--today",
+            "2026-12-29",
+            "--repo",
+            repo_s,
+            "--data-dir",
+            data_s,
+            "mcp-glob",
+        ],
+    )?;
+    assert!(
+        show_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let shown: Value = serde_json::from_slice(&show_out.stdout)?;
+    assert_eq!(shown["verdict"], "valid");
+    assert!(shown["pointers"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v == "src/api/**/*.ts")));
     Ok(())
 }

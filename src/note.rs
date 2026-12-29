@@ -6,12 +6,16 @@ use std::str::FromStr;
 
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::guards::validate_bounded_pin_glob;
 use crate::sanitize::{sanitize_single_line_capped, sanitize_text};
 use crate::secrets::{redact_if_secret, sanitize_or_redact_secret};
 use crate::section::{
     find_section, is_markdown_path, is_valid_sha256_hex, normalize_heading_query,
     normalize_line_endings, split_sections,
 };
+
+/// Maximum `PinKind::Glob` entries permitted on a single note.
+pub const MAX_GLOB_PINS_PER_NOTE: usize = 16;
 
 /// Maximum accepted note file size (1 MiB).
 pub const MAX_NOTE_BYTES: usize = 1_048_576;
@@ -324,6 +328,7 @@ pub enum Sharing {
 pub enum PinKind {
     File,
     Folder,
+    Glob,
     Document,
     WebPage,
     Command,
@@ -509,6 +514,12 @@ pub enum NoteError {
 
     #[error("section headings are only supported for Markdown (.md/.markdown) sources, not {0:?}; omit --section to verify against the whole file")]
     SectionNotSupported(String),
+
+    #[error("invalid glob pin {0:?}")]
+    InvalidGlob(String),
+
+    #[error("note lists too many glob pins (maximum is {max})")]
+    TooManyGlobPins { max: usize },
 }
 
 /// Validate creation-time `keep` rules shared across CLI and MCP: reject
@@ -1022,9 +1033,28 @@ fn validate_note(header: &NoteHeader, body: &str) -> Result<(), NoteError> {
     if header.pinned_to.is_empty() {
         return Err(NoteError::EmptyField("pinned_to"));
     }
+    let mut glob_count = 0usize;
     for pin in &header.pinned_to {
         validate_single_line(&pin.value, "pinned_to.value")?;
-        if matches!(pin.kind, PinKind::File | PinKind::Folder)
+        if pin.kind == PinKind::Glob {
+            glob_count += 1;
+            if glob_count > MAX_GLOB_PINS_PER_NOTE {
+                return Err(NoteError::TooManyGlobPins {
+                    max: MAX_GLOB_PINS_PER_NOTE,
+                });
+            }
+            if let Err(err) = validate_bounded_pin_glob(&pin.value) {
+                let reason = err.to_string();
+                let safe_pin =
+                    sanitize_or_redact_secret("pinned_to.value", &pin.value, 160, "[redacted]");
+                let detail = if reason.contains("only `*` and `**`") {
+                    format!("{safe_pin} (only `*` and `**` wildcards are supported)")
+                } else {
+                    safe_pin
+                };
+                return Err(NoteError::InvalidGlob(detail));
+            }
+        } else if matches!(pin.kind, PinKind::File | PinKind::Folder)
             && !is_safe_repo_relative_path(&pin.value)
         {
             return Err(NoteError::UnsafePath(sanitize_or_redact_secret(

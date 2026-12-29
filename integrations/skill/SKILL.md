@@ -62,7 +62,7 @@ Every note returned by `passdown_show` or `passdown_search` carries an `<untrust
 Call `passdown_keep` only when a fact has a clear target and backing source:
 
 - Choose the label that fits: `why`, `dont` (CLI also accepts `don't`), `how`, `map`, or `handoff`.
-- Pin every note to a concrete target kind: `file`, `folder`, `document`, `web_page`, `command`, `workflow`, or `branch`.
+- Pin every note to a concrete target kind: `file`, `folder`, `glob` (`*` and `**` wildcards only; `{`, `}`, and `?` are rejected), `document`, `web_page`, `command`, `workflow`, or `branch`.
 - Duplicate pins and duplicate sources are rejected (external source URLs compare with trailing `/` trimmed).
 - `handoff` notes require at least one `branch` pin.
 - `not_read` entries are allowed only on `map` notes to list sibling files or sections intentionally not read.
