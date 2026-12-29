@@ -363,8 +363,8 @@ pub fn extract_targets(ev: &NormalizedHookEvent, repo_root: Option<&Path>) -> Ex
         }
 
         // 4b. Moment 2: extract safe existing repo-relative paths from shell search
-        // and content output, skipping pure listing commands, failing output,
-        // and Passdown's own CLI output.
+        // and content output, keeping failing output and skipping pure listing
+        // commands and Passdown's own CLI output.
         if ev.event_name == "PostToolUse" && is_shell_tool && !ran_passdown_cli {
             if let Some(res) = &ev.tool_result_text {
                 let has_result_error =
@@ -2949,11 +2949,16 @@ fn is_fd_exec_args(args: &[ShellToken]) -> bool {
         {
             return true;
         }
-        if let Some((ch, needs_next)) = short_flag_value_char(text, FD_VALUE_SHORT_FLAGS) {
-            if matches!(ch, 'x' | 'X') {
-                return true;
+        if let Some(short) = text.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            let trimmed_digits: String = short.chars().filter(|c| !c.is_ascii_digit()).collect();
+            let normalized = format!("-{trimmed_digits}");
+            if let Some((ch, needs_next)) = short_flag_value_char(&normalized, FD_VALUE_SHORT_FLAGS)
+            {
+                if matches!(ch, 'x' | 'X') {
+                    return true;
+                }
+                skip_next = needs_next;
             }
-            skip_next = needs_next;
         }
     }
     false
@@ -3024,9 +3029,15 @@ fn is_pipe_filter_without_files(cmd: &str, args: &[ShellToken]) -> bool {
             continue;
         }
         if !after_double_dash && text.starts_with('-') && text.len() > 1 {
+            if matches!(cmd, "sort" | "wc")
+                && (text == "--files0-from" || text.starts_with("--files0-from="))
+            {
+                return false;
+            }
             if cmd == "sort"
                 && (text == "--output"
                     || text.starts_with("--output=")
+                    || (text.starts_with("--out") && !text.starts_with("--output-"))
                     || short_flag_value_char(text, &['k', 't', 'o'])
                         .is_some_and(|(ch, _)| ch == 'o'))
             {
@@ -3723,12 +3734,23 @@ fn tokenize_shell_command(command: &str) -> Vec<ShellToken> {
         match ch {
             '\'' => lexer.read_single_quoted(&mut chars),
             '"' => lexer.read_double_quoted(&mut chars),
-            '\\' => {
-                lexer.has_current = true;
-                if let Some(escaped) = chars.next() {
-                    lexer.current.push(escaped);
+            '\\' => match chars.peek() {
+                Some(&'\n') => {
+                    chars.next();
                 }
-            }
+                Some(&'\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                _ => {
+                    lexer.has_current = true;
+                    if let Some(escaped) = chars.next() {
+                        lexer.current.push(escaped);
+                    }
+                }
+            },
             c if c.is_whitespace() => {
                 lexer.flush_word();
                 if c == '\n' {

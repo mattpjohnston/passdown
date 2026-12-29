@@ -367,6 +367,12 @@ pub const MAX_GLOB_DP_CELLS: usize = 2048;
 /// Returns [`GuardError::UnsafePath`] when path validation or complexity bounds fail.
 pub fn validate_bounded_pin_glob(raw: &str) -> Result<String, GuardError> {
     let norm = validate_path_glob(raw)?;
+    if norm.bytes().any(|b| matches!(b, b'{' | b'}' | b'?')) {
+        return Err(GuardError::UnsafePath(format!(
+            "unsupported glob syntax in {}; only `*` and `**` wildcards are supported",
+            sanitize_or_redact_secret("glob", raw, 160, "[redacted]")
+        )));
+    }
     let seg_count = norm.split('/').filter(|s| !s.is_empty()).count();
     let wildcard_count = norm.bytes().filter(|&b| b == b'*').count();
     if norm.len() > MAX_GLOB_PATTERN_BYTES

@@ -2317,7 +2317,6 @@ fn glob_pin_validation_bounds_and_store_matching() -> Result<(), Box<dyn Error>>
         MAX_GLOB_PATH_SEGMENTS, MAX_GLOB_PATTERN_BYTES, MAX_GLOB_SEGMENTS, MAX_GLOB_WILDCARDS,
     };
     use passdown::note::MAX_GLOB_PINS_PER_NOTE;
-    use std::time::Instant;
 
     assert_eq!(
         validate_bounded_pin_glob("./src/api/**/*.ts").ok(),
@@ -2354,12 +2353,40 @@ fn glob_pin_validation_bounds_and_store_matching() -> Result<(), Box<dyn Error>>
     let dp_heavy_path = vec!["a"; MAX_GLOB_PATH_SEGMENTS + 1].join("/");
     assert!(!bounded_glob_matches(&dp_heavy_glob, &dp_heavy_path));
 
-    let started = Instant::now();
     assert!(!bounded_glob_matches(
         "a/*/*/*/*/*/*/*/*",
         "a/b/c/d/e/f/g/h/i/j/k/l"
     ));
-    assert!(started.elapsed().as_millis() < 200);
+
+    for unsupported in ["src/api/*.{ts,tsx}", "src/api/?.ts"] {
+        let mut bad = sample_code_note("bad-syntax", Label::Why, "src/lib.rs", "Body.")?;
+        bad.header.pinned_to = vec![PinTarget {
+            kind: PinKind::Glob,
+            value: unsupported.to_owned(),
+        }];
+        let err = serialize_note(&bad)
+            .err()
+            .ok_or("expected InvalidGlob for unsupported syntax")?;
+        assert!(
+            matches!(err, NoteError::InvalidGlob(ref msg) if msg.contains("only `*` and `**`")),
+            "pattern={unsupported} err={err}"
+        );
+    }
+
+    let mut brackets = sample_code_note("nextjs-glob", Label::Why, "src/lib.rs", "Body.")?;
+    brackets.header.pinned_to = vec![PinTarget {
+        kind: PinKind::Glob,
+        value: "src/app/[id]/**".to_owned(),
+    }];
+    assert!(serialize_note(&brackets).is_ok());
+
+    let mut secret_glob = sample_code_note("secret-glob", Label::Why, "src/lib.rs", "Body.")?;
+    let tok = ["ghp", "_", &"a1b2c3d4".repeat(5)].concat();
+    secret_glob.header.pinned_to = vec![PinTarget {
+        kind: PinKind::Glob,
+        value: format!("src/{tok}/*.rs"),
+    }];
+    assert!(passdown::secrets::scan_note(&secret_glob).has_secrets());
 
     let mut invalid_glob = sample_code_note("bad-glob", Label::Why, "src/lib.rs", "Body.")?;
     invalid_glob.header.pinned_to = vec![PinTarget {

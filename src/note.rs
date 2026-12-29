@@ -1043,13 +1043,16 @@ fn validate_note(header: &NoteHeader, body: &str) -> Result<(), NoteError> {
                     max: MAX_GLOB_PINS_PER_NOTE,
                 });
             }
-            if validate_bounded_pin_glob(&pin.value).is_err() {
-                return Err(NoteError::InvalidGlob(sanitize_or_redact_secret(
-                    "pinned_to.value",
-                    &pin.value,
-                    160,
-                    "[redacted]",
-                )));
+            if let Err(err) = validate_bounded_pin_glob(&pin.value) {
+                let reason = err.to_string();
+                let safe_pin =
+                    sanitize_or_redact_secret("pinned_to.value", &pin.value, 160, "[redacted]");
+                let detail = if reason.contains("only `*` and `**`") {
+                    format!("{safe_pin} (only `*` and `**` wildcards are supported)")
+                } else {
+                    safe_pin
+                };
+                return Err(NoteError::InvalidGlob(detail));
             }
         } else if matches!(pin.kind, PinKind::File | PinKind::Folder)
             && !is_safe_repo_relative_path(&pin.value)
