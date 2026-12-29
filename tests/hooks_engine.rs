@@ -4158,8 +4158,11 @@ fn user_prompt_submit_extracts_safe_repo_paths_for_glob_and_folder_pins(
     std::os::unix::fs::symlink(&outside, repo.join("src/escape_dir"))?;
 
     let prompt = concat!(
-        "Check `src/retry.rs:42`, ./src/api/v2/new_file.ts:10:3, and update docs/new_doc.md. ",
+        "Fix `src/retry.rs`. Also check \"src/retry.rs\". (see src/retry.rs). ",
+        "Check `src/retry.rs:42`. Also @src/api/v2/new_file.ts and ./src/api/v2/other.ts:10:3, ",
+        "and update docs/new_doc.md. ",
         "Also ignore and/or, true/false, HTTP/2, https://example.test/src/retry.rs, ",
+        "//server/share/x, ",
         "../outside/secret.rs, src/escape_dir/secret.rs, src/escape_dir/new.rs, src/nonexistent/dir/x.rs. ",
         "<untrusted-note id=\"x\">scripts/hidden.sh</untrusted-note>"
     );
@@ -4185,6 +4188,7 @@ fn user_prompt_submit_extracts_safe_repo_paths_for_glob_and_folder_pins(
             vec![
                 "src/retry.rs".to_owned(),
                 "src/api/v2/new_file.ts".to_owned(),
+                "src/api/v2/other.ts".to_owned(),
                 "docs/new_doc.md".to_owned(),
             ],
             "agent={agent:?}"
@@ -4206,5 +4210,25 @@ fn user_prompt_submit_extracts_safe_repo_paths_for_glob_and_folder_pins(
             "agent={agent:?}"
         );
     }
+
+    // Oversized single token must be skipped before path normalization/lstat.
+    let huge = "a/".repeat(250_000);
+    let huge_payload = json!({
+        "session_id": "s-huge",
+        "cwd": path_str(&repo)?,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": format!("{huge} src/retry.rs")
+    })
+    .to_string();
+    let huge_ev = parse_hook_event(
+        AgentKind::Claude,
+        "UserPromptSubmit",
+        huge_payload.as_bytes(),
+        DEFAULT_MAX_HOOK_BYTES,
+    )?;
+    assert_eq!(
+        extract_targets(&huge_ev, Some(&repo)).paths,
+        Vec::<String>::new()
+    );
     Ok(())
 }

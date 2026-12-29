@@ -3549,6 +3549,7 @@ fn strip_trailing_line_col(token: &str) -> &str {
 
 fn extract_prompt_paths(prompt: &str, ctx: PathContext<'_>, out: &mut Vec<String>) {
     const MAX_PROMPT_SCAN_BYTES: usize = 64 * 1024;
+    const MAX_PROMPT_TOKEN_BYTES: usize = 4 * 1024;
     const MAX_EXTRACTED_PROMPT_PATHS: usize = 64;
     const WRAP_CHARS: &[char] = &[
         '\'', '"', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '!', '?', ':',
@@ -3565,16 +3566,29 @@ fn extract_prompt_paths(prompt: &str, ctx: PathContext<'_>, out: &mut Vec<String
             break;
         }
         scanned = scanned.saturating_add(raw_tok.len()).saturating_add(1);
-        let trimmed = raw_tok.trim_matches(WRAP_CHARS).trim_end_matches('.');
+        if raw_tok.len() > MAX_PROMPT_TOKEN_BYTES {
+            continue;
+        }
+        let trimmed = raw_tok
+            .trim_start_matches(|c| c == '@' || WRAP_CHARS.contains(&c))
+            .trim_end_matches(|c| c == '.' || WRAP_CHARS.contains(&c));
         let candidate = strip_trailing_line_col(trimmed);
         let check_path = candidate.strip_prefix(r"\\?\").unwrap_or(candidate);
         let has_sep = candidate.contains('/') || (cfg!(windows) && candidate.contains('\\'));
+        let is_unc = candidate.starts_with("//")
+            || (candidate.starts_with(r"\\") && !candidate.starts_with(r"\\?\"))
+            || candidate
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"));
         if !has_sep
+            || is_unc
             || check_path.is_empty()
             || candidate == "."
             || candidate == ".."
             || has_url_scheme(candidate)
-            || check_path.contains(['*', '?', '\0'])
+            || check_path
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '*' | '?'))
         {
             continue;
         }
