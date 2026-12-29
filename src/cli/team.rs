@@ -11,7 +11,8 @@ use passdown::handover::{
     run_handover as exec_handover, AgentsIndexMode, AgentsIndexOutcome, AgentsIndexRequest,
     HandoverAction, HandoverError, HandoverOutcome, HandoverRequest,
 };
-use passdown::note::{CalendarDate, NoteId};
+use passdown::hooks::quote_shell_arg;
+use passdown::note::{CalendarDate, NoteId, Sharing, Status};
 use passdown::pr_check::{
     evaluate_pr_check, parse_unified_diff, render_pr_check_json, render_pr_check_plain,
     validate_changed_path, MAX_DIFF_BYTES,
@@ -19,6 +20,7 @@ use passdown::pr_check::{
 use passdown::project::{discover_repo, load_project};
 use passdown::read_bounded;
 use passdown::sanitize::{sanitize_single_line_capped, sanitize_text};
+use passdown::secrets::scan_note;
 use passdown::share::{
     build_reverify_report, build_review_report, dismiss_review_note, execute_share, prepare_share,
     ReverifyReport, ReviewReport, ShareOutcome, SharePlan, ShareRequest,
@@ -244,14 +246,29 @@ pub(crate) fn run_reverify(args: &[String]) -> CliResult<()> {
 
     let store = NoteStore::new(paths.notes_dir, paths.state_dir);
     let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
-    // Prefer the active team copy when both exist so shared notes report `sharing=team`
-    // and emit the `passdown share <id>` follow-up; wrong/withdrawn tombstones still win.
-    let note = store
+    let private_note = store
+        .load_by_id_layered_for_audience(&id, &[], false)
+        .map_err(|e| store_err(&e))?;
+    let team_view = store
         .load_by_id_layered_for_audience(&id, &extra_dirs, true)
-        .map_err(|e| store_err(&e))?
-        .ok_or_else(|| usage_err(StoreError::note_not_found(id.as_str()).to_string()))?;
+        .map_err(|e| store_err(&e))?;
+    let Some(preferred) = team_view else {
+        return Err(usage_err(
+            StoreError::note_not_found(id.as_str()).to_string(),
+        ));
+    };
 
-    let report = build_reverify_report(&note, &repo.worktree_root, today);
+    let mut report = build_layered_reverify_report(
+        private_note.as_ref(),
+        &preferred,
+        &repo.worktree_root,
+        today,
+    );
+    append_explicit_reverify_paths(
+        &mut report,
+        parsed.repo.as_deref(),
+        parsed.data_dir.as_deref(),
+    );
     match parsed.format {
         StatusFormat::Json => {
             let output = serde_json::to_string(&report).map_err(|err| {
@@ -263,6 +280,84 @@ pub(crate) fn run_reverify(args: &[String]) -> CliResult<()> {
             write_stdout(&format!("{output}\n"))
         }
         StatusFormat::Plain => write_stdout(&render_plain_reverify(&report)),
+    }
+}
+
+fn build_layered_reverify_report(
+    private_note: Option<&passdown::note::Note>,
+    preferred: &passdown::note::Note,
+    repo_root: &Path,
+    today: CalendarDate,
+) -> ReverifyReport {
+    if matches!(preferred.header.status, Status::Wrong | Status::Withdrawn)
+        || preferred.header.sharing != Sharing::Team
+    {
+        return build_reverify_report(preferred, repo_root, today);
+    }
+    let Some(priv_note) = private_note else {
+        return build_reverify_report(preferred, repo_root, today);
+    };
+    let mut report = build_reverify_report(priv_note, repo_root, today);
+    "team".clone_into(&mut report.sharing);
+    if scan_note(priv_note).has_secrets() {
+        return report;
+    }
+    if report.needs_refresh {
+        report.follow_up = Some(format!(
+            "After refreshing the private note, update the team copy with: passdown share {}",
+            priv_note.header.id.as_str()
+        ));
+        return report;
+    }
+    let team_report = build_reverify_report(preferred, repo_root, today);
+    if team_report.needs_refresh {
+        report.needs_refresh = true;
+        report.command_ready = false;
+        report.suggested_command = None;
+        let team_notice = if scan_note(preferred).has_secrets() {
+            "private note is already valid, but the team copy was blocked by secret detection"
+        } else {
+            "private note is already valid, but the team copy needs updating"
+        };
+        report.notices.push(team_notice.to_owned());
+        report.follow_up = Some(format!(
+            "Private note is already current; update the team copy with: passdown share {}",
+            priv_note.header.id.as_str()
+        ));
+    }
+    report
+}
+
+fn append_explicit_reverify_paths(
+    report: &mut ReverifyReport,
+    repo_arg: Option<&Path>,
+    data_dir_arg: Option<&Path>,
+) {
+    let Some(mut cmd) = report.suggested_command.take() else {
+        return;
+    };
+    if let Some(repo_path) = repo_arg {
+        let _ = write!(
+            cmd,
+            " --repo {}",
+            quote_shell_arg(&repo_path.to_string_lossy())
+        );
+    }
+    if let Some(data_path) = data_dir_arg {
+        let _ = write!(
+            cmd,
+            " --data-dir {}",
+            quote_shell_arg(&data_path.to_string_lossy())
+        );
+    }
+    if sanitize_text(&cmd) == cmd {
+        report.suggested_command = Some(cmd);
+    } else {
+        report.command_ready = false;
+        report.notices.push(
+            "suggested command omitted because note text contains control characters or escape sequences"
+                .to_owned(),
+        );
     }
 }
 

@@ -471,7 +471,10 @@ fn reverify_marked_wrong_includes_replace_wrong() -> Result<(), Box<dyn Error>> 
     let report = reverify_json("wrong-note", &repo, &data)?;
     assert_eq!(report["needs_refresh"], true);
     assert_eq!(report["status"], "wrong");
-    assert_eq!(report["command_ready"], true);
+    assert_eq!(report["command_ready"], false);
+    assert!(report["notices"].as_array().is_some_and(|arr| arr
+        .iter()
+        .any(|v| v.as_str().unwrap_or_default().contains("marked wrong"))));
     let cmd = report["suggested_command"]
         .as_str()
         .ok_or("missing suggested_command")?;
@@ -728,7 +731,7 @@ fn reverify_source_secret_and_review_commands() -> Result<(), Box<dyn Error>> {
     assert!(src_secret_json["sources"][0]["current_snippet"].is_null());
     assert_eq!(
         src_secret_json["sources"][0]["snippet_notice"],
-        "current file snippet hidden (secret detected)"
+        "current file snippet hidden (secret detected in source file)"
     );
     assert!(!src_secret_json.to_string().contains(&secret));
 
@@ -746,7 +749,7 @@ fn reverify_source_secret_and_review_commands() -> Result<(), Box<dyn Error>> {
     let src_plain_out = String::from_utf8_lossy(&src_secret_plain.stdout);
     assert!(!src_plain_out.contains(&secret), "{src_plain_out}");
     assert!(
-        src_plain_out.contains("current file snippet hidden (secret detected)"),
+        src_plain_out.contains("current file snippet hidden (secret detected in source file)"),
         "{src_plain_out}"
     );
 
@@ -887,5 +890,429 @@ fn reverify_withdrawn_note_and_cli_usage_errors() -> Result<(), Box<dyn Error>> 
         "gone-note",
     ])?;
     assert_eq!(uninit.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn reverify_hides_multiline_pem_private_key_mid_window() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let pem_begin = ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat();
+    let pem_end = ["-----END ", "RSA PRIVATE KEY-----"].concat();
+    let mut pem_lines = vec![pem_begin];
+    for i in 0..22 {
+        pem_lines.push(format!("SYNTHKEYLINE{i:02}AAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    }
+    pem_lines.push(pem_end.clone());
+    let key_marker = "SYNTHKEYLINE18AAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let initial = "pub fn placeholder() {}\n";
+    write_file(&repo.join("src/key.txt"), initial)?;
+
+    let keep = run_cli(&[
+        "keep",
+        "--id",
+        "pem-note",
+        "--label",
+        "why",
+        "--source",
+        "code:src/key.txt",
+        "--lines",
+        "1-1",
+        "--body",
+        "Key format note.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep.status.success());
+
+    // Place a 24-line PEM block so a window starting mid-key (line 16) would miss the header line.
+    let mut body = pem_lines.join("\n");
+    body.push('\n');
+    write_file(&repo.join("src/key.txt"), &body)?;
+
+    let json = reverify_json("pem-note", &repo, &data)?;
+    assert_eq!(json["needs_refresh"], true);
+    assert_eq!(json["command_ready"], false);
+    assert!(json["sources"][0]["current_snippet"].is_null());
+    assert_eq!(
+        json["sources"][0]["snippet_notice"],
+        "current file snippet hidden (secret detected in source file)"
+    );
+    let json_text = json.to_string();
+    assert!(!json_text.contains(key_marker), "{json_text}");
+    assert!(!json_text.contains(&pem_end), "{json_text}");
+
+    let plain = run_cli(&[
+        "reverify",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+        "pem-note",
+    ])?;
+    assert!(plain.status.success());
+    let plain_text = String::from_utf8_lossy(&plain.stdout);
+    assert!(!plain_text.contains(key_marker), "{plain_text}");
+    assert!(!plain_text.contains(&pem_end), "{plain_text}");
+    Ok(())
+}
+
+#[test]
+fn reverify_divergent_private_and_team_copies() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let src_v1 = "pub fn v() { let x = 1; }\n";
+    let src_v2 = "pub fn v() { let x = 2; }\n";
+    let src_v3 = "pub fn v() { let x = 3; }\n";
+    write_file(&repo.join("src/ver.rs"), src_v1)?;
+
+    // Save private v1 and share to team copy.
+    let keep = run_cli(&[
+        "keep",
+        "--id",
+        "div-note",
+        "--label",
+        "why",
+        "--source",
+        "code:src/ver.rs",
+        "--lines",
+        "1-1",
+        "--body",
+        "Old team body.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep.status.success());
+    let preview = run_cli(&[
+        "share",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+        "div-note",
+    ])?;
+    let digest = String::from_utf8_lossy(&preview.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("Digest: "))
+        .ok_or("missing digest")?
+        .to_owned();
+    let share = run_cli(&[
+        "share",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+        "--confirm",
+        &digest,
+        "div-note",
+    ])?;
+    assert!(share.status.success());
+
+    // Refresh private copy to v2 with a new body while leaving team copy on v1.
+    write_file(&repo.join("src/ver.rs"), src_v2)?;
+    let keep_v2 = run_cli(&[
+        "keep",
+        "--id",
+        "div-note",
+        "--label",
+        "why",
+        "--source",
+        "code:src/ver.rs",
+        "--lines",
+        "1-1",
+        "--body",
+        "New private body.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep_v2.status.success());
+
+    // Case A: valid private + stale team -> suggest passdown share only (no overwrite command).
+    let fresh_priv = reverify_json("div-note", &repo, &data)?;
+    assert_eq!(fresh_priv["sharing"], "team");
+    assert_eq!(fresh_priv["needs_refresh"], true);
+    assert_eq!(fresh_priv["command_ready"], false);
+    assert!(fresh_priv["suggested_command"].is_null());
+    assert_eq!(
+        fresh_priv["follow_up"],
+        "Private note is already current; update the team copy with: passdown share div-note"
+    );
+
+    // Case B: both stale (file advances to v3) -> suggested_command uses newer private body.
+    write_file(&repo.join("src/ver.rs"), src_v3)?;
+    let both_stale = reverify_json("div-note", &repo, &data)?;
+    assert_eq!(both_stale["sharing"], "team");
+    assert_eq!(both_stale["needs_refresh"], true);
+    let cmd = both_stale["suggested_command"]
+        .as_str()
+        .ok_or("missing suggested_command")?;
+    assert!(cmd.contains("New private body."), "{cmd}");
+    assert!(!cmd.contains("Old team body."), "{cmd}");
+    assert_eq!(
+        both_stale["follow_up"],
+        "After refreshing the private note, update the team copy with: passdown share div-note"
+    );
+    Ok(())
+}
+
+#[test]
+fn reverify_omits_command_with_escapes_and_bidi_overrides() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let src_text = "pub fn target() {}\n";
+    write_file(&repo.join("src/esc.rs"), src_text)?;
+
+    let poisoned = Note {
+        header: NoteHeader {
+            id: NoteId::parse("esc-note")?,
+            label: Label::Why,
+            evidence: Evidence::Measured,
+            owner: "self".to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing: Sharing::Private,
+            created: CalendarDate::new(2026, 12, 29)?,
+            last_worked_on: None,
+            expires: None,
+            links: Vec::new(),
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            pinned_to: vec![PinTarget {
+                kind: PinKind::File,
+                value: "src/esc.rs".to_owned(),
+            }],
+            sources: vec![Source {
+                kind: SourceKind::Code,
+                location: "src/esc.rs".to_owned(),
+                version: None,
+                file_sha256: Some(sha256_normalized(src_text)),
+                quotes: vec!["pub fn target() {}".to_owned()],
+                section: None,
+                command_claim: None,
+            }],
+        },
+        body: "ok \x1b[31mred\x1b]0;title\x07\u{202e}spoof".to_owned(),
+    };
+    write_raw_private_note(&repo, &data, &poisoned)?;
+    write_file(&repo.join("src/esc.rs"), "// drift\npub fn target() {}\n")?;
+
+    let json = reverify_json("esc-note", &repo, &data)?;
+    assert_eq!(json["needs_refresh"], true);
+    assert_eq!(json["command_ready"], false);
+    assert!(json["suggested_command"].is_null());
+    assert!(json["notices"].as_array().is_some_and(|arr| arr
+        .iter()
+        .any(|v| v.as_str().unwrap_or_default().contains("escape sequences"))));
+
+    let plain = run_cli(&[
+        "reverify",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+        "esc-note",
+    ])?;
+    assert!(plain.status.success());
+    let plain_text = String::from_utf8_lossy(&plain.stdout);
+    assert!(!plain_text.contains('\x1b'), "{plain_text:?}");
+    assert!(!plain_text.contains('\u{202e}'), "{plain_text:?}");
+    Ok(())
+}
+
+#[test]
+fn reverify_personal_detail_note_is_not_command_ready() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/pii.rs"), "pub fn contact() {}\n")?;
+
+    let keep = run_cli(&[
+        "keep",
+        "--id",
+        "pii-note",
+        "--label",
+        "why",
+        "--source",
+        "code:src/pii.rs",
+        "--lines",
+        "1-1",
+        "--allow-personal",
+        "--body",
+        "Ask owner@example.invalid before changing.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep.status.success());
+
+    write_file(&repo.join("src/pii.rs"), "// moved\npub fn contact() {}\n")?;
+    let report = reverify_json("pii-note", &repo, &data)?;
+    assert_eq!(report["needs_refresh"], true);
+    assert_eq!(report["command_ready"], false);
+    assert!(report["notices"].as_array().is_some_and(|arr| arr
+        .iter()
+        .any(|v| v.as_str().unwrap_or_default().contains("--allow-personal"))));
+    let cmd = report["suggested_command"]
+        .as_str()
+        .ok_or("missing suggested_command")?;
+    assert!(!cmd.contains("--allow-personal"), "{cmd}");
+    Ok(())
+}
+
+#[test]
+fn reverify_prefers_whole_line_match_and_handles_eof_newline_quote() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/match.rs"), "let foobar;\nfoo\n")?;
+    let keep = run_cli(&[
+        "keep",
+        "--id",
+        "prefer-line",
+        "--label",
+        "why",
+        "--source",
+        "code:src/match.rs",
+        "--quote",
+        "foo",
+        "--body",
+        "Exact line quote.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep.status.success());
+
+    write_file(&repo.join("src/match.rs"), "// shifted\nlet foobar;\nfoo\n")?;
+    let report = reverify_json("prefer-line", &repo, &data)?;
+    assert_eq!(report["command_ready"], true);
+    let cmd = report["suggested_command"]
+        .as_str()
+        .ok_or("missing suggested_command")?;
+    assert!(cmd.contains("--lines 3-3"), "{cmd}");
+
+    // Quote with trailing newline at EOF still matches the final line cleanly.
+    write_file(&repo.join("src/eof.rs"), "first\nlast\n")?;
+    let keep_eof = run_cli(&[
+        "keep",
+        "--id",
+        "eof-nl",
+        "--label",
+        "why",
+        "--source",
+        "code:src/eof.rs",
+        "--quote",
+        "last\n",
+        "--body",
+        "Trailing newline quote.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep_eof.status.success());
+    write_file(&repo.join("src/eof.rs"), "// top\nfirst\nlast\n")?;
+    let eof_report = reverify_json("eof-nl", &repo, &data)?;
+    assert_eq!(eof_report["command_ready"], true);
+    let eof_cmd = eof_report["suggested_command"]
+        .as_str()
+        .ok_or("missing suggested_command")?;
+    assert!(eof_cmd.contains("--lines 3-3"), "{eof_cmd}");
+    Ok(())
+}
+
+#[test]
+fn reverify_drifted_note_is_read_only_and_echoes_explicit_paths() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/ro.rs"), "line one\nline two\n")?;
+
+    let keep = run_cli(&[
+        "keep",
+        "--id",
+        "ro-drift",
+        "--label",
+        "why",
+        "--source",
+        "code:src/ro.rs",
+        "--lines",
+        "2-2",
+        "--body",
+        "Read-only drift check.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep.status.success());
+    write_file(&repo.join("src/ro.rs"), "// top\nline one\nline two\n")?;
+
+    let repo_before = snapshot_tree(&repo)?;
+    let data_before = snapshot_tree(&data)?;
+    let report = reverify_json("ro-drift", &repo, &data)?;
+    assert_eq!(snapshot_tree(&repo)?, repo_before);
+    assert_eq!(snapshot_tree(&data)?, data_before);
+
+    let cmd = report["suggested_command"]
+        .as_str()
+        .ok_or("missing suggested_command")?;
+    let expected_repo = format!("--repo {}", path_str(&repo)?);
+    let expected_data = format!("--data-dir {}", path_str(&data)?);
+    assert!(cmd.contains(&expected_repo), "{cmd}");
+    assert!(cmd.contains(&expected_data), "{cmd}");
+
+    // Running the command from an unrelated cwd without PASSDOWN_DATA_DIR must succeed.
+    let other_cwd = tmp.path().join("other");
+    fs::create_dir_all(&other_cwd)?;
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_passdown"))
+        .parent()
+        .ok_or("missing bin dir")?;
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(&other_cwd)
+        .env_remove("PASSDOWN_DATA_DIR")
+        .env("PATH", path_env)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "cmd failed: {cmd}\nstderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(show_verdict_json("ro-drift", &repo, &data)?, "valid");
     Ok(())
 }

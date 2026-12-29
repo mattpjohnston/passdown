@@ -357,7 +357,8 @@ pub fn build_reverify_report(note: &Note, repo_root: &Path, today: CalendarDate)
     let sharing = sharing_str(note.header.sharing).to_owned();
     let verdict = outcome.verdict.as_str().to_owned();
 
-    if scan_note(note).has_secrets() {
+    let scan_report = scan_note(note);
+    if scan_report.has_secrets() {
         return ReverifyReport {
             id: redact_if_secret("id", note.header.id.as_str()),
             label,
@@ -372,6 +373,7 @@ pub fn build_reverify_report(note: &Note, repo_root: &Path, today: CalendarDate)
             follow_up: None,
         };
     }
+    let has_personal_details = scan_report.has_personal_details();
 
     if note.header.status == Status::Withdrawn {
         return ReverifyReport {
@@ -399,7 +401,7 @@ pub fn build_reverify_report(note: &Note, repo_root: &Path, today: CalendarDate)
                 Verdict::PointersOnly { .. } | Verdict::FileChangedSince { .. }
             ));
 
-    let notices = collect_reverify_notices(note, &outcome);
+    let mut notices = collect_reverify_notices(note, &outcome);
     let analyses: Vec<SourceAnalysis> = note
         .header
         .sources
@@ -411,14 +413,7 @@ pub fn build_reverify_report(note: &Note, repo_root: &Path, today: CalendarDate)
         .collect();
 
     let (suggested_command, command_ready, follow_up) = if needs_refresh {
-        let (cmd, ready) = build_suggested_command(note, &analyses, today);
-        let follow = (note.header.sharing == Sharing::Team).then(|| {
-            format!(
-                "After refreshing the private note, update the team copy with: passdown share {}",
-                note.header.id.as_str()
-            )
-        });
-        (Some(cmd), ready, follow)
+        finalize_reverify_command(note, &analyses, today, has_personal_details, &mut notices)
     } else {
         (None, false, None)
     };
@@ -435,6 +430,45 @@ pub fn build_reverify_report(note: &Note, repo_root: &Path, today: CalendarDate)
         sources: analyses.into_iter().map(|a| a.detail).collect(),
         suggested_command,
         follow_up,
+    }
+}
+
+fn finalize_reverify_command(
+    note: &Note,
+    analyses: &[SourceAnalysis],
+    today: CalendarDate,
+    has_personal_details: bool,
+    notices: &mut Vec<String>,
+) -> (Option<String>, bool, Option<String>) {
+    let (cmd, mut ready) = build_suggested_command(note, analyses, today);
+    let follow = (note.header.sharing == Sharing::Team).then(|| {
+        format!(
+            "After refreshing the private note, update the team copy with: passdown share {}",
+            note.header.id.as_str()
+        )
+    });
+    if note.header.status == Status::Wrong {
+        ready = false;
+        notices.push(
+            "note is marked wrong; review and replace the body before running the suggested command"
+                .to_owned(),
+        );
+    }
+    if has_personal_details {
+        ready = false;
+        notices.push(
+            "note contains personal details; review and pass --allow-personal explicitly when refreshing with passdown keep"
+                .to_owned(),
+        );
+    }
+    if sanitize_text(&cmd) == cmd {
+        (Some(cmd), ready, follow)
+    } else {
+        notices.push(
+            "suggested command omitted because note text contains control characters or escape sequences"
+                .to_owned(),
+        );
+        (None, false, follow)
     }
 }
 
@@ -608,6 +642,15 @@ fn populate_local_source_analysis(
     };
 
     let normalized = normalize_line_endings(&raw_text);
+    if scan_text("current_source", &raw_text)
+        .iter()
+        .any(|f| f.severity == Severity::Secret)
+    {
+        analysis.detail.snippet_notice =
+            Some("current file snippet hidden (secret detected in source file)".to_owned());
+        analysis.local_status = LocalSourceStatus::SecretSnippet;
+        return;
+    }
     let lines: Vec<&str> = normalized.lines().collect();
     if lines.is_empty() {
         analysis.detail.snippet_notice = Some("current file is empty".to_owned());
@@ -634,8 +677,13 @@ fn populate_local_source_analysis(
         SectionScope::None => Some((1, lines.len())),
     };
 
-    let (quote_match, (win_start, win_end, scan_end)) =
-        select_source_window(&lines, search_range, section_scope, &source.quotes);
+    let (quote_match, (win_start, win_end, scan_end)) = select_source_window(
+        &lines,
+        normalized.ends_with('\n'),
+        search_range,
+        section_scope,
+        &source.quotes,
+    );
     analysis.quote_match = quote_match;
     analysis.snippet_range = Some((win_start, win_end));
 
@@ -657,6 +705,7 @@ enum SectionScope {
 
 fn select_source_window(
     lines: &[&str],
+    file_ends_with_nl: bool,
     search_range: Option<(usize, usize)>,
     section_scope: SectionScope,
     quotes: &[String],
@@ -665,37 +714,38 @@ fn select_source_window(
     if let Some((base_line, end_bound)) = search_range {
         let bounded_end = end_bound.min(total);
         if let Some(region_slice) = lines.get(base_line.saturating_sub(1)..bounded_end) {
+            let region_has_trailing_nl = bounded_end < total || file_ends_with_nl;
             let region_text = region_slice.join("\n");
-            // Priority 1: exact verbatim match for a single recorded quote inside the active region.
+            // Priority 1: exact verbatim match for a single recorded quote inside the active region,
+            // preferring full-line matches before mid-line substrings.
             if let [single] = quotes {
                 let norm_quote = normalize_line_endings(single);
                 if !norm_quote.is_empty() {
-                    if let Some(byte_pos) = region_text.find(&norm_quote) {
-                        let prefix = region_text.get(..byte_pos).unwrap_or_default();
-                        let start_line = base_line + prefix.bytes().filter(|&b| b == b'\n').count();
-                        let trimmed_quote = norm_quote.strip_suffix('\n').unwrap_or(&norm_quote);
-                        let end_line = (start_line
-                            + trimmed_quote.bytes().filter(|&b| b == b'\n').count())
-                        .min(total);
-                        let whole_match = lines
-                            .get(start_line.saturating_sub(1)..end_line)
-                            .is_some_and(|slice| slice.join("\n") == norm_quote);
-                        let quote_match = if whole_match {
-                            QuoteMatch::ExactWholeLines(start_line, end_line)
-                        } else {
-                            QuoteMatch::ExactSubstring
-                        };
+                    if let Some((q_match, start_line, end_line)) = find_single_quote_match(
+                        region_slice,
+                        &region_text,
+                        base_line,
+                        total,
+                        region_has_trailing_nl,
+                        &norm_quote,
+                    ) {
                         let disp_end = end_line.min(start_line + MAX_SNIPPET_LINES - 1);
-                        return (quote_match, (start_line, disp_end, end_line));
+                        return (q_match, (start_line, disp_end, end_line));
                     }
                 }
-            } else if !quotes.is_empty()
-                && quotes
+            } else if !quotes.is_empty() {
+                let haystack = if region_has_trailing_nl {
+                    format!("{region_text}\n")
+                } else {
+                    region_text
+                };
+                if quotes
                     .iter()
-                    .all(|q| !q.is_empty() && region_text.contains(&normalize_line_endings(q)))
-            {
-                let disp_end = bounded_end.min(base_line + MAX_SNIPPET_LINES - 1);
-                return (QuoteMatch::AllVerbatim, (base_line, disp_end, disp_end));
+                    .all(|q| !q.is_empty() && haystack.contains(&normalize_line_endings(q)))
+                {
+                    let disp_end = bounded_end.min(base_line + MAX_SNIPPET_LINES - 1);
+                    return (QuoteMatch::AllVerbatim, (base_line, disp_end, disp_end));
+                }
             }
         }
     }
@@ -717,6 +767,47 @@ fn select_source_window(
     }
     let fallback_end = total.min(MAX_SNIPPET_LINES);
     (QuoteMatch::None, (1, fallback_end, fallback_end))
+}
+
+fn find_single_quote_match(
+    region_slice: &[&str],
+    region_text: &str,
+    base_line: usize,
+    total_lines: usize,
+    region_has_trailing_nl: bool,
+    norm_quote: &str,
+) -> Option<(QuoteMatch, usize, usize)> {
+    let has_trailing_nl = norm_quote.ends_with('\n');
+    let effective = norm_quote.strip_suffix('\n').unwrap_or(norm_quote);
+    if !effective.is_empty() {
+        let quote_lines: Vec<&str> = effective.split('\n').collect();
+        for (offset, window) in region_slice.windows(quote_lines.len()).enumerate() {
+            if window == quote_lines.as_slice() {
+                let start_line = base_line + offset;
+                let end_line = start_line + quote_lines.len() - 1;
+                if has_trailing_nl && !(end_line < total_lines || region_has_trailing_nl) {
+                    continue;
+                }
+                return Some((
+                    QuoteMatch::ExactWholeLines(start_line, end_line),
+                    start_line,
+                    end_line,
+                ));
+            }
+        }
+    }
+
+    let haystack = if region_has_trailing_nl {
+        format!("{region_text}\n")
+    } else {
+        region_text.to_owned()
+    };
+    let byte_pos = haystack.find(norm_quote)?;
+    let prefix = haystack.get(..byte_pos).unwrap_or_default();
+    let start_line = base_line + prefix.bytes().filter(|&b| b == b'\n').count();
+    let end_line =
+        (start_line + effective.bytes().filter(|&b| b == b'\n').count()).min(total_lines);
+    Some((QuoteMatch::ExactSubstring, start_line, end_line))
 }
 
 fn find_best_overlap_window(lines: &[&str], quote: &str) -> Option<(usize, usize)> {
