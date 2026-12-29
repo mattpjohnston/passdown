@@ -7,6 +7,7 @@ use std::io::{self, Write as _};
 use std::process::ExitCode;
 
 use passdown::sanitize::sanitize_single_line_capped;
+use passdown::secrets::sanitize_or_redact_secret;
 
 use crate::cli::guard::run_guard;
 use crate::cli::hooks_cmd::{run_hook_os, run_inspect_hook, run_mcp, run_setup_hooks};
@@ -121,7 +122,7 @@ fn run(args: &[String]) -> CliResult<()> {
         "--help" | "-h" if rest.is_empty() => write_stdout(HELP_TEXT),
         "--version" | "-V" | "--help" | "-h" => Err(usage_err(format!(
             "unexpected argument {:?} for {cmd}",
-            rest[0]
+            sanitize_or_redact_secret("arg", &rest[0], 80, "[redacted]")
         ))),
         "help" => run_help(rest),
         // `hook` is dispatched in `main()` before UTF-8 conversion so bad args always fail open.
@@ -145,7 +146,10 @@ fn run(args: &[String]) -> CliResult<()> {
         "self-test" => run_self_test_cmd(rest),
         other => Err((
             ExitCode::from(2),
-            format!("unknown command {other:?}; run `passdown --help`"),
+            format!(
+                "unknown command {:?}; run `passdown --help`",
+                sanitize_or_redact_secret("command", other, 80, "[redacted]")
+            ),
         )),
     }
 }
@@ -181,7 +185,8 @@ pub(crate) fn print_subcommand_help(cmd: &str) -> CliResult<()> {
         "self-test" => "Usage: passdown self-test [--format plain|json]\n",
         other => {
             return Err(usage_err(format!(
-                "unknown command {other:?}; run `passdown --help`"
+                "unknown command {:?}; run `passdown --help`",
+                sanitize_or_redact_secret("command", other, 80, "[redacted]")
             )));
         }
     };

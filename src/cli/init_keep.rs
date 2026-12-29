@@ -1047,9 +1047,7 @@ fn parse_mark_status_args(args: &[String], cmd_name: &str) -> CliResult<Parsed<M
                     )?));
                 }
                 other if other.starts_with('-') => {
-                    return Err(usage_err(format!(
-                        "unknown option {other:?} for `passdown {cmd_name}`"
-                    )));
+                    return Err(unknown_arg_err(cmd_name, other));
                 }
                 other => {
                     if parsed.id.is_some() {

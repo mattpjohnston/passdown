@@ -79,6 +79,13 @@ pub(crate) fn unknown_arg_err(subcmd: &str, arg: &str) -> CliError {
     ))
 }
 
+pub(super) fn invalid_value_err(flag: &str, raw: &str) -> CliError {
+    usage_err(format!(
+        "invalid {flag} value {:?}",
+        sanitize_or_redact_secret("arg", raw, 80, "[redacted]")
+    ))
+}
+
 pub(crate) fn io_err(msg: impl Into<String>) -> CliError {
     (ExitCode::from(1), msg.into())
 }

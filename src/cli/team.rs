@@ -419,9 +419,7 @@ fn parse_share_args(args: &[String]) -> CliResult<Parsed<ShareArgs>> {
                     parsed.allow_expired = true;
                 }
                 other if other.starts_with('-') => {
-                    return Err(usage_err(format!(
-                        "unknown option {other:?} for `passdown share`"
-                    )));
+                    return Err(unknown_arg_err("share", other));
                 }
                 other => {
                     if parsed.id.is_some() {
