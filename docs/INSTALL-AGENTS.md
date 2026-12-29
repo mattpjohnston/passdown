@@ -27,7 +27,7 @@ Or build the release binary in place:
 cargo build --release --locked
 ```
 
-Packaging definitions for `v0.1.0` with verified SHA-256 digests live in `packaging/homebrew/passdown.rb` (Homebrew, mirroring `mattpjohnston/homebrew-tap`; rendered from release checksums by `packaging/homebrew/render-tap.py` during `.github/workflows/release.yml` and tested by `packaging/homebrew/test_render_tap.py`) and `packaging/PKGBUILD` (Arch Linux/Omarchy, verified against the `v0.1.0` source tarball).
+Packaging definitions for `v0.1.1` with verified SHA-256 digests live in `packaging/homebrew/passdown.rb` (Homebrew, mirroring `mattpjohnston/homebrew-tap`; rendered from release checksums by `packaging/homebrew/render-tap.py` during `.github/workflows/release.yml` and tested by `packaging/homebrew/test_render_tap.py`) and `packaging/PKGBUILD` (Arch Linux/Omarchy, verified against the `v0.1.1` source tarball).
 
 ## 2. Verify the binary
 
