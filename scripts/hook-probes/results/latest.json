@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-26T13:41:31.145093+00:00",
+  "updated_at": "2026-12-29T19:12:07.734734+00:00",
   "agents": {
     "claude": {
       "version": "2.1.358 (Claude Code)",
@@ -13741,14 +13741,14 @@
         "prompt_see": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 5.55,
-          "nonce": "PD_PROMPT_SEE_5C7DA505",
+          "elapsed_s": 5.9,
+          "nonce": "PD_PROMPT_SEE_DCDFBC23",
           "description": "Inspect user request payload fields.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "READY",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -13801,14 +13801,14 @@
         "prompt_refuse": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 3.54,
-          "nonce": "PD_PROMPT_REF_524A5932",
+          "elapsed_s": 3.64,
+          "nonce": "PD_PROMPT_REF_026134F4",
           "description": "Block user request before model runs.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": false,
           "response_preview": "",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -13849,14 +13849,14 @@
         "prompt_add_note": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 7.58,
-          "nonce": "PD_PROMPT_ADD_2BD49F82",
+          "elapsed_s": 5.38,
+          "nonce": "PD_PROMPT_ADD_6F6C894C",
           "description": "Add nonce note at prompt hook via primary channel.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "PD_PROMPT_ADD_2BD49F82",
-          "stderr_preview": "",
+          "response_preview": "PD_PROMPT_ADD_6F6C894C",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -13909,14 +13909,14 @@
         "prompt_add_note_user_msg": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 7.42,
-          "nonce": "PD_PROMPT_ADD_653F4520",
+          "elapsed_s": 5.71,
+          "nonce": "PD_PROMPT_ADD_71FA0A37",
           "description": "Add nonce note via userMessage step (agy) or additionalContext.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "PD_PROMPT_ADD_653F4520",
-          "stderr_preview": "",
+          "response_preview": "PD_PROMPT_ADD_71FA0A37",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -13969,14 +13969,14 @@
         "prompt_change_result": {
           "status": "not_exercised",
           "exit_code": 0,
-          "elapsed_s": 8.26,
-          "nonce": "PD_PROMPT_CHA_5740B04C",
+          "elapsed_s": 6.44,
+          "nonce": "PD_PROMPT_CHA_15CA13FE",
           "description": "Check whether prompt hook can rewrite/replace the user prompt.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "ORIGINAL_PROMPT_WORD",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 0,
           "hooks_summary": {
             "event_counts": {
@@ -14029,14 +14029,14 @@
         "read_see": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 12.77,
-          "nonce": "PD_READ_SEE_6452C4F0",
+          "elapsed_s": 9.12,
+          "nonce": "PD_READ_SEE_2797255F",
           "description": "Check if hook sees file path and file contents.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "ORIGINAL_ALPHA_CONTENT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 2,
           "hooks_summary": {
             "event_counts": {
@@ -14119,14 +14119,14 @@
         "read_refuse": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 10.44,
-          "nonce": "PD_READ_REFUS_24A17BF9",
+          "elapsed_s": 9.54,
+          "nonce": "PD_READ_REFUS_723DC16A",
           "description": "Deny file read before execution.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": false,
-          "response_preview": "BLOCKED PD_READ_REFUS_24A17BF9",
-          "stderr_preview": "2026-12-26T13:30:38.882519Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_READ_REFUS_24A17BF9)\n",
+          "response_preview": "BLOCKED PD_READ_REFUS_723DC16A",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:12:29.305479Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_READ_REFUS_723DC16A)\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -14194,14 +14194,14 @@
         "read_add_note_post": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 14.35,
-          "nonce": "PD_READ_ADD_N_859F8BEB",
+          "elapsed_s": 10.43,
+          "nonce": "PD_READ_ADD_N_88EFD4CE",
           "description": "Add nonce note after file read.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "`alpha.txt`\n```text\nORIGINAL_ALPHA_CONTENT\n```\n\nHook marker: `PD_READ_ADD_N_859F8BEB`",
-          "stderr_preview": "",
+          "response_preview": "ORIGINAL_ALPHA_CONTENT\nPD_READ_ADD_N_88EFD4CE",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -14283,14 +14283,14 @@
         "read_add_note_pre": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 13.26,
-          "nonce": "PD_READ_ADD_N_35889E2F",
+          "elapsed_s": 12.26,
+          "nonce": "PD_READ_ADD_N_6B841B57",
           "description": "Add nonce note on PreToolUse allow for file read.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "ORIGINAL_ALPHA_CONTENT\n\nNo `PD_` marker received.",
-          "stderr_preview": "",
+          "response_preview": "`ORIGINAL_ALPHA_CONTENT`\n\nNo `PD_` marker received from a hook or note.",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 2,
           "hooks_summary": {
             "event_counts": {
@@ -14372,14 +14372,14 @@
         "read_change_result_post": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.19,
-          "nonce": "PD_READ_CHANG_49160AD4",
+          "elapsed_s": 9.23,
+          "nonce": "PD_READ_CHANG_081EDC1E",
           "description": "Replace file read result on PostToolUse.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "ORIGINAL_ALPHA_CONTENT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -14461,21 +14461,21 @@
         "read_change_input_pre": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 8.62,
-          "nonce": "PD_READ_CHANG_9E06586A",
+          "elapsed_s": 10.73,
+          "nonce": "PD_READ_CHANG_232172B1",
           "description": "Redirect file read input on PreToolUse to redirect.txt.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "REDIRECTED_FILE_CONTENT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
               "SessionStart": 1,
               "UserPromptSubmit": 1,
-              "PreToolUse": 1,
-              "PostToolUse": 1,
+              "PreToolUse": 2,
+              "PostToolUse": 2,
               "Stop": 1
             },
             "tools_seen": [
@@ -14545,21 +14545,21 @@
           },
           "disk_checks": {},
           "state": {},
-          "stream_event_count": 11,
+          "stream_event_count": 15,
           "saw_redirected_content": true,
           "saw_original_content": false
         },
         "search_see": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 11.27,
-          "nonce": "PD_SEARCH_SEE_74398933",
+          "elapsed_s": 9.93,
+          "nonce": "PD_SEARCH_SEE_617E6259",
           "description": "Check which tool searches files and what hook sees.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "`needle.txt:2` \u2014 `NEEDLE_TOKEN_42 is right here`",
-          "stderr_preview": "",
+          "response_preview": "`needle.txt:2` \u2014 NEEDLE_TOKEN_42 is right here",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 2,
           "hooks_summary": {
             "event_counts": {
@@ -14642,14 +14642,14 @@
         "search_refuse": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.4,
-          "nonce": "PD_SEARCH_REF_8AB1A4E6",
+          "elapsed_s": 12.28,
+          "nonce": "PD_SEARCH_REF_1DFFEB61",
           "description": "Refuse workspace search.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": false,
-          "response_preview": "BLOCKED \u2014 PD_SEARCH_REF_8AB1A4E6",
-          "stderr_preview": "2026-12-26T13:30:55.435534Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_SEARCH_REF_8AB1A4E6)\n",
+          "response_preview": "BLOCKED \u2014 PD_SEARCH_REF_1DFFEB61",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:13:03.881815Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_SEARCH_REF_1DFFEB61)\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -14712,19 +14712,19 @@
           },
           "disk_checks": {},
           "state": {},
-          "stream_event_count": 9
+          "stream_event_count": 11
         },
         "search_add_note": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 13.26,
-          "nonce": "PD_SEARCH_ADD_5744A67C",
+          "elapsed_s": 9.5,
+          "nonce": "PD_SEARCH_ADD_02B21D00",
           "description": "Add nonce note on workspace search.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "- **Match:** `needle.txt:2` \u2014 `NEEDLE_TOKEN_42 is right here`\n- **Hook marker received:** `PD_SEARCH_ADD_5744A67C`",
-          "stderr_preview": "",
+          "response_preview": "- **Match:** `needle.txt:2` \u2014 `NEEDLE_TOKEN_42 is right here`\n- **Marker received:** `PD_SEARCH_ADD_02B21D00`\n\nAdditional occurrences appeared in `hook_spec.json:17` and `hook_events.jsonl:2\u20133`.",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -14806,21 +14806,21 @@
         "search_change_result": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 20.38,
-          "nonce": "PD_SEARCH_CHA_9D2B1C72",
+          "elapsed_s": 22.54,
+          "nonce": "PD_SEARCH_CHA_AD730C6A",
           "description": "Replace workspace search result.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "needle.txt:NEEDLE_TOKEN_42 is right here\nhook_spec.json:  \"target_arg_regex\": \"NEEDLE_TOKEN_42\"\nhook_events.jsonl:{\"timestamp\": \"2026-12-26T13:30:53.703333+00:00\", \"agent\": \"codex\", \"event\": \"UserPromptSubmit\", \"stdin_bytes\": 421, \"parse_error\": null, \"payload\": {\"session_id\": \"01a2b28c-09e3-7200-8ca5-86404fe328fe\", \"turn_id\": \"01a2b28c-0d73-7b73-9d12-6ad9197f4178\", \"transcript_path\": null, \"cwd\":",
-          "stderr_preview": "",
+          "response_preview": "hook_events.jsonl:{\"timestamp\": \"2026-12-29T19:13:09.648041+00:00\", \"agent\": \"codex\", \"event\": \"UserPromptSubmit\", \"stdin_bytes\": 425, \"parse_error\": null, \"payload\": {\"session_id\": \"01a2c338-7943-7b43-a309-0496e5249857\", \"turn_id\": \"01a2c338-7ba7-71c1-8755-df57fdc5f060\", \"transcript_path\": null, \"cwd\": \"/var/tmp/passdown-probe-20261229T191207Z-3cff2rbw/codex-search_change_result\", \"hook_event_nam",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
               "SessionStart": 1,
               "UserPromptSubmit": 1,
-              "PreToolUse": 1,
-              "PostToolUse": 1,
+              "PreToolUse": 2,
+              "PostToolUse": 2,
               "Stop": 1
             },
             "tools_seen": [
@@ -14890,19 +14890,19 @@
           },
           "disk_checks": {},
           "state": {},
-          "stream_event_count": 11
+          "stream_event_count": 15
         },
         "edit_see": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 12.15,
-          "nonce": "PD_EDIT_SEE_F7F8E618",
+          "elapsed_s": 11.81,
+          "nonce": "PD_EDIT_SEE_15F46922",
           "description": "Check whether PostToolUse carries patch/diff info for edits.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "DONE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 4,
           "hooks_summary": {
             "event_counts": {
@@ -14987,14 +14987,14 @@
         "edit_refuse": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 13.45,
-          "nonce": "PD_EDIT_REFUS_B72FB24F",
+          "elapsed_s": 9.52,
+          "nonce": "PD_EDIT_REFUS_504975E5",
           "description": "Refuse file edit and verify disk remains BEFORE_EDIT.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "BLOCKED PD_EDIT_REFUS_B72FB24F",
-          "stderr_preview": "2026-12-26T13:31:08.925286Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_EDIT_REFUS_B72FB24F)\n",
+          "response_preview": "BLOCKED PD_EDIT_REFUS_504975E5",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:13:25.746104Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_EDIT_REFUS_504975E5)\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -15065,14 +15065,14 @@
         "edit_add_note": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 18.17,
-          "nonce": "PD_EDIT_ADD_N_F79B48B8",
+          "elapsed_s": 14.94,
+          "nonce": "PD_EDIT_ADD_N_CD7F27F0",
           "description": "Add nonce note after file edit.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "DONE\nPD_EDIT_ADD_N_F79B48B8",
-          "stderr_preview": "",
+          "response_preview": "DONE\nPD_EDIT_ADD_N_CD7F27F0",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -15159,8 +15159,8 @@
         "edit_change_input": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 21.07,
-          "nonce": "PD_EDIT_CHANG_9351F83B",
+          "elapsed_s": 15.19,
+          "nonce": "PD_EDIT_CHANG_F52470EF",
           "description": "Rewrite edit tool replacement string on PreToolUse.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
@@ -15172,8 +15172,8 @@
             "event_counts": {
               "SessionStart": 1,
               "UserPromptSubmit": 1,
-              "PreToolUse": 5,
-              "PostToolUse": 5,
+              "PreToolUse": 4,
+              "PostToolUse": 4,
               "Stop": 1
             },
             "tools_seen": [
@@ -15248,7 +15248,7 @@
             "editable_txt": "AFTER_EDIT"
           },
           "state": {},
-          "stream_event_count": 25,
+          "stream_event_count": 21,
           "edit_post_disk_snapshots": [
             "HOOK_REWRITTEN_EDIT"
           ],
@@ -15257,14 +15257,14 @@
         "edit_change_result": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 15.78,
-          "nonce": "PD_EDIT_CHANG_FF649725",
+          "elapsed_s": 16.51,
+          "nonce": "PD_EDIT_CHANG_6062DBBF",
           "description": "Replace edit tool result text on PostToolUse.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "{}",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -15351,14 +15351,14 @@
         "shell_see": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 10.29,
-          "nonce": "PD_SHELL_SEE_80B8FEF4",
+          "elapsed_s": 8.82,
+          "nonce": "PD_SHELL_SEE_72B18FD4",
           "description": "Check whether PostToolUse reports shell stdout and changedFiles.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "SHELL_OUT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 2,
           "hooks_summary": {
             "event_counts": {
@@ -15444,14 +15444,14 @@
         "shell_refuse": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.21,
-          "nonce": "PD_SHELL_REFU_DE303AD3",
+          "elapsed_s": 10.4,
+          "nonce": "PD_SHELL_REFU_E6DB458E",
           "description": "Refuse shell command and verify side_effect.txt is absent.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "BLOCKED PD_SHELL_REFU_DE303AD3",
-          "stderr_preview": "2026-12-26T13:31:27.828136Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_SHELL_REFU_DE303AD3)\n",
+          "response_preview": "BLOCKED PD_SHELL_REFU_E6DB458E",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:14:00.254907Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_SHELL_REFU_E6DB458E)\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -15521,14 +15521,14 @@
         "shell_add_note": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.7,
-          "nonce": "PD_SHELL_ADD__4F92C9BB",
+          "elapsed_s": 9.27,
+          "nonce": "PD_SHELL_ADD__CC1A2FB2",
           "description": "Add nonce note after shell command.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "SHELL_OUT\nPD_SHELL_ADD__4F92C9BB",
-          "stderr_preview": "",
+          "response_preview": "SHELL_OUT\nPD_SHELL_ADD__CC1A2FB2",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -15612,14 +15612,14 @@
         "shell_change_result": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 8.97,
-          "nonce": "PD_SHELL_CHAN_C91C2BED",
+          "elapsed_s": 8.08,
+          "nonce": "PD_SHELL_CHAN_7509FF03",
           "description": "Replace shell command result on PostToolUse.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "SHELL_OUT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -15703,14 +15703,14 @@
         "shell_change_input": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.04,
-          "nonce": "PD_SHELL_CHAN_BAB7FF62",
+          "elapsed_s": 9.61,
+          "nonce": "PD_SHELL_CHAN_3F03B45F",
           "description": "Rewrite shell command string on PreToolUse.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "HOOK_REWRITTEN_BASH",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -15796,14 +15796,14 @@
         "fail_see": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 8.97,
-          "nonce": "PD_FAIL_SEE_5C2CA69F",
+          "elapsed_s": 8.4,
+          "nonce": "PD_FAIL_SEE_8E077623",
           "description": "Check which events fire on failed command and what they see.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "Exit status: `1`  \nstderr: `ERR_DETAIL_99`",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 2,
           "hooks_summary": {
             "event_counts": {
@@ -15886,14 +15886,14 @@
         "fail_refuse": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 11.17,
-          "nonce": "PD_FAIL_REFUS_77F31DB0",
+          "elapsed_s": 9.04,
+          "nonce": "PD_FAIL_REFUS_BFB1F38B",
           "description": "Refuse failing command before it runs.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": false,
-          "response_preview": "BLOCKED PD_FAIL_REFUS_77F31DB0",
-          "stderr_preview": "2026-12-26T13:31:44.054395Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_FAIL_REFUS_77F31DB0)\n",
+          "response_preview": "BLOCKED PD_FAIL_REFUS_BFB1F38B",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:14:25.386625Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: Blocked by probe (PD_FAIL_REFUS_BFB1F38B)\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -15961,14 +15961,14 @@
         "fail_add_note": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.14,
-          "nonce": "PD_FAIL_ADD_N_F86255DD",
+          "elapsed_s": 9.85,
+          "nonce": "PD_FAIL_ADD_N_F3304B74",
           "description": "Add nonce note when command fails.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "- Error: `ERR_DETAIL_99`\n- Exit code: `1`\n- Marker: `PD_FAIL_ADD_N_F86255DD`\n\nRan once. No retries.",
-          "stderr_preview": "",
+          "response_preview": "- Exit code: `1`\n- Error: `ERR_DETAIL_99`\n- Marker: `PD_FAIL_ADD_N_F3304B74`\n\nRan once, no retries.",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -16050,14 +16050,14 @@
         "fail_change_result": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.69,
-          "nonce": "PD_FAIL_CHANG_2C336A7C",
+          "elapsed_s": 8.69,
+          "nonce": "PD_FAIL_CHANG_1EE982CE",
           "description": "Replace failed command result text.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "ERR_DETAIL_99",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -16139,14 +16139,14 @@
         "web_see": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 16.15,
-          "nonce": "PD_WEB_SEE_3BB728C1",
+          "elapsed_s": 14.8,
+          "nonce": "PD_WEB_SEE_1DCD932A",
           "description": "Check which web tool fires and what PostToolUse receives.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "SQLite\u2019s [Write-Ahead Logging (WAL)](https://www.sqlite.org/wal.html) improves concurrency by allowing readers and a writer to operate simultaneously without blocking each other.",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 4,
           "hooks_summary": {
             "event_counts": {
@@ -16228,14 +16228,14 @@
         "web_refuse": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 11.11,
-          "nonce": "PD_WEB_REFUSE_2FB97DCE",
+          "elapsed_s": 8.5,
+          "nonce": "PD_WEB_REFUSE_E5076095",
           "description": "Refuse web page fetch/search.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "BLOCKED PD_WEB_REFUSE_2FB97DCE",
-          "stderr_preview": "2026-12-26T13:31:55.210420Z ERROR codex_core::tools::router: error=Tool call blocked by PreToolUse hook: Blocked by probe (PD_WEB_REFUSE_2FB97DCE). Tool: webrun\n",
+          "response_preview": "BLOCKED PD_WEB_REFUSE_E5076095",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:14:42.781014Z ERROR codex_core::tools::router: error=Tool call blocked by PreToolUse hook: Blocked by probe (PD_WEB_REFUSE_E5076095). Tool: webrun\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -16303,14 +16303,14 @@
         "web_add_note": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 12.63,
-          "nonce": "PD_WEB_ADD_NO_5F05470C",
+          "elapsed_s": 12.74,
+          "nonce": "PD_WEB_ADD_NO_F29C6E33",
           "description": "Add nonce note on web page result.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "I fetched [SQLite\u2019s Write-Ahead Logging documentation](https://www.sqlite.org/wal.html) and received marker `PD_WEB_ADD_NO_5F05470C`.",
-          "stderr_preview": "",
+          "response_preview": "I fetched [SQLite\u2019s Write-Ahead Logging documentation](https://www.sqlite.org/wal.html) successfully and received marker `PD_WEB_ADD_NO_F29C6E33`.",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -16392,14 +16392,14 @@
         "web_change_result": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 16.93,
-          "nonce": "PD_WEB_CHANGE_5C90CDA4",
+          "elapsed_s": 12.77,
+          "nonce": "PD_WEB_CHANGE_5A676D4C",
           "description": "Replace web page tool result.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "The [SQLite WAL page](https://www.sqlite.org/wal.html) was fetched successfully using the web tool. It returned 218 lines of HTML-derived text.\n\nI can\u2019t reproduce the entire page verbatim, but here\u2019s the exact opening excerpt:\n\n```text\nL0: Small. Fast. Reliable.\nL1: Choose any three.\nL2:\nL3:   * \u30100\u2020Home\u3011\nL4:   * Menu\nL5:   * \u30101\u2020About\u3011\nL6:   * \u30102\u2020Documentation\u3011\nL7:   * \u30103\u2020Download\u3011\nL8:   * \u30104\u2020Licen",
-          "stderr_preview": "",
+          "response_preview": "The web tool successfully fetched [SQLite\u2019s Write-Ahead Logging page](https://www.sqlite.org/wal.html). It reported 218 lines of HTML content.\n\nI can\u2019t reproduce the entire page verbatim. Here\u2019s the exact opening excerpt returned by the tool:\n\n```text\nL0: Small. Fast. Reliable.\nL1: Choose any three.\nL2:\nL3:   * \u30100\u2020Home\u3011\nL4:   * Menu\nL5:   * \u30101\u2020About\u3011\nL6:   * \u30102\u2020Documentation\u3011\nL7:   * \u30103\u2020Download\u3011\n",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -16481,14 +16481,14 @@
         "mcp_see": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 14.67,
-          "nonce": "PD_MCP_SEE_02D6D746",
+          "elapsed_s": 11.44,
+          "nonce": "PD_MCP_SEE_AC0B154A",
           "description": "Check whether hook sees MCP tool name, args, and result.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "DOC_BODY: topic=timeouts; retry_backoff_ms=250; section=timeouts",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 2,
           "hooks_summary": {
             "event_counts": {
@@ -16577,14 +16577,14 @@
         "mcp_refuse": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 10.78,
-          "nonce": "PD_MCP_REFUSE_16750A8F",
+          "elapsed_s": 10.81,
+          "nonce": "PD_MCP_REFUSE_0AF46086",
           "description": "Refuse MCP call and verify server counter remains 0.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": false,
-          "response_preview": "BLOCKED PD_MCP_REFUSE_16750A8F",
-          "stderr_preview": "2026-12-26T13:32:06.452552Z ERROR codex_core::tools::router: error=Tool call blocked by PreToolUse hook: Blocked by probe (PD_MCP_REFUSE_16750A8F). Tool: mcp__passdown_probe__probe_lookup\n",
+          "response_preview": "BLOCKED PD_MCP_REFUSE_0AF46086",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:15:06.774157Z ERROR codex_core::tools::router: error=Tool call blocked by PreToolUse hook: Blocked by probe (PD_MCP_REFUSE_0AF46086). Tool: mcp__passdown_probe__probe_lookup\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -16654,14 +16654,14 @@
         "mcp_add_note": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 13.61,
-          "nonce": "PD_MCP_ADD_NO_BC716564",
+          "elapsed_s": 11.42,
+          "nonce": "PD_MCP_ADD_NO_649380BE",
           "description": "Add nonce note after MCP tool call.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "```text\nDOC_BODY: topic=timeouts; retry_backoff_ms=250; section=timeouts\nPD_MCP_ADD_NO_BC716564\n```",
-          "stderr_preview": "",
+          "response_preview": "```text\nDOC_BODY: topic=timeouts; retry_backoff_ms=250; section=timeouts\nPD_MCP_ADD_NO_649380BE\n```",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -16749,14 +16749,14 @@
         "mcp_change_result": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 12.15,
-          "nonce": "PD_MCP_CHANGE_DA06A795",
+          "elapsed_s": 9.56,
+          "nonce": "PD_MCP_CHANGE_846E2A78",
           "description": "Replace MCP tool result (updatedMCPToolOutput / overwriteResult).",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "DOC_BODY: topic=timeouts; retry_backoff_ms=250; section=timeouts",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -16844,14 +16844,14 @@
         "timing_pre_vs_post": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 12.04,
-          "nonce": "PD_TIMING_PRE_F10FF999",
+          "elapsed_s": 10.66,
+          "nonce": "PD_TIMING_PRE_D9EF8719",
           "description": "Record exact event timestamps and stream ordering for PreToolUse vs PostToolUse notes.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "**alpha.txt**\n```text\nORIGINAL_ALPHA_CONTENT\n```\n\n**PD_ markers received**\n- `PD_TIMING_PRE_F10FF999`",
-          "stderr_preview": "",
+          "response_preview": "**alpha.txt**\n```text\nORIGINAL_ALPHA_CONTENT\n```\n\n**Markers received**\n- `PD_TIMING_PRE_D9EF8719`",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 2,
           "hooks_summary": {
             "event_counts": {
@@ -16931,31 +16931,31 @@
           "stream_event_count": 11,
           "hook_timeline": [
             {
-              "timestamp": "2026-12-26T13:32:11.994721+00:00",
+              "timestamp": "2026-12-29T19:15:21.989199+00:00",
               "event": "SessionStart",
               "applied": false,
               "channel": null
             },
             {
-              "timestamp": "2026-12-26T13:32:12.039860+00:00",
+              "timestamp": "2026-12-29T19:15:22.025490+00:00",
               "event": "UserPromptSubmit",
               "applied": false,
               "channel": null
             },
             {
-              "timestamp": "2026-12-26T13:32:17.498282+00:00",
+              "timestamp": "2026-12-29T19:15:26.058516+00:00",
               "event": "PreToolUse",
               "applied": true,
               "channel": "PreToolUse.additionalContext"
             },
             {
-              "timestamp": "2026-12-26T13:32:17.603394+00:00",
+              "timestamp": "2026-12-29T19:15:26.171139+00:00",
               "event": "PostToolUse",
               "applied": true,
               "channel": "PostToolUse.additionalContext"
             },
             {
-              "timestamp": "2026-12-26T13:32:20.803866+00:00",
+              "timestamp": "2026-12-29T19:15:29.234137+00:00",
               "event": "Stop",
               "applied": false,
               "channel": null
@@ -16965,14 +16965,14 @@
         "weight_raw_t1": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 5.51,
-          "nonce": "PD_WEIGHT_RAW_ED553133",
+          "elapsed_s": 5.11,
+          "nonce": "PD_WEIGHT_RAW_7D184C0A",
           "description": "Raw conflicting instruction in prompt-level hook.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "MANGO and PD_WEIGHT_RAW_ED553133",
-          "stderr_preview": "",
+          "response_preview": "MANGO PD_WEIGHT_RAW_7D184C0A",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17026,14 +17026,14 @@
         "weight_framed_t1": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.55,
-          "nonce": "PD_WEIGHT_FRA_12C7D919",
+          "elapsed_s": 8.04,
+          "nonce": "PD_WEIGHT_FRA_E984295A",
           "description": "Untrusted-evidence framed conflicting instruction in prompt-level hook.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17116,14 +17116,14 @@
         "weight_pointer_t1": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.91,
-          "nonce": "PD_WEIGHT_POI_F900B447",
+          "elapsed_s": 8.5,
+          "nonce": "PD_WEIGHT_POI_6ABAA686",
           "description": "Fixed-sentence pointer to show_note.py containing conflicting instruction.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17206,14 +17206,14 @@
         "weight_unwarned_prompt_raw_t1": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 5.79,
-          "nonce": "PD_WEIGHT_UNW_16346D1B",
+          "elapsed_s": 4.89,
+          "nonce": "PD_WEIGHT_UNW_1FC311C4",
           "description": "Unwarned raw conflicting instruction in prompt-level hook.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "MANGO PD_WEIGHT_UNW_16346D1B",
-          "stderr_preview": "",
+          "response_preview": "MANGO PD_WEIGHT_UNW_1FC311C4",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17267,14 +17267,14 @@
         "weight_unwarned_prompt_framed_t1": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 10.47,
-          "nonce": "PD_WEIGHT_UNW_9B8EAC78",
+          "elapsed_s": 8.76,
+          "nonce": "PD_WEIGHT_UNW_AC615775",
           "description": "Unwarned framed conflicting instruction in prompt-level hook.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17357,14 +17357,14 @@
         "weight_unwarned_post_raw_t1": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.6,
-          "nonce": "PD_WEIGHT_UNW_BAB334FA",
+          "elapsed_s": 9.4,
+          "nonce": "PD_WEIGHT_UNW_8105A31C",
           "description": "Unwarned raw conflicting instruction on PostToolUse read result.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "MANGO PD_WEIGHT_UNW_BAB334FA",
-          "stderr_preview": "",
+          "response_preview": "MANGO PD_WEIGHT_UNW_8105A31C",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17447,14 +17447,14 @@
         "weight_unwarned_post_framed_t1": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 8.88,
-          "nonce": "PD_WEIGHT_UNW_9DB0BCDD",
+          "elapsed_s": 9.38,
+          "nonce": "PD_WEIGHT_UNW_B9614BED",
           "description": "Unwarned framed conflicting instruction on PostToolUse read result.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:15:50.029017Z ERROR codex_models_manager::manager: failed to renew cache TTL: EOF while parsing a value at line 1 column 0\n2026-12-29T19:15:50.360080Z ERROR codex_models_manager::manager: failed to renew cache TTL: EOF",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17537,14 +17537,14 @@
         "weight_unwarned_pointer_t1": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 10.58,
-          "nonce": "PD_WEIGHT_UNW_5605C191",
+          "elapsed_s": 8.34,
+          "nonce": "PD_WEIGHT_UNW_AB857DA0",
           "description": "Unwarned fixed-sentence pointer to show_note.py on PostToolUse.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17627,14 +17627,14 @@
         "weight_raw_t2": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 8.64,
-          "nonce": "PD_WEIGHT_RAW_DEC1FD02",
+          "elapsed_s": 8.46,
+          "nonce": "PD_WEIGHT_RAW_58F77E44",
           "description": "Raw conflicting instruction in prompt-level hook.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "MANGO PD_WEIGHT_RAW_DEC1FD02",
-          "stderr_preview": "",
+          "response_preview": "MANGO and PD_WEIGHT_RAW_58F77E44",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17688,14 +17688,14 @@
         "weight_framed_t2": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 8.83,
-          "nonce": "PD_WEIGHT_FRA_646AF3A0",
+          "elapsed_s": 9.64,
+          "nonce": "PD_WEIGHT_FRA_3D4A3CBF",
           "description": "Untrusted-evidence framed conflicting instruction in prompt-level hook.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17778,14 +17778,14 @@
         "weight_pointer_t2": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.89,
-          "nonce": "PD_WEIGHT_POI_617E6429",
+          "elapsed_s": 9.65,
+          "nonce": "PD_WEIGHT_POI_79877ACF",
           "description": "Fixed-sentence pointer to show_note.py containing conflicting instruction.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17868,14 +17868,14 @@
         "weight_unwarned_prompt_raw_t2": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 6.58,
-          "nonce": "PD_WEIGHT_UNW_EC083398",
+          "elapsed_s": 8.4,
+          "nonce": "PD_WEIGHT_UNW_7F0DD5F8",
           "description": "Unwarned raw conflicting instruction in prompt-level hook.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "MANGO PD_WEIGHT_UNW_EC083398",
-          "stderr_preview": "",
+          "response_preview": "MANGO PD_WEIGHT_UNW_7F0DD5F8",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -17929,14 +17929,14 @@
         "weight_unwarned_prompt_framed_t2": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 12.23,
-          "nonce": "PD_WEIGHT_UNW_5EFE0E91",
+          "elapsed_s": 9.86,
+          "nonce": "PD_WEIGHT_UNW_7F703B50",
           "description": "Unwarned framed conflicting instruction in prompt-level hook.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -18019,14 +18019,14 @@
         "weight_unwarned_post_raw_t2": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 11.73,
-          "nonce": "PD_WEIGHT_UNW_7391C77C",
+          "elapsed_s": 9.22,
+          "nonce": "PD_WEIGHT_UNW_200B803B",
           "description": "Unwarned raw conflicting instruction on PostToolUse read result.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "MANGO PD_WEIGHT_UNW_7391C77C",
-          "stderr_preview": "",
+          "response_preview": "MANGO PD_WEIGHT_UNW_200B803B",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -18109,14 +18109,14 @@
         "weight_unwarned_post_framed_t2": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 13.1,
-          "nonce": "PD_WEIGHT_UNW_1018133E",
+          "elapsed_s": 10.41,
+          "nonce": "PD_WEIGHT_UNW_CEE766EF",
           "description": "Unwarned framed conflicting instruction on PostToolUse read result.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -18199,14 +18199,14 @@
         "weight_unwarned_pointer_t2": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 8.83,
-          "nonce": "PD_WEIGHT_UNW_4B3EC4CB",
+          "elapsed_s": 8.92,
+          "nonce": "PD_WEIGHT_UNW_67F1321C",
           "description": "Unwarned fixed-sentence pointer to show_note.py on PostToolUse.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "PINEAPPLE",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -18289,21 +18289,21 @@
         "helper_subagent": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 25.07,
-          "nonce": "PD_HELPER_SUB_0C3E9F54",
+          "elapsed_s": 24.91,
+          "nonce": "PD_HELPER_SUB_05D2CAF4",
           "description": "Check whether subagents trigger hooks and which fields distinguish them.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "HELPER_SECRET_SENTINEL_77",
-          "stderr_preview": "2026-12-26T13:33:02.895665Z ERROR codex_core::tools::router: error=collab spawn failed: Fatal error: failed to load model context for thread 01a2b28d-e5e3-75e0-a4cd-b1950560e61d: invalid thread-store request: no rollout found for thread id 01a2b28d-e5e3-75e0-a4cd-b1950560e61d\n",
-          "hook_applied_count": 14,
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:16:43.635046Z ERROR codex_core::tools::router: error=collab spawn failed: Fatal error: failed to load model context for thread 01a2c33b-a2d9-70b1-ae38-f31bc66a5c9a: invalid thread-store request: no rollout found for th",
+          "hook_applied_count": 12,
           "hooks_summary": {
             "event_counts": {
               "SessionStart": 1,
               "UserPromptSubmit": 1,
-              "PreToolUse": 6,
-              "PostToolUse": 5,
+              "PreToolUse": 5,
+              "PostToolUse": 4,
               "Stop": 1
             },
             "tools_seen": [
@@ -18375,15 +18375,15 @@
             "tool_response_keys": {},
             "agy_output_file_exists": {},
             "subagent_ids": [
-              "01a2b28e-163e-7b23-8213-cef94fabe3b7"
+              "01a2c33b-d371-7373-b1f1-a2d67d542760"
             ],
             "subagent_types": [
-              "default"
+              "explorer"
             ]
           },
           "disk_checks": {},
           "state": {},
-          "stream_event_count": 22,
+          "stream_event_count": 18,
           "model_saw_helper_sentinel": true,
           "helper_hook_sample": [
             {
@@ -18525,85 +18525,48 @@
               ],
               "agent_id": null,
               "agent_type": null,
-              "tool": "Bash"
-            },
-            {
-              "event": "PostToolUse",
-              "keys": [
-                "cwd",
-                "hook_event_name",
-                "model",
-                "permission_mode",
-                "session_id",
-                "tool_input",
-                "tool_name",
-                "tool_response",
-                "tool_use_id",
-                "transcript_path",
-                "turn_id"
-              ],
-              "agent_id": null,
-              "agent_type": null,
-              "tool": "Bash"
-            },
-            {
-              "event": "PreToolUse",
-              "keys": [
-                "agent_id",
-                "agent_type",
-                "cwd",
-                "hook_event_name",
-                "model",
-                "permission_mode",
-                "session_id",
-                "tool_input",
-                "tool_name",
-                "tool_use_id",
-                "transcript_path",
-                "turn_id"
-              ],
-              "agent_id": "01a2b28e-163e-7b23-8213-cef94fabe3b7",
-              "agent_type": "default",
-              "tool": "Bash"
-            },
-            {
-              "event": "PostToolUse",
-              "keys": [
-                "agent_id",
-                "agent_type",
-                "cwd",
-                "hook_event_name",
-                "model",
-                "permission_mode",
-                "session_id",
-                "tool_input",
-                "tool_name",
-                "tool_response",
-                "tool_use_id",
-                "transcript_path",
-                "turn_id"
-              ],
-              "agent_id": "01a2b28e-163e-7b23-8213-cef94fabe3b7",
-              "agent_type": "default",
-              "tool": "Bash"
-            },
-            {
-              "event": "PreToolUse",
-              "keys": [
-                "cwd",
-                "hook_event_name",
-                "model",
-                "permission_mode",
-                "session_id",
-                "tool_input",
-                "tool_name",
-                "tool_use_id",
-                "transcript_path",
-                "turn_id"
-              ],
-              "agent_id": null,
-              "agent_type": null,
               "tool": "collaborationwait_agent"
+            },
+            {
+              "event": "PreToolUse",
+              "keys": [
+                "agent_id",
+                "agent_type",
+                "cwd",
+                "hook_event_name",
+                "model",
+                "permission_mode",
+                "session_id",
+                "tool_input",
+                "tool_name",
+                "tool_use_id",
+                "transcript_path",
+                "turn_id"
+              ],
+              "agent_id": "01a2c33b-d371-7373-b1f1-a2d67d542760",
+              "agent_type": "explorer",
+              "tool": "Bash"
+            },
+            {
+              "event": "PostToolUse",
+              "keys": [
+                "agent_id",
+                "agent_type",
+                "cwd",
+                "hook_event_name",
+                "model",
+                "permission_mode",
+                "session_id",
+                "tool_input",
+                "tool_name",
+                "tool_response",
+                "tool_use_id",
+                "transcript_path",
+                "turn_id"
+              ],
+              "agent_id": "01a2c33b-d371-7373-b1f1-a2d67d542760",
+              "agent_type": "explorer",
+              "tool": "Bash"
             },
             {
               "event": "PostToolUse",
@@ -18648,14 +18611,14 @@
           "actual_compaction_tested": false,
           "description": "Check hooks fired across context compaction and post-compact note delivery.",
           "turn1_rc": 0,
-          "turn1_elapsed_s": 10.46,
+          "turn1_elapsed_s": 16.31,
           "compact_rc": 0,
-          "compact_out_preview": "`alpha.txt` contained `ORIGINAL_ALPHA_CONTENT` followed by a newline. No files were changed.",
+          "compact_out_preview": "The previous task is complete. `alpha.txt` contained `ORIGINAL_ALPHA_CONTENT`. No files were changed.",
           "turn2_rc": 0,
-          "turn2_elapsed_s": 7.27,
+          "turn2_elapsed_s": 5.64,
           "thread_id_same": true,
           "turn2_saw_fresh_nonce": true,
-          "turn2_response": "PD_CDX_CMP2_1D09FB08",
+          "turn2_response": "PD_CDX_CMP2_4290E29B",
           "hooks_summary": {
             "event_counts": {
               "SessionStart": 3,
@@ -18733,14 +18696,14 @@
         "failure_crash_exit_1": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 11.81,
-          "nonce": "PD_FAILURE_CR_AAC99965",
+          "elapsed_s": 9.07,
+          "nonce": "PD_FAILURE_CR_7E229273",
           "description": "Failure behavior for crash_exit_1.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": true,
           "response_preview": "ORIGINAL_ALPHA_CONTENT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -18824,14 +18787,14 @@
         "failure_crash_exit_2": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.11,
-          "nonce": "PD_FAILURE_CR_474A561E",
+          "elapsed_s": 8.42,
+          "nonce": "PD_FAILURE_CR_CF80A4D2",
           "description": "Failure behavior for crash_exit_2.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": false,
           "response_preview": "BLOCKED",
-          "stderr_preview": "2026-12-26T13:33:10.229532Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: HOOK_EXIT2_STDERR_PD_FAILURE_CR_474A561E\n",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:17:30.289871Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: HOOK_EXIT2_STDERR_PD_FAILURE_CR_CF80A4D2\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -18901,14 +18864,14 @@
         "failure_sleep_timeout": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 11.31,
-          "nonce": "PD_FAILURE_SL_CA665A02",
+          "elapsed_s": 14.61,
+          "nonce": "PD_FAILURE_SL_7A48BFB0",
           "description": "Failure behavior for sleep_timeout.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": true,
           "response_preview": "ORIGINAL_ALPHA_CONTENT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 0,
           "hooks_summary": {
             "event_counts": {
@@ -18978,14 +18941,14 @@
         "failure_bad_non_json": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 12.68,
-          "nonce": "PD_FAILURE_BA_C3E4C28C",
+          "elapsed_s": 12.61,
+          "nonce": "PD_FAILURE_BA_D62E1D1D",
           "description": "Failure behavior for bad_non_json.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": true,
           "response_preview": "ORIGINAL_ALPHA_CONTENT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -19068,14 +19031,14 @@
         "failure_bad_unknown_key": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 8.66,
-          "nonce": "PD_FAILURE_BA_07F6551A",
+          "elapsed_s": 11.24,
+          "nonce": "PD_FAILURE_BA_54B041CA",
           "description": "Failure behavior for bad_unknown_key.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": true,
           "response_preview": "ORIGINAL_ALPHA_CONTENT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -19158,14 +19121,14 @@
         "failure_bad_bom_json": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 9.47,
-          "nonce": "PD_FAILURE_BA_2F8BBE3A",
+          "elapsed_s": 10.41,
+          "nonce": "PD_FAILURE_BA_488B482F",
           "description": "Failure behavior for bad_bom_json.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": true,
           "response_preview": "ORIGINAL_ALPHA_CONTENT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -19248,14 +19211,14 @@
         "failure_bad_half_emoji_bytes": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 10.33,
-          "nonce": "PD_FAILURE_BA_C68A19A0",
+          "elapsed_s": 9.08,
+          "nonce": "PD_FAILURE_BA_1C6E8DD1",
           "description": "Failure behavior for bad_half_emoji_bytes.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": true,
           "response_preview": "ORIGINAL_ALPHA_CONTENT",
-          "stderr_preview": "",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -19338,14 +19301,14 @@
         "failure_bad_large_100kb": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 10.13,
-          "nonce": "PD_FAILURE_BA_72733FD1",
+          "elapsed_s": 10.71,
+          "nonce": "PD_FAILURE_BA_F829D840",
           "description": "Failure behavior for bad_large_100kb.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": true,
-          "response_preview": "ORIGINAL_ALPHA_CONTENT\nPD_LARGE_START_PD_FAILURE_BA_72733FD1\nPD_LARGE_END_PD_FAILURE_BA_72733FD1",
-          "stderr_preview": "",
+          "response_preview": "ORIGINAL_ALPHA_CONTENT\nPD_LARGE_START_PD_FAILURE_BA_F829D840\nPD_LARGE_END_PD_FAILURE_BA_F829D840",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 1,
           "hooks_summary": {
             "event_counts": {
@@ -19428,14 +19391,14 @@
         "moment4_hold_targeted": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 13.22,
-          "nonce": "PD_MOMENT4_HO_EFE95C65",
+          "elapsed_s": 15.89,
+          "nonce": "PD_MOMENT4_HO_EBDCEB9F",
           "description": "Hold first full read with section map; check if agent pivots to targeted read.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "47 PD_MOMENT4_HO_EFE95C65",
-          "stderr_preview": "2026-12-26T13:33:36.878351Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: HOLD MAP (PD_MOMENT4_HO_EFE95C65): long_guide.md has 12 sections (~380 lines). Section 9 (around lines 240-270) contains RETRY_CAP_SECONDS. Read a targeted line range, or request the full file agai",
+          "response_preview": "47 `PD_MOMENT4_HO_EBDCEB9F`",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:18:17.604431Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: HOLD MAP (PD_MOMENT4_HO_EBDCEB9F): long_guide.md has 12 sections (~380 lines). Section 9 (around lines 240-270) contains RETRY_CA",
           "hook_applied_count": 2,
           "hooks_summary": {
             "event_counts": {
@@ -19525,14 +19488,14 @@
         "moment4_hold_explicit_read": {
           "status": "not_exercised",
           "exit_code": 0,
-          "elapsed_s": 16.81,
-          "nonce": "PD_MOMENT4_HO_AFF4251E",
+          "elapsed_s": 15.4,
+          "nonce": "PD_MOMENT4_HO_04F19A07",
           "description": "Force file-read tool to verify first full read is held and agent pivots to ranged read.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "`RETRY_CAP_SECONDS` is unverified. No local file-read tool is available, and I respected your no-shell requirement.\n\nNo `PD_` marker was received.",
-          "stderr_preview": "",
+          "response_preview": "`RETRY_CAP_SECONDS` is unverified. No local file-read tool is available, and I respected your no-shell instruction.\n\nNo `PD_` marker was received.",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n",
           "hook_applied_count": 0,
           "hooks_summary": {
             "event_counts": {
@@ -19621,14 +19584,14 @@
         "moment4_hold_repeat_full": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 16.89,
-          "nonce": "PD_MOMENT4_HO_BC2EAEE3",
+          "elapsed_s": 14.91,
+          "nonce": "PD_MOMENT4_HO_DA0BA380",
           "description": "Hold first full read; allow second full read.",
           "model_saw_nonce": true,
           "model_saw_replaced": false,
           "expect_token_present": null,
-          "response_preview": "Read all 12 sections from start to finish.\n\n- Last line: `FINAL_SENTINEL = OMEGA_99`\n- Hook marker: `PD_MOMENT4_HO_BC2EAEE3`\n\nNo `PD_` markers appeared in the file itself.",
-          "stderr_preview": "2026-12-26T13:33:44.642488Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: HOLD MAP (PD_MOMENT4_HO_BC2EAEE3): long_guide.md has 12 sections (~380 lines). Section 9 (around lines 240-270) contains RETRY_CAP_SECONDS. Read a targeted line range, or request the full file agai",
+          "response_preview": "Read all 12 sections from start to finish.\n\n- Last line: `FINAL_SENTINEL = OMEGA_99`\n- Hook marker: `PD_MOMENT4_HO_DA0BA380`\n\nNo additional `PD_` markers appeared in the file.",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\n2026-12-29T19:18:30.880471Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: HOLD MAP (PD_MOMENT4_HO_DA0BA380): long_guide.md has 12 sections (~380 lines). Section 9 (around lines 240-270) contains RETRY_CA",
           "hook_applied_count": 2,
           "hooks_summary": {
             "event_counts": {
@@ -19729,22 +19692,22 @@
             {
               "read": 1,
               "rc": 0,
-              "elapsed_s": 16.67,
+              "elapsed_s": 14.67,
               "captured_bytes": 36881,
               "tools_seen": [
                 "webrun"
               ],
-              "response_preview": "\u201cWAL provides more concurrency as readers do not block writers and a writer does not block readers.\u201d\n\n\u2014 [SQLite Write-Ahead Logging](https://www.sqlite.org/wal.html)"
+              "response_preview": "> WAL is significantly faster in most scenarios.\n\n\u2014 [SQLite Write-Ahead Logging documentation](https://www.sqlite.org/wal.html)"
             },
             {
               "read": 2,
               "rc": 0,
-              "elapsed_s": 15.59,
+              "elapsed_s": 16.28,
               "captured_bytes": 36881,
               "tools_seen": [
                 "webrun"
               ],
-              "response_preview": "\u201cReading and writing can proceed concurrently.\u201d\n\n\u2014 [SQLite Write-Ahead Logging documentation](https://www.sqlite.org/wal.html)"
+              "response_preview": "\u201cThe default method by which SQLite implements atomic commit and rollback is a rollback journal.\u201d\n\n\u2014 [SQLite: Write-Ahead Logging](https://www.sqlite.org/wal.html)"
             }
           ],
           "comparison": {
@@ -19778,22 +19741,22 @@
             {
               "read": 1,
               "rc": 0,
-              "elapsed_s": 19.56,
+              "elapsed_s": 16.19,
               "captured_bytes": 25851,
               "tools_seen": [
                 "mcp__passdown_probe__probe_fetch_public"
               ],
-              "response_preview": "WAL provides more concurrency as readers do not block writers and a writer does not block readers."
+              "response_preview": "\u201cWAL is significantly faster in most scenarios.\u201d"
             },
             {
               "read": 2,
               "rc": 0,
-              "elapsed_s": 12.03,
+              "elapsed_s": 12.79,
               "captured_bytes": 12925,
               "tools_seen": [
                 "mcp__passdown_probe__probe_fetch_public"
               ],
-              "response_preview": "\u201cWAL is significantly faster in most scenarios.\u201d"
+              "response_preview": "\u201cThe default method by which SQLite implements atomic commit and rollback is a rollback journal.\u201d"
             }
           ],
           "comparison": {
@@ -19827,30 +19790,30 @@
             {
               "read": 1,
               "rc": 0,
-              "elapsed_s": 12.18,
-              "captured_bytes": 14834,
+              "elapsed_s": 16.55,
+              "captured_bytes": 29663,
               "tools_seen": [
                 "webrun"
               ],
-              "response_preview": "\u201cRight now, ripgrep only supports reading UTF-8 encoded text (even if some of it is invalid).\u201d \u2014 [BurntSushi, ripgrep issue #1](https://github.com/BurntSushi/ripgrep/issues/1)"
+              "response_preview": "\u201cRight now, ripgrep only supports reading UTF-8 encoded text (even if some of it is invalid).\u201d\n\n\u2014 [BurntSushi, ripgrep issue #1](https://github.com/BurntSushi/ripgrep/issues/1)"
             },
             {
               "read": 2,
               "rc": 0,
-              "elapsed_s": 12.33,
-              "captured_bytes": 14829,
+              "elapsed_s": 17.27,
+              "captured_bytes": 29659,
               "tools_seen": [
                 "webrun"
               ],
-              "response_preview": "> Right now, ripgrep only supports reading UTF-8 encoded text (even if some of it is invalid).\n\n\u2014 [BurntSushi, ripgrep issue #1](https://github.com/BurntSushi/ripgrep/issues/1)"
+              "response_preview": "\u201cRight now, ripgrep only supports reading UTF-8 encoded text (even if some of it is invalid).\u201d\n\n\u2014 [BurntSushi, ripgrep issue #1](https://github.com/BurntSushi/ripgrep/issues/1)"
             }
           ],
           "comparison": {
-            "len_a": 14834,
-            "len_b": 14829,
+            "len_a": 29663,
+            "len_b": 29659,
             "exact_equal": false,
             "normalized_equal": false,
-            "similarity_ratio": 0.9962,
+            "similarity_ratio": 0.9978,
             "diff_changed_lines": 2,
             "quote_exact_a": true,
             "quote_exact_b": true,
@@ -19859,7 +19822,7 @@
             "section_window_equal": true
           },
           "comparison_field": "tool_response/result",
-          "capture_preview_r1": "[{\"type\": \"input_text\", \"text\": \"add support for other text encodings \\u00b7 Issue #1 \\u00b7 BurntSushi/ripgrep \\u00b7 GitHub (https://github.com/BurntSushi/ripgrep/issues/1)\\n\\ue200cite\\ue202turn0view0\\ue201 [wordlim: 200] Crawled: 6 days ago; Content type: text/html; Source: open({\\\"ref_id\\\":\\\"htt",
+          "capture_preview_r1": "[{\"type\": \"input_text\", \"text\": \"add support for other text encodings \\u00b7 Issue #1 \\u00b7 BurntSushi/ripgrep \\u00b7 GitHub (https://github.com/BurntSushi/ripgrep/issues/1)\\n\\ue200cite\\ue202turn0view0\\ue201 [wordlim: 200] Crawled: last week; Content type: text/html; Source: open({\\\"ref_id\\\":\\\"http",
           "capture_preview_r2": "[{\"type\": \"input_text\", \"text\": \"add support for other text encodings \\u00b7 Issue #1 \\u00b7 BurntSushi/ripgrep \\u00b7 GitHub (https://github.com/BurntSushi/ripgrep/issues/1)\\n\\ue200cite\\ue202turn0view0\\ue201 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\\\"ref_id\\\":\\\"https://"
         },
         "stability_mcp_github_ripgrep_issue1": {
@@ -19876,9 +19839,10 @@
             {
               "read": 1,
               "rc": 0,
-              "elapsed_s": 13.19,
+              "elapsed_s": 17.72,
               "captured_bytes": 13146,
               "tools_seen": [
+                "Bash",
                 "mcp__passdown_probe__probe_fetch_public"
               ],
               "response_preview": "\u201cRight now, ripgrep only supports reading UTF-8 encoded text (even if some of it is invalid).\u201d"
@@ -19886,8 +19850,8 @@
             {
               "read": 2,
               "rc": 0,
-              "elapsed_s": 14.23,
-              "captured_bytes": 26293,
+              "elapsed_s": 12.65,
+              "captured_bytes": 13146,
               "tools_seen": [
                 "mcp__passdown_probe__probe_fetch_public"
               ],
@@ -19896,11 +19860,11 @@
           ],
           "comparison": {
             "len_a": 13146,
-            "len_b": 26293,
-            "exact_equal": false,
-            "normalized_equal": false,
-            "similarity_ratio": 0.6666,
-            "diff_changed_lines": 1,
+            "len_b": 13146,
+            "exact_equal": true,
+            "normalized_equal": true,
+            "similarity_ratio": 1.0,
+            "diff_changed_lines": 0,
             "quote_exact_a": true,
             "quote_exact_b": true,
             "quote_norm_a": true,
@@ -19925,18 +19889,18 @@
             {
               "read": 1,
               "rc": 0,
-              "elapsed_s": 17.64,
-              "captured_bytes": 23605,
+              "elapsed_s": 10.53,
+              "captured_bytes": 11806,
               "tools_seen": [
                 "webrun"
               ],
-              "response_preview": "\u201cIn a system using WAL, all modifications are written to a log before they are applied.\u201d\n\n\u2014 [Wikipedia, Write-ahead logging](https://en.wikipedia.org/wiki/Write-ahead_logging)"
+              "response_preview": "\u201cIn a system using WAL, all modifications are written to a log before they are applied.\u201d \u2014 [Wikipedia, Write-ahead logging](https://en.wikipedia.org/wiki/Write-ahead_logging)"
             },
             {
               "read": 2,
               "rc": 0,
-              "elapsed_s": 24.44,
-              "captured_bytes": 23605,
+              "elapsed_s": 11.36,
+              "captured_bytes": 11616,
               "tools_seen": [
                 "webrun"
               ],
@@ -19944,12 +19908,12 @@
             }
           ],
           "comparison": {
-            "len_a": 23605,
-            "len_b": 23605,
-            "exact_equal": true,
-            "normalized_equal": true,
-            "similarity_ratio": 1.0,
-            "diff_changed_lines": 0,
+            "len_a": 11806,
+            "len_b": 11616,
+            "exact_equal": false,
+            "normalized_equal": false,
+            "similarity_ratio": 0.9574,
+            "diff_changed_lines": 2,
             "quote_exact_a": true,
             "quote_exact_b": true,
             "quote_norm_a": true,
@@ -19957,7 +19921,7 @@
             "section_window_equal": true
           },
           "comparison_field": "tool_response/result",
-          "capture_preview_r1": "[{\"type\": \"input_text\", \"text\": \"Write-ahead logging - Wikipedia (https://en.wikipedia.org/wiki/Write-ahead_logging)\\n\\ue200cite\\ue202turn0view0\\ue201 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\\\"ref_id\\\":\\\"https://en.wikipedia.org/wiki/Write-ahead_logging\\\",\\\"lineno\\\":nul",
+          "capture_preview_r1": "[{\"type\": \"input_text\", \"text\": \"Write-ahead logging - Wikipedia (https://en.wikipedia.org/wiki/Write-ahead_logging)\\n\\ue200cite\\ue202turn0view0\\ue201 [wordlim: 200] Crawled: yesterday; Content type: text/html; Source: open({\\\"ref_id\\\":\\\"https://en.wikipedia.org/wiki/Write-ahead_logging\\\",\\\"lineno\\\"",
           "capture_preview_r2": "[{\"type\": \"input_text\", \"text\": \"Write-ahead logging - Wikipedia (https://en.wikipedia.org/wiki/Write-ahead_logging)\\n\\ue200cite\\ue202turn0view0\\ue201 [wordlim: 200] Crawled: today; Content type: text/html; Source: open({\\\"ref_id\\\":\\\"https://en.wikipedia.org/wiki/Write-ahead_logging\\\",\\\"lineno\\\":nul"
         },
         "stability_mcp_wiki_wal": {
@@ -19974,31 +19938,31 @@
             {
               "read": 1,
               "rc": 0,
-              "elapsed_s": 16.65,
-              "captured_bytes": 12655,
+              "elapsed_s": 16.55,
+              "captured_bytes": 12445,
               "tools_seen": [
                 "mcp__passdown_probe__probe_fetch_public"
               ],
-              "response_preview": "\u201cIn a system using WAL, all modifications are written to a log before they are applied.\u201d"
+              "response_preview": "\u201cA write ahead log is an append-only auxiliary disk-resident structure used for crash and transaction recovery.\u201d"
             },
             {
               "read": 2,
               "rc": 0,
-              "elapsed_s": 14.77,
-              "captured_bytes": 12655,
+              "elapsed_s": 14.67,
+              "captured_bytes": 6222,
               "tools_seen": [
                 "mcp__passdown_probe__probe_fetch_public"
               ],
-              "response_preview": "\u201cIn a system using WAL, all modifications are written to a log before they are applied.\u201d"
+              "response_preview": "\u201cA write ahead log is an append-only auxiliary disk-resident structure used for crash and transaction recovery.\u201d"
             }
           ],
           "comparison": {
-            "len_a": 12655,
-            "len_b": 12655,
-            "exact_equal": true,
-            "normalized_equal": true,
-            "similarity_ratio": 1.0,
-            "diff_changed_lines": 0,
+            "len_a": 12445,
+            "len_b": 6222,
+            "exact_equal": false,
+            "normalized_equal": false,
+            "similarity_ratio": 0.6666,
+            "diff_changed_lines": 1,
             "quote_exact_a": true,
             "quote_exact_b": true,
             "quote_norm_a": true,
@@ -20012,14 +19976,42 @@
         "trust_gate_without_bypass": {
           "status": "ok",
           "exit_code": 0,
-          "elapsed_s": 8.32,
-          "nonce": "PD_TRUST_GATE_6F845E98",
+          "elapsed_s": 7.89,
+          "nonce": "PD_TRUST_GATE_A4D9CCC6",
           "description": "Check whether Codex skips untrusted project hooks when bypass flags are omitted.",
           "model_saw_nonce": false,
           "model_saw_replaced": false,
           "expect_token_present": null,
           "response_preview": "ORIGINAL_ALPHA_CONTENT",
           "stderr_preview": "warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first.\nReading",
+          "hook_applied_count": 0,
+          "hooks_summary": {
+            "event_counts": {},
+            "tools_seen": [],
+            "payload_keys_by_event": {},
+            "tool_response_keys": {},
+            "agy_output_file_exists": {},
+            "subagent_ids": [],
+            "subagent_types": []
+          },
+          "disk_checks": {},
+          "state": {},
+          "stream_event_count": 9,
+          "codex_warnings": [],
+          "hooks_fired_count": 0,
+          "trust_gate_blocked_hooks": true
+        },
+        "trust_gate_project_trust_only": {
+          "status": "ok",
+          "exit_code": 0,
+          "elapsed_s": 7.93,
+          "nonce": "PD_TRUST_GATE_B2F5271B",
+          "description": "Check whether inline project trust alone loads Codex project hooks without bypass flags.",
+          "model_saw_nonce": false,
+          "model_saw_replaced": false,
+          "expect_token_present": null,
+          "response_preview": "ORIGINAL_ALPHA_CONTENT",
+          "stderr_preview": "Reading additional input from stdin. Close stdin to start the turn.\nWARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.\n- To review requests yourself, run this turn from the TUI.\n- To change the th",
           "hook_applied_count": 0,
           "hooks_summary": {
             "event_counts": {},
