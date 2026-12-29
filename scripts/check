@@ -20,5 +20,7 @@ python3 -m py_compile scripts/check_pr_blast_radius.py scripts/test_check_pr_bla
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 -m py_compile scripts/hook-probes/*.py
 python3 -m unittest discover -s scripts/hook-probes -p 'test_*.py'
+python3 -m py_compile scripts/benchmark/*.py
+python3 -m unittest discover -s scripts/benchmark -p 'test_*.py'
 python3 -m py_compile packaging/homebrew/render-tap.py packaging/homebrew/test_render_tap.py
 python3 -m unittest discover -s packaging/homebrew -p 'test_*.py'
