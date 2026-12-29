@@ -40,6 +40,15 @@ python3 scripts/hook-probes/run_probes.py --agent codex --jobs 4
 python3 scripts/hook-probes/run_probes.py --agent claude --case read_add_note_post
 ```
 
+Run Pi (`1.12.0+`) or OpenCode (`v2.7.0+`) extension/plugin lifecycle probes inside isolated `${TMPDIR:-/var/tmp}/passdown-probe-*` workspaces without modifying `~/.pi` or `~/.config/opencode`:
+
+```bash
+python3 scripts/hook-probes/probe_extensions.py --agent pi --dry-run
+python3 scripts/hook-probes/probe_extensions.py --agent pi
+python3 scripts/hook-probes/probe_extensions.py --agent opencode --dry-run --output /var/tmp/opencode-dry-run.json
+python3 scripts/hook-probes/probe_extensions.py --agent opencode --keep-tmp
+```
+
 Run offline unit tests (also executed by `./scripts/check`):
 
 ```bash
@@ -48,12 +57,16 @@ python3 -m unittest discover -s scripts/hook-probes -p 'test_*.py'
 
 ## Outputs
 
-Sanitized summaries (with local home paths and path usernames redacted) are
-written to `scripts/hook-probes/results/latest.json` for live runs when
-`--output` is not overridden. `--dry-run` leaves `results/latest.json` untouched
-unless `--output <path>` is passed explicitly. Raw per-case hook event logs are
-created under `/tmp/passdown-probe-*` and deleted when the run finishes unless
-`--keep-tmp` is passed.
+- `run_probes.py` writes sanitized summaries (with local home paths and path
+  usernames redacted) to `scripts/hook-probes/results/latest.json` for live runs
+  when `--output` is not overridden. `--dry-run` leaves `results/latest.json`
+  untouched unless `--output <path>` is passed explicitly. Raw per-case hook
+  event logs are created under `/tmp/passdown-probe-*` and deleted when the run
+  finishes unless `--keep-tmp` is passed.
+- `probe_extensions.py` prints sanitized JSON to stdout unless `--output <path>`
+  is passed (never touching `results/latest.json`). Throwaway workspaces and
+  event logs are created under `${TMPDIR:-/var/tmp}/passdown-probe-*` and deleted
+  when the run finishes unless `--keep-tmp` is passed.
 
 ## Files
 
@@ -61,4 +74,6 @@ created under `/tmp/passdown-probe-*` and deleted when the run finishes unless
 - `hook_driver.py`: universal hook executable handling observe, refuse, annotate, rewrite, hold-once, weight, and failure modes.
 - `check_stability.py`: compares two captures of a public page for exact, normalized, quote, and section stability.
 - `run_probes.py`: orchestrates throwaway workspaces, live runs, dry-runs, and sanitized reporting.
-- `test_hook_probes.py`: offline unit tests for all helpers above.
+- `probe_extensions.py`: isolated Pi (`1.12.0+`) and OpenCode (`v2.7.0+`) extension/plugin probe runner with `--dry-run`, `--output`, `--keep-tmp`, and `<HOME>` path sanitization.
+- `test_hook_probes.py`: offline unit tests for the JSON command-hook probe helpers.
+- `test_probe_extensions.py`: offline unit tests for `probe_extensions.py` (generation, isolation, event-log parsing, dry-run output, and path sanitization).
