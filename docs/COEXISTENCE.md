@@ -26,7 +26,7 @@ Include the Xu and Wu (`arXiv:2610.30571`) conflict rule in `AGENTS.md` so any s
 
 > When a repository's documentation and its existing code disagree, follow the conventions used in the existing code, and in your final reply point out each inconsistency you found between the documentation and the code.
 
-Review `MEMORY.md` periodically or whenever it nears 150 lines. Move any file-path gotcha, test command, or debugging dead end into `passdown keep`, then remove the old line from `MEMORY.md`. On cross-agent repositories where unverified auto-notes are unwanted, set `"autoMemoryEnabled": false` in `.claude/settings.json`.
+Review `MEMORY.md` periodically or whenever it nears 150 lines. Move any file-path gotcha, area-specific test command, or debugging dead end into `passdown keep`, then remove the old line from `MEMORY.md`. On cross-agent repositories where unverified auto-notes are unwanted, set `"autoMemoryEnabled": false` in `.claude/settings.json`.
 
 ## Explicit non-goals
 

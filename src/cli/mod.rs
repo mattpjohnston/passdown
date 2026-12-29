@@ -1,5 +1,5 @@
 use passdown::hooks::AgentKind;
-use passdown::note::{is_safe_repo_relative_path, CalendarDate, NoteError, SourceKind};
+use passdown::note::{CalendarDate, NoteError, SourceKind};
 use passdown::project::{
     discover_repo, load_project, resolve_data_dir, ProjectConfig, ProjectError, ProjectPaths,
     RepoInfo,
@@ -279,38 +279,7 @@ pub(crate) fn log_event_best_effort(log: &EventLog, entry: EventEntry) {
 }
 
 pub(crate) fn resolve_repo_file_checked(repo_root: &Path, rel_path: &str) -> CliResult<PathBuf> {
-    let safe_display = || sanitize_or_redact_secret("path", rel_path, 160, "[redacted]");
-    if !is_safe_repo_relative_path(rel_path) {
-        return Err(usage_err(NoteError::UnsafePath(safe_display()).to_string()));
-    }
-    let canon_root = fs::canonicalize(repo_root)
-        .map_err(|err| usage_err(format!("cannot resolve repository root: {err}")))?;
-    let candidate = canon_root.join(rel_path);
-    let meta = fs::symlink_metadata(&candidate).map_err(|err| {
-        let display = safe_display();
-        let err_msg = sanitize_or_redact_secret("error", &err.to_string(), 200, "[redacted]");
-        usage_err(format!("cannot inspect source {display}: {err_msg}"))
-    })?;
-    let canon_target = fs::canonicalize(&candidate).map_err(|err| {
-        let display = safe_display();
-        if err.kind() == io::ErrorKind::NotFound && meta.file_type().is_symlink() {
-            usage_err(format!("source {display} is a dangling symlink"))
-        } else {
-            let err_msg = sanitize_or_redact_secret("error", &err.to_string(), 200, "[redacted]");
-            usage_err(format!("cannot resolve source {display}: {err_msg}"))
-        }
-    })?;
-    if !canon_target.starts_with(&canon_root) {
-        let display = safe_display();
-        return Err(usage_err(format!(
-            "source {display} escapes repository root"
-        )));
-    }
-    if !canon_target.is_file() {
-        let display = safe_display();
-        return Err(usage_err(format!("source {display} is not a regular file")));
-    }
-    Ok(canon_target)
+    passdown::truth_check::resolve_repo_file_checked(repo_root, rel_path).map_err(usage_err)
 }
 
 pub(crate) fn read_text_file_bounded(

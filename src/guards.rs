@@ -356,8 +356,10 @@ pub const MAX_GLOB_WILDCARDS: usize = 16;
 pub const MAX_GLOB_PATH_BYTES: usize = 1024;
 /// Maximum slash-separated segments evaluated by [`bounded_glob_matches`].
 pub const MAX_GLOB_PATH_SEGMENTS: usize = 64;
-/// Maximum DP table cells (`glob_segs * path_segs`) evaluated by [`bounded_glob_matches`].
-pub const MAX_GLOB_DP_CELLS: usize = 2048;
+/// Exact DP cell upper bound (`32 * 64 = 2048`, allocating at most `33 * 65 = 2,145`
+/// booleans) enforced by [`MAX_GLOB_SEGMENTS`] and [`MAX_GLOB_PATH_SEGMENTS`].
+pub const MAX_GLOB_DP_CELLS: usize = MAX_GLOB_SEGMENTS * MAX_GLOB_PATH_SEGMENTS;
+const _: () = assert!(MAX_GLOB_DP_CELLS == MAX_GLOB_SEGMENTS * MAX_GLOB_PATH_SEGMENTS);
 
 /// Validate a safe repo-relative path or `*`/`**` glob pattern with byte,
 /// segment, and wildcard bounds for `PinKind::Glob` pins.
@@ -401,7 +403,6 @@ pub fn bounded_glob_matches(glob: &str, path: &str) -> bool {
         || glob_segs > MAX_GLOB_SEGMENTS
         || file_segs > MAX_GLOB_PATH_SEGMENTS
         || glob.bytes().filter(|&b| b == b'*').count() > MAX_GLOB_WILDCARDS
-        || glob_segs.saturating_mul(file_segs) > MAX_GLOB_DP_CELLS
     {
         return false;
     }
@@ -3347,4 +3348,31 @@ fn open_private_new(path: &Path) -> std::io::Result<File> {
 #[cfg(not(unix))]
 fn open_private_new(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        bounded_glob_matches, MAX_GLOB_DP_CELLS, MAX_GLOB_PATH_SEGMENTS, MAX_GLOB_SEGMENTS,
+    };
+
+    #[test]
+    fn bounded_glob_matches_enforces_exact_segment_dp_bounds() {
+        assert_eq!(MAX_GLOB_DP_CELLS, 2048);
+
+        let mut max_glob_segs = vec!["a"; MAX_GLOB_SEGMENTS - 1];
+        max_glob_segs.push("**");
+        let max_glob = max_glob_segs.join("/");
+
+        let max_path = vec!["a"; MAX_GLOB_PATH_SEGMENTS].join("/");
+        assert!(bounded_glob_matches(&max_glob, &max_path));
+
+        let mut too_many_glob_segs = vec!["a"; MAX_GLOB_SEGMENTS];
+        too_many_glob_segs.push("**");
+        let too_many_glob = too_many_glob_segs.join("/");
+        assert!(!bounded_glob_matches(&too_many_glob, &max_path));
+
+        let too_many_path = vec!["a"; MAX_GLOB_PATH_SEGMENTS + 1].join("/");
+        assert!(!bounded_glob_matches(&max_glob, &too_many_path));
+    }
 }
