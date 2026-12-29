@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{path_str, run_cli, setup_project, snapshot_tree, synthetic_gh_token, write_file};
+use passdown::hooks::quote_shell_arg;
 use passdown::note::{
     CalendarDate, Evidence, Label, Note, NoteHeader, NoteId, PinKind, PinTarget, Sharing, Source,
     SourceKind, Status,
@@ -67,13 +68,19 @@ fn reverify_json(id: &str, repo: &Path, data: &Path) -> Result<Value, Box<dyn Er
     parse_json(&out.stdout)
 }
 
-fn run_suggested_command(cmd: &str, repo: &Path, data: &Path) -> Result<(), Box<dyn Error>> {
+fn prepend_bin_to_path() -> Result<std::ffi::OsString, Box<dyn Error>> {
     let bin_path = Path::new(env!("CARGO_BIN_EXE_passdown"));
     let bin_dir = bin_path
         .parent()
         .ok_or("missing parent directory for passdown binary")?;
-    let existing_path = std::env::var("PATH").unwrap_or_default();
-    let new_path = format!("{}:{existing_path}", bin_dir.display());
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    Ok(std::env::join_paths(
+        std::iter::once(bin_dir.to_path_buf()).chain(std::env::split_paths(&existing_path)),
+    )?)
+}
+
+fn run_suggested_command(cmd: &str, repo: &Path, data: &Path) -> Result<(), Box<dyn Error>> {
+    let new_path = prepend_bin_to_path()?;
     let output = Command::new("sh")
         .arg("-c")
         .arg(cmd)
@@ -551,8 +558,8 @@ fn reverify_team_note_drift_emits_share_follow_up() -> Result<(), Box<dyn Error>
     assert_eq!(team_report["needs_refresh"], true);
     let expected_follow_up = format!(
         "After refreshing the private note, update the team copy with: passdown share team-note --repo {} --data-dir {}",
-        path_str(&repo)?,
-        path_str(&data)?
+        quote_shell_arg(path_str(&repo)?),
+        quote_shell_arg(path_str(&data)?)
     );
     assert_eq!(team_report["follow_up"], expected_follow_up);
     Ok(())
@@ -1063,8 +1070,8 @@ fn reverify_divergent_private_and_team_copies() -> Result<(), Box<dyn Error>> {
         fresh_priv["follow_up"],
         format!(
             "Private note is already current; update the team copy with: passdown share div-note --repo {} --data-dir {}",
-            path_str(&repo)?,
-            path_str(&data)?
+            quote_shell_arg(path_str(&repo)?),
+            quote_shell_arg(path_str(&data)?)
         )
     );
 
@@ -1086,8 +1093,8 @@ fn reverify_divergent_private_and_team_copies() -> Result<(), Box<dyn Error>> {
         both_stale["follow_up"],
         format!(
             "After refreshing the private note, update the team copy with: passdown share div-note --repo {} --data-dir {}",
-            path_str(&repo)?,
-            path_str(&data)?
+            quote_shell_arg(path_str(&repo)?),
+            quote_shell_arg(path_str(&data)?)
         )
     );
     Ok(())
@@ -1387,22 +1394,15 @@ fn reverify_drifted_note_is_read_only_and_echoes_explicit_paths() -> Result<(), 
     let cmd = report["suggested_command"]
         .as_str()
         .ok_or("missing suggested_command")?;
-    let expected_repo = format!("--repo {}", path_str(&repo)?);
-    let expected_data = format!("--data-dir {}", path_str(&data)?);
+    let expected_repo = format!("--repo {}", quote_shell_arg(path_str(&repo)?));
+    let expected_data = format!("--data-dir {}", quote_shell_arg(path_str(&data)?));
     assert!(cmd.contains(&expected_repo), "{cmd}");
     assert!(cmd.contains(&expected_data), "{cmd}");
 
     // Running the command from an unrelated cwd without PASSDOWN_DATA_DIR must succeed.
     let other_cwd = tmp.path().join("other");
     fs::create_dir_all(&other_cwd)?;
-    let bin_dir = Path::new(env!("CARGO_BIN_EXE_passdown"))
-        .parent()
-        .ok_or("missing bin dir")?;
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path_env = prepend_bin_to_path()?;
     let out = Command::new("sh")
         .arg("-c")
         .arg(cmd)
