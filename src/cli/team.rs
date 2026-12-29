@@ -599,14 +599,14 @@ pub(crate) fn run_share(args: &[String]) -> CliResult<()> {
             let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
             log_event_best_effort(
                 &event_log,
-                EventEntry {
-                    timestamp_unix: current_unix_secs(),
-                    kind: EventKind::Saved,
-                    note_id: Some(plan.note.header.id.as_str().to_owned()),
-                    agent: None,
-                    event: Some("share".to_owned()),
-                    detail: format!("shared {} note to team", plan.target_kind.as_str()),
-                },
+                EventEntry::new(
+                    current_unix_secs(),
+                    EventKind::Saved,
+                    Some(plan.note.header.id.as_str().to_owned()),
+                    None,
+                    Some("share".to_owned()),
+                    format!("shared {} note to team", plan.target_kind.as_str()),
+                ),
             );
             let mut out = String::new();
             let _ = writeln!(out, "Status: shared");
@@ -1057,14 +1057,14 @@ pub(crate) fn run_handover(args: &[String]) -> CliResult<()> {
             };
             log_event_best_effort(
                 &event_log,
-                EventEntry {
-                    timestamp_unix: current_unix_secs(),
+                EventEntry::new(
+                    current_unix_secs(),
                     kind,
-                    note_id: Some(item.id.clone()),
-                    agent: None,
-                    event: Some("handover".to_owned()),
-                    detail: format!("handover {}", report.action),
-                },
+                    Some(item.id.clone()),
+                    None,
+                    Some("handover".to_owned()),
+                    format!("handover {}", report.action),
+                ),
             );
         }
     }

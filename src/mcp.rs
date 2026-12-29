@@ -952,14 +952,14 @@ fn call_show(args: &Map<String, Value>, config: &McpConfig) -> Result<ToolReply,
         OutputFormat::Json => "json",
     };
     let event_log = EventLog::new(state_dir.join("events.jsonl"));
-    let _ = event_log.append(EventEntry {
-        timestamp_unix: current_unix_secs(),
-        kind: EventKind::ManualShow,
-        note_id: Some(note.header.id.as_str().to_owned()),
-        agent: None,
-        event: Some("mcp:show".to_owned()),
-        detail: format!("verdict={} format={format_name}", outcome.verdict.as_str()),
-    });
+    let _ = event_log.append(EventEntry::new(
+        current_unix_secs(),
+        EventKind::ManualShow,
+        Some(note.header.id.as_str().to_owned()),
+        None,
+        Some("mcp:show".to_owned()),
+        format!("verdict={} format={format_name}", outcome.verdict.as_str()),
+    ));
     Ok(reply)
 }
 
@@ -1602,14 +1602,14 @@ fn call_keep(args: &Map<String, Value>, config: &McpConfig) -> Result<ToolReply,
         other => other.to_string(),
     })?;
 
-    let _ = event_log.append(EventEntry {
-        timestamp_unix: current_unix_secs(),
-        kind: EventKind::Saved,
-        note_id: Some(id.as_str().to_owned()),
-        agent: None,
-        event: Some("mcp:keep".to_owned()),
-        detail: format!("saved {} note", input.label.as_str()),
-    });
+    let _ = event_log.append(EventEntry::new(
+        current_unix_secs(),
+        EventKind::Saved,
+        Some(id.as_str().to_owned()),
+        None,
+        Some("mcp:keep".to_owned()),
+        format!("saved {} note", input.label.as_str()),
+    ));
 
     Ok(ToolReply::Text(format!(
         "Saved note {} (label={}, sharing=private).",
@@ -1664,27 +1664,27 @@ fn call_mark_status(
         store
             .withdraw_note_layered(&id, reason, &extra_dirs)
             .map_err(|err| err.to_string())?;
-        let _ = event_log.append(EventEntry {
-            timestamp_unix: current_unix_secs(),
-            kind: EventKind::Withdrawn,
-            note_id: Some(id.as_str().to_owned()),
-            agent: None,
-            event: Some(event_name.to_owned()),
-            detail: format!("withdrew note {}", id.as_str()),
-        });
+        let _ = event_log.append(EventEntry::new(
+            current_unix_secs(),
+            EventKind::Withdrawn,
+            Some(id.as_str().to_owned()),
+            None,
+            Some(event_name.to_owned()),
+            format!("withdrew note {}", id.as_str()),
+        ));
         Ok(ToolReply::Text(format!("Withdrew note {}.", id.as_str())))
     } else {
         store
             .mark_wrong_layered(&id, reason, &extra_dirs)
             .map_err(|err| err.to_string())?;
-        let _ = event_log.append(EventEntry {
-            timestamp_unix: current_unix_secs(),
-            kind: EventKind::Wrong,
-            note_id: Some(id.as_str().to_owned()),
-            agent: None,
-            event: Some(event_name.to_owned()),
-            detail: format!("marked note {} as wrong", id.as_str()),
-        });
+        let _ = event_log.append(EventEntry::new(
+            current_unix_secs(),
+            EventKind::Wrong,
+            Some(id.as_str().to_owned()),
+            None,
+            Some(event_name.to_owned()),
+            format!("marked note {} as wrong", id.as_str()),
+        ));
         Ok(ToolReply::Text(format!(
             "Marked note {} as wrong.",
             id.as_str()
@@ -2137,14 +2137,14 @@ fn enforce_findings_policy(
         .collect();
     if !secrets.is_empty() {
         let summary = format_findings_summary(&secrets);
-        let _ = event_log.append(EventEntry {
-            timestamp_unix: current_unix_secs(),
-            kind: EventKind::Skipped,
-            note_id: note_id.map(str::to_owned),
-            agent: None,
-            event: Some(event_name.to_owned()),
-            detail: format!("blocked secret: {summary}"),
-        });
+        let _ = event_log.append(EventEntry::new(
+            current_unix_secs(),
+            EventKind::Skipped,
+            note_id.map(str::to_owned),
+            None,
+            Some(event_name.to_owned()),
+            format!("blocked secret: {summary}"),
+        ));
         return Err(format!("{refusal}; secret detected: {summary}"));
     }
     if !allow_personal {
@@ -2154,14 +2154,14 @@ fn enforce_findings_policy(
             .collect();
         if !personal.is_empty() {
             let summary = format_findings_summary(&personal);
-            let _ = event_log.append(EventEntry {
-                timestamp_unix: current_unix_secs(),
-                kind: EventKind::Skipped,
-                note_id: note_id.map(str::to_owned),
-                agent: None,
-                event: Some(event_name.to_owned()),
-                detail: format!("blocked personal detail: {summary}"),
-            });
+            let _ = event_log.append(EventEntry::new(
+                current_unix_secs(),
+                EventKind::Skipped,
+                note_id.map(str::to_owned),
+                None,
+                Some(event_name.to_owned()),
+                format!("blocked personal detail: {summary}"),
+            ));
             return Err(format!(
                 "{refusal} (pass allow_personal: true for private notes); personal detail detected: {summary}"
             ));

@@ -891,14 +891,14 @@ fn event_log_bounds_at_200_sanitizes_detail_and_summarizes() -> Result<(), Box<d
     assert_eq!(empty_summary.total, 0);
     assert!(!empty_summary.recent_hook_without_save);
 
-    log.append(EventEntry {
-        timestamp_unix: 100,
-        kind: EventKind::HookSeen,
-        note_id: None,
-        agent: Some("agent-a".to_owned()),
-        event: Some("PreToolUse".to_owned()),
-        detail: format!("line1\n\x1b[31m{}", "X".repeat(250)),
-    })?;
+    log.append(EventEntry::new(
+        100,
+        EventKind::HookSeen,
+        None,
+        Some("agent-a".to_owned()),
+        Some("PreToolUse".to_owned()),
+        format!("line1\n\x1b[31m{}", "X".repeat(250)),
+    ))?;
     let first_entries = log.read_all()?;
     assert_eq!(first_entries.len(), 1);
     assert!(!first_entries[0].detail.contains('\n'));
@@ -921,14 +921,14 @@ fn event_log_bounds_at_200_sanitizes_detail_and_summarizes() -> Result<(), Box<d
             5 => EventKind::Wrong,
             _ => EventKind::Withdrawn,
         };
-        log.append(EventEntry {
-            timestamp_unix: 100 + idx,
+        log.append(EventEntry::new(
+            100 + idx,
             kind,
-            note_id: Some(format!("note-{idx}")),
-            agent: Some("agent-a".to_owned()),
-            event: Some("PostToolUse".to_owned()),
-            detail: format!("entry {idx}"),
-        })?;
+            Some(format!("note-{idx}")),
+            Some("agent-a".to_owned()),
+            Some("PostToolUse".to_owned()),
+            format!("entry {idx}"),
+        ))?;
     }
 
     let bounded = log.read_all()?;
@@ -1110,14 +1110,14 @@ fn project_lock_blocks_concurrent_acquire_and_recovers_stale_lock() -> Result<()
 
     // EventLog::append_unlocked succeeds while holding the lock without deadlocking.
     let log = EventLog::new(state_dir.join("events.jsonl"));
-    log.append_unlocked(EventEntry {
-        timestamp_unix: 1,
-        kind: EventKind::Saved,
-        note_id: Some("n1".to_owned()),
-        agent: None,
-        event: Some("test".to_owned()),
-        detail: "unlocked append while lock held".to_owned(),
-    })?;
+    log.append_unlocked(EventEntry::new(
+        1,
+        EventKind::Saved,
+        Some("n1".to_owned()),
+        None,
+        Some("test".to_owned()),
+        "unlocked append while lock held".to_owned(),
+    ))?;
     assert_eq!(log.read_all()?.len(), 1);
 
     // Concurrent waiter blocks until the first lock is dropped, then acquires.
@@ -1146,22 +1146,22 @@ fn project_lock_blocks_concurrent_acquire_and_recovers_stale_lock() -> Result<()
     // Dropping the guard releases the OS lock immediately even with zero timeout.
     let reacquired = ProjectLock::acquire(&state_dir, Duration::ZERO)?;
     log.append_batch_unlocked(&[
-        EventEntry {
-            timestamp_unix: 2,
-            kind: EventKind::HookSeen,
-            note_id: None,
-            agent: None,
-            event: Some("PreToolUse".to_owned()),
-            detail: "batched 1".to_owned(),
-        },
-        EventEntry {
-            timestamp_unix: 3,
-            kind: EventKind::Silent,
-            note_id: None,
-            agent: None,
-            event: Some("PreToolUse".to_owned()),
-            detail: "batched 2".to_owned(),
-        },
+        EventEntry::new(
+            2,
+            EventKind::HookSeen,
+            None,
+            None,
+            Some("PreToolUse".to_owned()),
+            "batched 1".to_owned(),
+        ),
+        EventEntry::new(
+            3,
+            EventKind::Silent,
+            None,
+            None,
+            Some("PreToolUse".to_owned()),
+            "batched 2".to_owned(),
+        ),
     ])?;
     assert_eq!(log.read_all()?.len(), 3);
     drop(reacquired);
@@ -1416,22 +1416,22 @@ fn event_log_skips_corrupt_lines_counts_them_and_continues_appending() -> Result
     let log_path = dir.path().join("state/events.jsonl");
     fs::create_dir_all(dir.path().join("state"))?;
 
-    let valid_1 = serde_json::to_string(&EventEntry {
-        timestamp_unix: 10,
-        kind: EventKind::HookSeen,
-        note_id: None,
-        agent: Some("claude".to_owned()),
-        event: Some("PreToolUse".to_owned()),
-        detail: "first valid".to_owned(),
-    })?;
-    let valid_2 = serde_json::to_string(&EventEntry {
-        timestamp_unix: 20,
-        kind: EventKind::Shown,
-        note_id: Some("note-1".to_owned()),
-        agent: Some("claude".to_owned()),
-        event: Some("PreToolUse".to_owned()),
-        detail: "second valid".to_owned(),
-    })?;
+    let valid_1 = serde_json::to_string(&EventEntry::new(
+        10,
+        EventKind::HookSeen,
+        None,
+        Some("claude".to_owned()),
+        Some("PreToolUse".to_owned()),
+        "first valid".to_owned(),
+    ))?;
+    let valid_2 = serde_json::to_string(&EventEntry::new(
+        20,
+        EventKind::Shown,
+        Some("note-1".to_owned()),
+        Some("claude".to_owned()),
+        Some("PreToolUse".to_owned()),
+        "second valid".to_owned(),
+    ))?;
 
     let mut raw = Vec::new();
     raw.extend_from_slice(valid_1.as_bytes());
@@ -1454,14 +1454,14 @@ fn event_log_skips_corrupt_lines_counts_them_and_continues_appending() -> Result
     assert_eq!(summary.corrupt_lines, 2);
     assert!(summary.recent_hook_without_save);
 
-    log.append(EventEntry {
-        timestamp_unix: 30,
-        kind: EventKind::Saved,
-        note_id: Some("note-2".to_owned()),
-        agent: None,
-        event: Some("keep".to_owned()),
-        detail: "recovered append".to_owned(),
-    })?;
+    log.append(EventEntry::new(
+        30,
+        EventKind::Saved,
+        Some("note-2".to_owned()),
+        None,
+        Some("keep".to_owned()),
+        "recovered append".to_owned(),
+    ))?;
 
     let after = log.read_all()?;
     assert_eq!(after.len(), 3);
@@ -1482,18 +1482,18 @@ fn mk_event(
     note_id: Option<&str>,
     detail: &str,
 ) -> EventEntry {
-    EventEntry {
-        timestamp_unix: ts,
+    EventEntry::new(
+        ts,
         kind,
-        note_id: note_id.map(str::to_owned),
-        agent: agent.map(str::to_owned),
-        event: Some(if matches!(kind, EventKind::ManualShow) {
+        note_id.map(str::to_owned),
+        agent.map(str::to_owned),
+        Some(if matches!(kind, EventKind::ManualShow) {
             "cli:show".to_owned()
         } else {
             "PreToolUse".to_owned()
         }),
-        detail: detail.to_owned(),
-    }
+        detail.to_owned(),
+    )
 }
 
 #[test]
@@ -1939,14 +1939,14 @@ fn corrupt_events_are_quarantined_and_preserved_on_append() -> Result<(), Box<dy
     let log_path = tmp.path().join("state/events.jsonl");
     write_file(&log_path, "{broken json line\n")?;
     let log = EventLog::new(log_path);
-    log.append(EventEntry {
-        timestamp_unix: 100,
-        kind: EventKind::Saved,
-        note_id: None,
-        agent: None,
-        event: None,
-        detail: "ok".to_owned(),
-    })?;
+    log.append(EventEntry::new(
+        100,
+        EventKind::Saved,
+        None,
+        None,
+        None,
+        "ok".to_owned(),
+    ))?;
     let corrupt_backup = tmp.path().join("state/events.jsonl.corrupt");
     assert_eq!(fs::read_to_string(&corrupt_backup)?, "{broken json line\n");
     assert_eq!(log.summarize()?.corrupt_lines, 0);

@@ -1311,6 +1311,54 @@ pub struct ExactMatchQuery {
     pub include_handoff: bool,
 }
 
+/// Categorical origin of an exact pin, trigger, or error match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExactMatchHit<'a> {
+    Path(&'a str),
+    Url(&'a str),
+    PromptPath,
+    PromptText,
+    ShellCommand,
+    ShellError,
+    BranchHandoff,
+}
+
+struct NormalizedExactQuery<'a> {
+    paths: Vec<String>,
+    urls: Vec<&'a str>,
+    errors: Vec<&'a str>,
+    prompt_raw: Option<&'a str>,
+    prompt_lower: Option<String>,
+}
+
+impl<'a> NormalizedExactQuery<'a> {
+    fn from_query(query: &'a ExactMatchQuery) -> Self {
+        let prompt_raw = query.prompt_text.as_deref();
+        Self {
+            paths: query
+                .paths
+                .iter()
+                .map(|p| normalize_rel_path(p))
+                .filter(|p| !p.is_empty())
+                .collect(),
+            urls: query
+                .urls
+                .iter()
+                .map(|u| normalize_url(u))
+                .filter(|u| !u.is_empty())
+                .collect(),
+            errors: query
+                .errors
+                .iter()
+                .map(|e| e.trim())
+                .filter(|e| !e.is_empty())
+                .collect(),
+            prompt_raw,
+            prompt_lower: prompt_raw.map(str::to_lowercase),
+        }
+    }
+}
+
 /// Return all non-withdrawn notes matching `query` strictly on exact
 /// pin/trigger/error rules.
 ///
@@ -1319,40 +1367,10 @@ pub struct ExactMatchQuery {
 /// and ascending `id`.
 #[must_use]
 pub fn match_notes_exact_all<'a>(notes: &'a [Note], query: &ExactMatchQuery) -> Vec<&'a Note> {
-    let norm_paths: Vec<String> = query
-        .paths
-        .iter()
-        .map(|p| normalize_rel_path(p))
-        .filter(|p| !p.is_empty())
-        .collect();
-    let norm_urls: Vec<&str> = query
-        .urls
-        .iter()
-        .map(|u| normalize_url(u))
-        .filter(|u| !u.is_empty())
-        .collect();
-    let norm_errors: Vec<&str> = query
-        .errors
-        .iter()
-        .map(|e| e.trim())
-        .filter(|e| !e.is_empty())
-        .collect();
-    let prompt_raw = query.prompt_text.as_deref();
-    let prompt_lower = prompt_raw.map(str::to_lowercase);
-
+    let norm = NormalizedExactQuery::from_query(query);
     let mut matched: Vec<&'a Note> = notes
         .iter()
-        .filter(|note| {
-            note_matches_exact(
-                note,
-                query,
-                &norm_paths,
-                &norm_urls,
-                &norm_errors,
-                prompt_raw,
-                prompt_lower.as_deref(),
-            )
-        })
+        .filter(|note| visit_exact_match_hits_with_norm(note, query, &norm, |_| true))
         .collect();
 
     matched.sort_by(|a, b| {
@@ -1362,6 +1380,19 @@ pub fn match_notes_exact_all<'a>(notes: &'a [Note], query: &ExactMatchQuery) -> 
             .then_with(|| a.header.id.as_str().cmp(b.header.id.as_str()))
     });
     matched
+}
+
+/// Visit every exact pin, trigger, or error hit between `note` and `query`.
+///
+/// Stops early as soon as `on_hit` returns `true`. Returns `true` if at least
+/// one hit occurred.
+pub(crate) fn visit_note_match_hits(
+    note: &Note,
+    query: &ExactMatchQuery,
+    on_hit: impl FnMut(ExactMatchHit<'_>) -> bool,
+) -> bool {
+    let norm = NormalizedExactQuery::from_query(query);
+    visit_exact_match_hits_with_norm(note, query, &norm, on_hit)
 }
 
 /// Return notes matching `query` strictly on exact pin/trigger/error rules,
@@ -1395,14 +1426,11 @@ const fn label_priority(label: Label) -> u8 {
     }
 }
 
-fn note_matches_exact(
+fn visit_exact_match_hits_with_norm(
     note: &Note,
     query: &ExactMatchQuery,
-    norm_paths: &[String],
-    norm_urls: &[&str],
-    norm_errors: &[&str],
-    prompt_raw: Option<&str>,
-    prompt_lower: Option<&str>,
+    norm: &NormalizedExactQuery<'_>,
+    mut on_hit: impl FnMut(ExactMatchHit<'_>) -> bool,
 ) -> bool {
     if note.header.status == Status::Withdrawn {
         return false;
@@ -1411,53 +1439,68 @@ fn note_matches_exact(
         return false;
     }
 
+    let mut matched = false;
+    let mut record = |hit: ExactMatchHit<'_>| -> bool {
+        matched = true;
+        on_hit(hit)
+    };
+
     if note.header.label == Label::How {
-        if let Some(prompt_lc) = prompt_lower {
-            for phrase in &note.header.trigger_phrases {
+        if let Some(prompt_lc) = norm.prompt_lower.as_deref() {
+            if note.header.trigger_phrases.iter().any(|phrase| {
                 let phrase_lc = phrase.trim().to_lowercase();
-                if !phrase_lc.is_empty() && contains_word_bounded(prompt_lc, &phrase_lc) {
-                    return true;
-                }
+                !phrase_lc.is_empty() && contains_word_bounded(prompt_lc, &phrase_lc)
+            }) && record(ExactMatchHit::PromptText)
+            {
+                return true;
             }
         }
     }
 
-    if !norm_errors.is_empty()
+    if !norm.errors.is_empty()
         && note.header.sources.iter().any(|src| {
             let loc = src.location.trim();
             if src.kind == SourceKind::Command {
-                error_matches_pin(norm_errors, loc)
+                error_matches_pin(&norm.errors, loc)
             } else {
-                norm_errors.contains(&loc)
+                norm.errors.contains(&loc)
             }
         })
+        && record(ExactMatchHit::ShellError)
     {
         return true;
     }
 
     for pin in &note.header.pinned_to {
-        let hit = match pin.kind {
-            PinKind::File => match_file_pin(&pin.value, norm_paths, prompt_raw),
-            PinKind::Folder => match_folder_pin(&pin.value, norm_paths),
-            PinKind::Glob => match_glob_pin(&pin.value, norm_paths),
+        let stop = match pin.kind {
+            PinKind::File => visit_file_pin_hits(&pin.value, norm, &mut record),
+            PinKind::Folder => visit_folder_pin_hits(&pin.value, &norm.paths, &mut record),
+            PinKind::Glob => visit_glob_pin_hits(&pin.value, &norm.paths, &mut record),
             PinKind::Document => {
-                match_url_pin(&pin.value, norm_urls, prompt_raw)
-                    || match_file_pin(&pin.value, norm_paths, prompt_raw)
+                visit_url_pin_hits(&pin.value, norm, &mut record)
+                    || visit_file_pin_hits(&pin.value, norm, &mut record)
             }
-            PinKind::WebPage => match_url_pin(&pin.value, norm_urls, prompt_raw),
-            PinKind::Command => match_command_pin(&pin.value, &query.commands, norm_errors),
-            PinKind::Workflow => match_workflow_pin(&pin.value, &query.commands, norm_errors),
-            PinKind::Branch => match_branch_pin(&pin.value, note.header.label, query),
+            PinKind::WebPage => visit_url_pin_hits(&pin.value, norm, &mut record),
+            PinKind::Command => {
+                visit_command_pin_hits(&pin.value, &query.commands, &norm.errors, &mut record)
+            }
+            PinKind::Workflow => {
+                visit_workflow_pin_hits(&pin.value, &query.commands, &norm.errors, &mut record)
+            }
+            PinKind::Branch => {
+                match_branch_pin(&pin.value, note.header.label, query)
+                    && record(ExactMatchHit::BranchHandoff)
+            }
         };
-        if hit {
+        if stop {
             return true;
         }
     }
 
-    false
+    matched
 }
 
-fn normalize_rel_path(raw: &str) -> String {
+pub(crate) fn normalize_rel_path(raw: &str) -> String {
     let mut s = raw.trim();
     while let Some(rest) = s.strip_prefix("./") {
         s = rest;
@@ -1473,21 +1516,33 @@ fn normalize_folder_path(raw: &str) -> String {
     s.trim_end_matches('/').to_owned()
 }
 
-fn normalize_url(raw: &str) -> &str {
+pub(crate) fn normalize_url(raw: &str) -> &str {
     raw.trim().trim_end_matches('/')
 }
 
-fn match_file_pin(pin_value: &str, norm_paths: &[String], prompt_raw: Option<&str>) -> bool {
+fn visit_file_pin_hits<'a>(
+    pin_value: &str,
+    norm: &'a NormalizedExactQuery<'_>,
+    record: &mut impl FnMut(ExactMatchHit<'a>) -> bool,
+) -> bool {
     let pin_path = normalize_rel_path(pin_value);
     if pin_path.is_empty() {
         return false;
     }
-    if norm_paths.iter().any(|p| p == &pin_path) {
-        return true;
+    let mut matched_path = false;
+    for path in &norm.paths {
+        if path == &pin_path {
+            matched_path = true;
+            if record(ExactMatchHit::Path(path.as_str())) {
+                return true;
+            }
+        }
     }
-    if let Some(prompt) = prompt_raw {
-        if contains_path_bounded(prompt, &pin_path) {
-            return true;
+    if !matched_path {
+        if let Some(prompt) = norm.prompt_raw {
+            if contains_path_bounded(prompt, &pin_path) {
+                return record(ExactMatchHit::PromptPath);
+            }
         }
     }
     false
@@ -1495,52 +1550,83 @@ fn match_file_pin(pin_value: &str, norm_paths: &[String], prompt_raw: Option<&st
 
 const MAX_GLOB_PATHS_CHECKED: usize = 512;
 
-fn match_glob_pin(pin_value: &str, norm_paths: &[String]) -> bool {
+fn visit_glob_pin_hits<'a>(
+    pin_value: &str,
+    norm_paths: &'a [String],
+    record: &mut impl FnMut(ExactMatchHit<'a>) -> bool,
+) -> bool {
     let Ok(glob) = validate_bounded_pin_glob(pin_value) else {
         return false;
     };
-    norm_paths
-        .iter()
-        .take(MAX_GLOB_PATHS_CHECKED)
-        .any(|path| bounded_glob_matches(&glob, path))
-}
-
-fn match_folder_pin(pin_value: &str, norm_paths: &[String]) -> bool {
-    let folder = normalize_folder_path(pin_value);
-    if folder.is_empty() {
-        return false;
-    }
-    norm_paths.iter().any(|path| {
-        let trimmed = path.trim_end_matches('/');
-        trimmed == folder
-            || trimmed
-                .strip_prefix(&folder)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
-}
-
-fn match_url_pin(pin_value: &str, norm_urls: &[&str], prompt_raw: Option<&str>) -> bool {
-    let pin_url = normalize_url(pin_value);
-    if pin_url.is_empty() {
-        return false;
-    }
-    if norm_urls.contains(&pin_url) {
-        return true;
-    }
-    if let Some(prompt) = prompt_raw {
-        if contains_url_bounded(prompt, pin_url) {
+    for path in norm_paths.iter().take(MAX_GLOB_PATHS_CHECKED) {
+        if bounded_glob_matches(&glob, path) && record(ExactMatchHit::Path(path.as_str())) {
             return true;
         }
     }
     false
 }
 
-fn match_command_pin(pin_value: &str, commands: &[String], norm_errors: &[&str]) -> bool {
+fn visit_folder_pin_hits<'a>(
+    pin_value: &str,
+    norm_paths: &'a [String],
+    record: &mut impl FnMut(ExactMatchHit<'a>) -> bool,
+) -> bool {
+    let folder = normalize_folder_path(pin_value);
+    if folder.is_empty() {
+        return false;
+    }
+    for path in norm_paths {
+        let trimmed = path.trim_end_matches('/');
+        let matches = trimmed == folder
+            || trimmed
+                .strip_prefix(&folder)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matches && record(ExactMatchHit::Path(path.as_str())) {
+            return true;
+        }
+    }
+    false
+}
+
+fn visit_url_pin_hits<'a>(
+    pin_value: &str,
+    norm: &'a NormalizedExactQuery<'_>,
+    record: &mut impl FnMut(ExactMatchHit<'a>) -> bool,
+) -> bool {
+    let pin_url = normalize_url(pin_value);
+    if pin_url.is_empty() {
+        return false;
+    }
+    let mut matched_url = false;
+    for &url in &norm.urls {
+        if url == pin_url {
+            matched_url = true;
+            if record(ExactMatchHit::Url(url)) {
+                return true;
+            }
+        }
+    }
+    if !matched_url {
+        if let Some(prompt) = norm.prompt_raw {
+            if contains_url_bounded(prompt, pin_url) {
+                return record(ExactMatchHit::PromptText);
+            }
+        }
+    }
+    false
+}
+
+fn visit_command_pin_hits<'a>(
+    pin_value: &str,
+    commands: &[String],
+    norm_errors: &[&str],
+    record: &mut impl FnMut(ExactMatchHit<'a>) -> bool,
+) -> bool {
     let pin_trimmed = pin_value.trim();
     if pin_trimmed.is_empty() {
         return false;
     }
-    if error_matches_pin(norm_errors, pin_trimmed) {
+    if error_matches_pin(norm_errors, pin_trimmed) && record(ExactMatchHit::ShellError) {
         return true;
     }
     let pin_tokens: Vec<&str> = pin_trimmed.split_whitespace().collect();
@@ -1550,17 +1636,23 @@ fn match_command_pin(pin_value: &str, commands: &[String], norm_errors: &[&str])
     commands
         .iter()
         .any(|cmd| command_matches_pin(cmd, pin_trimmed, &pin_tokens))
+        && record(ExactMatchHit::ShellCommand)
 }
 
-fn match_workflow_pin(pin_value: &str, commands: &[String], norm_errors: &[&str]) -> bool {
+fn visit_workflow_pin_hits<'a>(
+    pin_value: &str,
+    commands: &[String],
+    norm_errors: &[&str],
+    record: &mut impl FnMut(ExactMatchHit<'a>) -> bool,
+) -> bool {
     let pin_trimmed = pin_value.trim();
     if pin_trimmed.is_empty() {
         return false;
     }
-    if error_matches_pin(norm_errors, pin_trimmed) {
+    if error_matches_pin(norm_errors, pin_trimmed) && record(ExactMatchHit::ShellError) {
         return true;
     }
-    commands.iter().any(|cmd| cmd.trim() == pin_trimmed)
+    commands.iter().any(|cmd| cmd.trim() == pin_trimmed) && record(ExactMatchHit::ShellCommand)
 }
 
 fn error_matches_pin(norm_errors: &[&str], pin_trimmed: &str) -> bool {
@@ -2100,6 +2192,17 @@ impl DeliveryState {
         }
     }
 
+    /// Return `true` if an unranged full read of `rel_path` has already been
+    /// held once for `(session_id, agent_key)`.
+    #[must_use]
+    pub fn was_held_once(&self, session_id: &str, agent_key: &str, rel_path: &str) -> bool {
+        let norm = normalize_rel_path(rel_path);
+        let key = delivery_key(session_id, agent_key);
+        self.sessions
+            .get(&key)
+            .is_some_and(|record| record.held_full_reads.contains(&norm))
+    }
+
     /// Check whether an unranged full read of `rel_path` should be held once
     /// for `(session_id, agent_key)`.
     ///
@@ -2212,6 +2315,100 @@ pub enum EventKind {
     HookSeen,
 }
 
+/// Closed categorical classification of the tool or lifecycle event that triggered a hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolClass {
+    Prompt,
+    FileRead,
+    FileEdit,
+    Search,
+    Shell,
+    ShellListing,
+    WebFetch,
+    WebSearch,
+    Mcp,
+    Other,
+}
+
+impl ToolClass {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::FileRead => "file_read",
+            Self::FileEdit => "file_edit",
+            Self::Search => "search",
+            Self::Shell => "shell",
+            Self::ShellListing => "shell_listing",
+            Self::WebFetch => "web_fetch",
+            Self::WebSearch => "web_search",
+            Self::Mcp => "mcp",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Closed categorical provenance indicating which input channel matched a surfaced note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchSource {
+    ToolArgs,
+    ChangedFiles,
+    ShellCommand,
+    ShellOutput,
+    PromptPath,
+    PromptText,
+    BranchHandoff,
+    HoldOnceMap,
+    Multiple,
+}
+
+impl MatchSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolArgs => "tool_args",
+            Self::ChangedFiles => "changed_files",
+            Self::ShellCommand => "shell_command",
+            Self::ShellOutput => "shell_output",
+            Self::PromptPath => "prompt_path",
+            Self::PromptText => "prompt_text",
+            Self::BranchHandoff => "branch_handoff",
+            Self::HoldOnceMap => "hold_once_map",
+            Self::Multiple => "multiple",
+        }
+    }
+}
+
+/// Closed categorical reason why `PreToolUse` `hold_once` did not hold an unranged local read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldSkipReason {
+    NoSessionId,
+    NotLargeFile,
+    NoMapNotes,
+    AlreadyHeld,
+    AlreadyShown,
+    NoValidBody,
+    SaveFailed,
+}
+
+impl HoldSkipReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSessionId => "no_session_id",
+            Self::NotLargeFile => "not_large_file",
+            Self::NoMapNotes => "no_map_notes",
+            Self::AlreadyHeld => "already_held",
+            Self::AlreadyShown => "already_shown",
+            Self::NoValidBody => "no_valid_body",
+            Self::SaveFailed => "save_failed",
+        }
+    }
+}
+
 /// Single JSONL entry stored in `<state_dir>/events.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventEntry {
@@ -2224,6 +2421,37 @@ pub struct EventEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_class: Option<ToolClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_source: Option<MatchSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_skip_reason: Option<HoldSkipReason>,
+}
+
+impl EventEntry {
+    /// Construct an [`EventEntry`] without optional hook observability metadata.
+    #[must_use]
+    pub fn new(
+        timestamp_unix: u64,
+        kind: EventKind,
+        note_id: Option<String>,
+        agent: Option<String>,
+        event: Option<String>,
+        detail: String,
+    ) -> Self {
+        Self {
+            timestamp_unix,
+            kind,
+            note_id,
+            agent,
+            event,
+            detail,
+            tool_class: None,
+            match_source: None,
+            hold_skip_reason: None,
+        }
+    }
 }
 
 /// Aggregate counts derived from an [`EventLog`].
@@ -2245,6 +2473,12 @@ pub struct EventSummary {
     pub silent: usize,
     #[serde(default)]
     pub silent_reasons: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_tool_class: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_match_source: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hold_skip_reasons: BTreeMap<String, usize>,
     pub error: usize,
     pub wrong: usize,
     pub withdrawn: usize,
@@ -2481,6 +2715,12 @@ fn summarize_entries(entries: &[EventEntry], corrupt_lines: usize) -> EventSumma
             EventKind::Skipped => summary.skipped += 1,
             EventKind::Shown => {
                 summary.shown += 1;
+                if let Some(source) = entry.match_source {
+                    *summary
+                        .by_match_source
+                        .entry(source.as_str().to_owned())
+                        .or_insert(0) += 1;
+                }
                 if is_codex_pointer_delivery(entry) {
                     summary.pointers_emitted += 1;
                     match entry.note_id.as_deref() {
@@ -2513,7 +2753,21 @@ fn summarize_entries(entries: &[EventEntry], corrupt_lines: usize) -> EventSumma
             EventKind::Error => summary.error += 1,
             EventKind::Wrong => summary.wrong += 1,
             EventKind::Withdrawn => summary.withdrawn += 1,
-            EventKind::HookSeen => summary.hook_seen += 1,
+            EventKind::HookSeen => {
+                summary.hook_seen += 1;
+                if let Some(tool_class) = entry.tool_class {
+                    *summary
+                        .by_tool_class
+                        .entry(tool_class.as_str().to_owned())
+                        .or_insert(0) += 1;
+                }
+                if let Some(reason) = entry.hold_skip_reason {
+                    *summary
+                        .hold_skip_reasons
+                        .entry(reason.as_str().to_owned())
+                        .or_insert(0) += 1;
+                }
+            }
         }
     }
     summary.pointers_without_show = pending_pointers
@@ -2541,4 +2795,116 @@ fn read_state_bounded(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
         });
     }
     Ok(Some(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observability_enums_round_trip_and_as_str_match_serde(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (variant, expected) in [
+            (ToolClass::Prompt, "prompt"),
+            (ToolClass::FileRead, "file_read"),
+            (ToolClass::FileEdit, "file_edit"),
+            (ToolClass::Search, "search"),
+            (ToolClass::Shell, "shell"),
+            (ToolClass::ShellListing, "shell_listing"),
+            (ToolClass::WebFetch, "web_fetch"),
+            (ToolClass::WebSearch, "web_search"),
+            (ToolClass::Mcp, "mcp"),
+            (ToolClass::Other, "other"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            let encoded = serde_json::to_string(&variant)?;
+            assert_eq!(encoded, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<ToolClass>(&encoded)?, variant);
+        }
+
+        for (variant, expected) in [
+            (MatchSource::ToolArgs, "tool_args"),
+            (MatchSource::ChangedFiles, "changed_files"),
+            (MatchSource::ShellCommand, "shell_command"),
+            (MatchSource::ShellOutput, "shell_output"),
+            (MatchSource::PromptPath, "prompt_path"),
+            (MatchSource::PromptText, "prompt_text"),
+            (MatchSource::BranchHandoff, "branch_handoff"),
+            (MatchSource::HoldOnceMap, "hold_once_map"),
+            (MatchSource::Multiple, "multiple"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            let encoded = serde_json::to_string(&variant)?;
+            assert_eq!(encoded, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<MatchSource>(&encoded)?, variant);
+        }
+
+        for (variant, expected) in [
+            (HoldSkipReason::NoSessionId, "no_session_id"),
+            (HoldSkipReason::NotLargeFile, "not_large_file"),
+            (HoldSkipReason::NoMapNotes, "no_map_notes"),
+            (HoldSkipReason::AlreadyHeld, "already_held"),
+            (HoldSkipReason::AlreadyShown, "already_shown"),
+            (HoldSkipReason::NoValidBody, "no_valid_body"),
+            (HoldSkipReason::SaveFailed, "save_failed"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            let encoded = serde_json::to_string(&variant)?;
+            assert_eq!(encoded, format!("\"{expected}\""));
+            assert_eq!(serde_json::from_str::<HoldSkipReason>(&encoded)?, variant);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_state_was_held_once_normalizes_and_persists_across_reset() {
+        let mut state = DeliveryState::default();
+        assert!(!state.was_held_once("s1", "root", "src/lib.rs"));
+        assert!(state.check_and_mark_hold_once("s1", "root", "./src/lib.rs"));
+        assert!(state.was_held_once("s1", "root", "src/lib.rs"));
+        assert!(state.was_held_once("s1", "root", "./src/lib.rs"));
+        assert!(!state.was_held_once("s1", "helper", "src/lib.rs"));
+        assert!(!state.was_held_once("s2", "root", "src/lib.rs"));
+        state.reset_session("s1");
+        assert!(state.was_held_once("s1", "root", "src/lib.rs"));
+    }
+
+    #[test]
+    fn event_log_legacy_compat_unknown_enums_and_strict_aggregation(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let log_path = tmp.path().join("events.jsonl");
+        let lines = [
+            r#"{"timestamp_unix":1,"kind":"hook_seen","agent":"claude","event":"PreToolUse","detail":"legacy"}"#,
+            r#"{"timestamp_unix":2,"kind":"hook_seen","agent":"claude","event":"PreToolUse","detail":"bad tc","tool_class":"arbitrary_raw_text"}"#,
+            r#"{"timestamp_unix":3,"kind":"shown","agent":"claude","event":"PreToolUse","detail":"bad ms","match_source":"raw_prompt"}"#,
+            r#"{"timestamp_unix":4,"kind":"hook_seen","agent":"claude","event":"PreToolUse","detail":"bad hsr","hold_skip_reason":"raw_path"}"#,
+            r#"{"timestamp_unix":5,"kind":"hook_seen","agent":"claude","event":"PreToolUse","detail":"ok","tool_class":"file_read","hold_skip_reason":"already_held"}"#,
+            r#"{"timestamp_unix":6,"kind":"silent","agent":"claude","event":"PreToolUse","detail":"no unshown matching notes","tool_class":"file_read","hold_skip_reason":"already_held"}"#,
+            r#"{"timestamp_unix":7,"kind":"shown","note_id":"n1","agent":"claude","event":"PreToolUse","detail":"verdict=valid delivery=full_body","tool_class":"file_read","match_source":"hold_once_map"}"#,
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n")))?;
+
+        let log = EventLog::new(log_path);
+        let (entries, summary) = log.read_all_with_summary()?;
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].tool_class, None);
+        assert_eq!(entries[0].match_source, None);
+        assert_eq!(entries[0].hold_skip_reason, None);
+        assert_eq!(summary.corrupt_lines, 3);
+        // Only HookSeen increments by_tool_class and hold_skip_reasons; only Shown increments by_match_source.
+        assert_eq!(
+            summary.by_tool_class,
+            BTreeMap::from([("file_read".to_owned(), 1)])
+        );
+        assert_eq!(
+            summary.hold_skip_reasons,
+            BTreeMap::from([("already_held".to_owned(), 1)])
+        );
+        assert_eq!(
+            summary.by_match_source,
+            BTreeMap::from([("hold_once_map".to_owned(), 1)])
+        );
+        Ok(())
+    }
 }

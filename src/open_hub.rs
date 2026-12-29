@@ -927,6 +927,8 @@ fn write_gaps_section(
     out.push_str("</dl>\n");
 
     write_hook_activity_table(out, events);
+    write_count_summary_html(out, "Tool classes", &summary.by_tool_class);
+    write_count_summary_html(out, "Hold-once skips", &summary.hold_skip_reasons);
 
     if summary.corrupt_lines > 0 {
         let _ = writeln!(
@@ -936,6 +938,22 @@ fn write_gaps_section(
         );
     }
     out.push_str("</section>\n");
+}
+
+fn write_count_summary_html(out: &mut String, label: &str, counts: &BTreeMap<String, usize>) {
+    if counts.is_empty() {
+        return;
+    }
+    let items: Vec<String> = counts
+        .iter()
+        .map(|(key, count)| format!("<code>{}</code>={count}", escape_html_single_line(key)))
+        .collect();
+    let _ = writeln!(
+        out,
+        "<p class=\"meta\">{}: {}</p>",
+        escape_html_single_line(label),
+        items.join(", ")
+    );
 }
 
 fn write_hook_activity_table(out: &mut String, events: &[EventEntry]) {

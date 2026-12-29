@@ -247,14 +247,14 @@ fn persist_keep_note(
 
     log_event_best_effort(
         event_log,
-        EventEntry {
-            timestamp_unix: current_unix_secs(),
-            kind: EventKind::Saved,
-            note_id: Some(note.header.id.as_str().to_owned()),
-            agent: None,
-            event: Some("keep".to_owned()),
-            detail: format!("saved {} note", note.header.label.as_str()),
-        },
+        EventEntry::new(
+            current_unix_secs(),
+            EventKind::Saved,
+            Some(note.header.id.as_str().to_owned()),
+            None,
+            Some("keep".to_owned()),
+            format!("saved {} note", note.header.label.as_str()),
+        ),
     );
 
     write_stdout(&format!(
@@ -753,14 +753,14 @@ fn enforce_findings_policy(
         let summary = format_findings_summary(&secret_findings);
         log_event_best_effort(
             event_log,
-            EventEntry {
-                timestamp_unix: current_unix_secs(),
-                kind: EventKind::Skipped,
-                note_id: note_id.map(str::to_owned),
-                agent: None,
-                event: Some("keep".to_owned()),
-                detail: format!("blocked secret: {summary}"),
-            },
+            EventEntry::new(
+                current_unix_secs(),
+                EventKind::Skipped,
+                note_id.map(str::to_owned),
+                None,
+                Some("keep".to_owned()),
+                format!("blocked secret: {summary}"),
+            ),
         );
         return Err(usage_err(format!(
             "refused to save note; secret detected: {summary}"
@@ -775,14 +775,14 @@ fn enforce_findings_policy(
             let summary = format_findings_summary(&personal_findings);
             log_event_best_effort(
                 event_log,
-                EventEntry {
-                    timestamp_unix: current_unix_secs(),
-                    kind: EventKind::Skipped,
-                    note_id: note_id.map(str::to_owned),
-                    agent: None,
-                    event: Some("keep".to_owned()),
-                    detail: format!("blocked personal detail: {summary}"),
-                },
+                EventEntry::new(
+                    current_unix_secs(),
+                    EventKind::Skipped,
+                    note_id.map(str::to_owned),
+                    None,
+                    Some("keep".to_owned()),
+                    format!("blocked personal detail: {summary}"),
+                ),
             );
             return Err(usage_err(format!(
                 "refused to save note (pass --allow-personal for private notes); personal detail detected: {summary}"
@@ -1152,14 +1152,14 @@ pub(crate) fn run_mark_status(args: &[String], withdraw: bool) -> CliResult<()> 
             .map_err(|e| store_err(&e))?;
         log_event_best_effort(
             &event_log,
-            EventEntry {
-                timestamp_unix: current_unix_secs(),
-                kind: EventKind::Withdrawn,
-                note_id: Some(id.as_str().to_owned()),
-                agent: None,
-                event: Some("withdraw".to_owned()),
-                detail: format!("withdrew note {}", id.as_str()),
-            },
+            EventEntry::new(
+                current_unix_secs(),
+                EventKind::Withdrawn,
+                Some(id.as_str().to_owned()),
+                None,
+                Some("withdraw".to_owned()),
+                format!("withdrew note {}", id.as_str()),
+            ),
         );
         write_stdout(&format!("Withdrew note {}.\n", id.as_str()))
     } else {
@@ -1168,14 +1168,14 @@ pub(crate) fn run_mark_status(args: &[String], withdraw: bool) -> CliResult<()> 
             .map_err(|e| store_err(&e))?;
         log_event_best_effort(
             &event_log,
-            EventEntry {
-                timestamp_unix: current_unix_secs(),
-                kind: EventKind::Wrong,
-                note_id: Some(id.as_str().to_owned()),
-                agent: None,
-                event: Some("wrong".to_owned()),
-                detail: format!("marked note {} as wrong", id.as_str()),
-            },
+            EventEntry::new(
+                current_unix_secs(),
+                EventKind::Wrong,
+                Some(id.as_str().to_owned()),
+                None,
+                Some("wrong".to_owned()),
+                format!("marked note {} as wrong", id.as_str()),
+            ),
         );
         write_stdout(&format!("Marked note {} as wrong.\n", id.as_str()))
     }

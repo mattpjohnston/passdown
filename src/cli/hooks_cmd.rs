@@ -7,11 +7,11 @@ use super::{
 use crate::print_subcommand_help;
 use passdown::hook_input::{parse_hook_json, HookInputError};
 use passdown::hooks::{
-    executable_exists, extract_targets, format_codex_pointer_with_bin_and_data_dir,
-    format_command_binary, format_context_injection, format_data_dir_arg, format_fail_open,
-    format_hold_once, is_cursor_env, is_cursor_payload, parse_hook_event,
-    setup_hooks_in_file_with_data_dir, AgentKind, ExtractedTargets, NormalizedHookEvent,
-    DEFAULT_HOOK_TIMEOUT_SECS,
+    classify_hook_tool, classify_note_match_source, executable_exists, extract_targets,
+    format_codex_pointer_with_bin_and_data_dir, format_command_binary, format_context_injection,
+    format_data_dir_arg, format_fail_open, format_hold_once, is_cursor_env, is_cursor_payload,
+    parse_hook_event, setup_hooks_in_file_with_data_dir, AgentKind, ExtractedTargets,
+    NormalizedHookEvent, DEFAULT_HOOK_TIMEOUT_SECS,
 };
 use passdown::mcp::{serve_stdio, McpConfig};
 use passdown::note::{CalendarDate, Label, Note, NoteId, PinKind, SourceKind, Status};
@@ -23,7 +23,8 @@ use passdown::render::{render_outcome, OutputFormat};
 use passdown::secrets::sanitize_or_redact_secret;
 use passdown::store::{
     extra_notes_dirs, match_notes_exact_all, DeliveryLevel, DeliveryState, EventEntry, EventKind,
-    EventLog, ExactMatchQuery, NoteStore, ProjectLock, StoreError, MAX_NOTES_PER_TARGET,
+    EventLog, ExactMatchQuery, HoldSkipReason, MatchSource, NoteStore, ProjectLock, StoreError,
+    ToolClass, MAX_NOTES_PER_TARGET,
 };
 use passdown::truth_check::{
     check_note, Audience, CheckOptions, CheckOutcome, ExternalSnapshot, Verdict,
@@ -99,6 +100,8 @@ struct HookContext<'a> {
     deliveries_path: PathBuf,
     delivery: DeliveryState,
     pending_events: Vec<EventEntry>,
+    tool_class: Option<ToolClass>,
+    hold_skip_reason: Option<HoldSkipReason>,
     _project_lock: ProjectLock,
 }
 
@@ -107,7 +110,46 @@ impl HookContext<'_> {
         format_fail_open(self.parsed.agent, &self.ev.event_name)
     }
 
+    fn set_hook_seen_tool_class(&mut self, tool_class: ToolClass) {
+        self.tool_class = Some(tool_class);
+        if let Some(first) = self
+            .pending_events
+            .first_mut()
+            .filter(|entry| entry.kind == EventKind::HookSeen)
+        {
+            first.tool_class = Some(tool_class);
+        }
+    }
+
+    fn set_hold_skip_reason(&mut self, reason: Option<HoldSkipReason>) {
+        self.hold_skip_reason = reason;
+        if let Some(reason) = reason {
+            if let Some(first) = self
+                .pending_events
+                .first_mut()
+                .filter(|entry| entry.kind == EventKind::HookSeen)
+            {
+                first.hold_skip_reason = Some(reason);
+            }
+        }
+    }
+
     fn log(&mut self, kind: EventKind, note_id: Option<&str>, detail: String) {
+        self.log_with_source(kind, note_id, detail, None);
+    }
+
+    fn log_with_source(
+        &mut self,
+        kind: EventKind,
+        note_id: Option<&str>,
+        detail: String,
+        match_source: Option<MatchSource>,
+    ) {
+        let hold_skip_reason = if kind == EventKind::Silent {
+            self.hold_skip_reason
+        } else {
+            None
+        };
         self.pending_events.push(EventEntry {
             timestamp_unix: current_unix_secs(),
             kind,
@@ -115,6 +157,9 @@ impl HookContext<'_> {
             agent: Some(self.parsed.agent.as_str().to_owned()),
             event: Some(self.ev.event_name.clone()),
             detail,
+            tool_class: self.tool_class,
+            match_source,
+            hold_skip_reason,
         });
     }
 
@@ -172,14 +217,14 @@ fn execute_hook_fail_open(parsed: &HookArgs) -> String {
     let deliveries_path = paths.state_dir.join("deliveries.json");
     let hook_seen_ts = current_unix_secs();
     record_hook_seen_marker_unlocked(&paths.state_dir, parsed.agent, hook_seen_ts);
-    let mut pending_events = vec![EventEntry {
-        timestamp_unix: hook_seen_ts,
-        kind: EventKind::HookSeen,
-        note_id: None,
-        agent: Some(parsed.agent.as_str().to_owned()),
-        event: Some(ev.event_name.clone()),
-        detail: format!("hook {} {}", parsed.agent.as_str(), ev.event_name),
-    }];
+    let mut pending_events = vec![EventEntry::new(
+        hook_seen_ts,
+        EventKind::HookSeen,
+        None,
+        Some(parsed.agent.as_str().to_owned()),
+        Some(ev.event_name.clone()),
+        format!("hook {} {}", parsed.agent.as_str(), ev.event_name),
+    )];
 
     let delivery = match DeliveryState::load(&deliveries_path) {
         Ok(state) => state,
@@ -190,14 +235,14 @@ fn execute_hook_fail_open(parsed: &HookArgs) -> String {
                 Err(_) => "could not move corrupt file aside",
             };
             write_stderr_warning(&format!("corrupt delivery state ({moved_note}): {err}"));
-            pending_events.push(EventEntry {
-                timestamp_unix: current_unix_secs(),
-                kind: EventKind::Error,
-                note_id: None,
-                agent: Some(parsed.agent.as_str().to_owned()),
-                event: Some(ev.event_name.clone()),
-                detail: format!("corrupt delivery state ({moved_note}): {err}"),
-            });
+            pending_events.push(EventEntry::new(
+                current_unix_secs(),
+                EventKind::Error,
+                None,
+                Some(parsed.agent.as_str().to_owned()),
+                Some(ev.event_name.clone()),
+                format!("corrupt delivery state ({moved_note}): {err}"),
+            ));
             let _ = event_log.append_batch_unlocked(&pending_events);
             // Skip the triggering event for all hook events (not only PreToolUse):
             // failing open avoids duplicate delivery while resetting corrupt state.
@@ -205,14 +250,14 @@ fn execute_hook_fail_open(parsed: &HookArgs) -> String {
         }
         Err(err) => {
             write_stderr_warning(&format!("failed to read delivery state: {err}"));
-            pending_events.push(EventEntry {
-                timestamp_unix: current_unix_secs(),
-                kind: EventKind::Error,
-                note_id: None,
-                agent: Some(parsed.agent.as_str().to_owned()),
-                event: Some(ev.event_name.clone()),
-                detail: format!("failed to read delivery state: {err}"),
-            });
+            pending_events.push(EventEntry::new(
+                current_unix_secs(),
+                EventKind::Error,
+                None,
+                Some(parsed.agent.as_str().to_owned()),
+                Some(ev.event_name.clone()),
+                format!("failed to read delivery state: {err}"),
+            ));
             let _ = event_log.append_batch_unlocked(&pending_events);
             return event_fallback;
         }
@@ -227,6 +272,8 @@ fn execute_hook_fail_open(parsed: &HookArgs) -> String {
         deliveries_path,
         delivery,
         pending_events,
+        tool_class: None,
+        hold_skip_reason: None,
         _project_lock: project_lock,
     };
 
@@ -247,6 +294,7 @@ fn execute_hook_with_ctx(
     external_notes_dir: Option<&str>,
 ) -> String {
     if ctx.ev.is_compaction {
+        ctx.set_hook_seen_tool_class(ToolClass::Prompt);
         if ctx.ev.has_session_id {
             ctx.delivery.reset_session(&ctx.ev.session_id);
             if let Err(err) = ctx.delivery.save(&ctx.deliveries_path) {
@@ -275,8 +323,10 @@ fn execute_hook_with_ctx(
     };
 
     let targets = extract_targets(&ctx.ev, Some(&ctx.repo.worktree_root));
-    if let Some(held) = try_hold_once_for_large_read(ctx, &targets, &load_report.notes) {
-        return held;
+    ctx.set_hook_seen_tool_class(classify_hook_tool(&ctx.ev, &targets));
+    match try_hold_once_for_large_read(ctx, &targets, &load_report.notes) {
+        HoldOnceOutcome::Held(held) => return held,
+        HoldOnceOutcome::Skipped(reason) => ctx.set_hold_skip_reason(reason),
     }
     // Live probes confirmed Antigravity ignores PreToolUse context and Codex ignores
     // PreToolUse additionalContext with permissionDecision "allow"; skip general delivery
@@ -289,17 +339,41 @@ fn execute_hook_with_ctx(
     deliver_general_hook_notes(ctx, &targets, &load_report.notes, &store, &extra_dirs)
 }
 
+enum HoldOnceOutcome {
+    Held(String),
+    Skipped(Option<HoldSkipReason>),
+}
+
+/// Hold an unranged large-file `PreToolUse` read once to surface matching
+/// `map` notes before the full file is opened.
+///
+/// Ordering policy across `UserPromptSubmit` / `PreInvocation` and `PreToolUse`:
+/// - When a matching `map` note was already delivered in the same
+///   `(session_id, agent_key)` (for example via `UserPromptSubmit` full body on
+///   Claude, `PreInvocation` full body on Antigravity, or `UserPromptSubmit`
+///   pointer + `passdown show` instruction on Codex), `hold_once` is suppressed
+///   with [`HoldSkipReason::AlreadyShown`].
+/// - When `UserPromptSubmit` did not deliver that `map` note, the first
+///   unranged large-file `PreToolUse` read triggers `hold_once`, and any repeat
+///   read of the same file in the same `(session_id, agent_key)` checks
+///   [`DeliveryState::was_held_once`] before [`DeliveryState::should_show`] so
+///   it reports [`HoldSkipReason::AlreadyHeld`].
 fn try_hold_once_for_large_read(
     ctx: &mut HookContext<'_>,
     targets: &ExtractedTargets,
     all_notes: &[Note],
-) -> Option<String> {
-    if ctx.ev.event_name != "PreToolUse" || !ctx.ev.has_session_id {
-        return None;
+) -> HoldOnceOutcome {
+    if ctx.ev.event_name != "PreToolUse" {
+        return HoldOnceOutcome::Skipped(None);
     }
-    let rel_path = targets.local_read_path.as_deref()?;
+    let Some(rel_path) = targets.local_read_path.as_deref() else {
+        return HoldOnceOutcome::Skipped(None);
+    };
+    if !ctx.ev.has_session_id {
+        return HoldOnceOutcome::Skipped(Some(HoldSkipReason::NoSessionId));
+    }
     if !is_large_local_file(&ctx.repo.worktree_root, rel_path) {
-        return None;
+        return HoldOnceOutcome::Skipped(Some(HoldSkipReason::NotLargeFile));
     }
 
     let map_notes: Vec<Note> = all_notes
@@ -308,7 +382,7 @@ fn try_hold_once_for_large_read(
         .cloned()
         .collect();
     if map_notes.is_empty() {
-        return None;
+        return HoldOnceOutcome::Skipped(Some(HoldSkipReason::NoMapNotes));
     }
 
     let map_query = ExactMatchQuery {
@@ -316,36 +390,30 @@ fn try_hold_once_for_large_read(
         ..ExactMatchQuery::default()
     };
     let matching = match_notes_exact_all(&map_notes, &map_query);
-    let opts = build_hook_check_options(ctx, &[]);
-    let mut outcomes = Vec::new();
-    for note in matching {
-        let outcome = evaluate_single_hook_outcome(ctx, note, &opts);
-        let level = delivery_level(ctx.parsed.agent, &outcome);
-        if outcome.body.is_some()
-            && ctx.delivery.should_show(
-                &ctx.ev.session_id,
-                &ctx.ev.agent_key,
-                note.header.id.as_str(),
-                level,
-            )
-        {
-            outcomes.push(outcome);
-            if outcomes.len() >= MAX_NOTES_PER_TARGET {
-                break;
-            }
-        }
+    if matching.is_empty() {
+        return HoldOnceOutcome::Skipped(Some(HoldSkipReason::NoMapNotes));
     }
-    if outcomes.is_empty() {
-        return None;
+    if ctx
+        .delivery
+        .was_held_once(&ctx.ev.session_id, &ctx.ev.agent_key, rel_path)
+    {
+        return HoldOnceOutcome::Skipped(Some(HoldSkipReason::AlreadyHeld));
     }
+    let outcomes = match collect_hold_once_outcomes(ctx, matching) {
+        Ok(outcomes) => outcomes,
+        Err(reason) => return HoldOnceOutcome::Skipped(Some(reason)),
+    };
 
-    let map_text =
-        format_hold_map_text(ctx.parsed.agent, &outcomes, ctx.parsed.data_dir.as_deref())?;
+    let Some(map_text) =
+        format_hold_map_text(ctx.parsed.agent, &outcomes, ctx.parsed.data_dir.as_deref())
+    else {
+        return HoldOnceOutcome::Skipped(Some(HoldSkipReason::NoValidBody));
+    };
     if !ctx
         .delivery
         .check_and_mark_hold_once(&ctx.ev.session_id, &ctx.ev.agent_key, rel_path)
     {
-        return None;
+        return HoldOnceOutcome::Skipped(Some(HoldSkipReason::AlreadyHeld));
     }
     for outcome in &outcomes {
         let level = delivery_level(ctx.parsed.agent, outcome);
@@ -362,19 +430,58 @@ fn try_hold_once_for_large_read(
             None,
             format!("failed to save hold-once state: {err}"),
         );
-        return None;
+        return HoldOnceOutcome::Skipped(Some(HoldSkipReason::SaveFailed));
     }
 
     for outcome in &outcomes {
         let level = delivery_level(ctx.parsed.agent, outcome);
         let safe_path = sanitize_or_redact_secret("path", rel_path, 160, "[redacted]");
-        ctx.log(
+        ctx.log_with_source(
             EventKind::Shown,
             Some(outcome.note_id.as_str()),
             format!("delivery={} hold-once map for {safe_path}", level.as_str()),
+            Some(MatchSource::HoldOnceMap),
         );
     }
-    Some(format_hold_once(ctx.parsed.agent, &map_text))
+    HoldOnceOutcome::Held(format_hold_once(ctx.parsed.agent, &map_text))
+}
+
+fn collect_hold_once_outcomes(
+    ctx: &HookContext<'_>,
+    matching: Vec<&Note>,
+) -> Result<Vec<CheckOutcome>, HoldSkipReason> {
+    let opts = build_hook_check_options(ctx, &[]);
+    let mut outcomes = Vec::new();
+    let mut any_already_shown = false;
+    for note in matching {
+        let outcome = evaluate_single_hook_outcome(ctx, note, &opts);
+        if outcome.body.is_none() {
+            continue;
+        }
+        let level = delivery_level(ctx.parsed.agent, &outcome);
+        if ctx.delivery.should_show(
+            &ctx.ev.session_id,
+            &ctx.ev.agent_key,
+            note.header.id.as_str(),
+            level,
+        ) {
+            outcomes.push(outcome);
+            if outcomes.len() >= MAX_NOTES_PER_TARGET {
+                break;
+            }
+        } else {
+            any_already_shown = true;
+        }
+    }
+    if outcomes.is_empty() {
+        Err(if any_already_shown {
+            HoldSkipReason::AlreadyShown
+        } else {
+            HoldSkipReason::NoValidBody
+        })
+    } else {
+        Ok(outcomes)
+    }
 }
 
 fn format_hold_map_text(
@@ -485,7 +592,11 @@ fn deliver_general_hook_notes(
     else {
         return ctx.fallback();
     };
-    record_hook_deliveries(ctx, &outcomes, &levels);
+    let match_sources: Vec<MatchSource> = matched_notes
+        .iter()
+        .map(|note| classify_note_match_source(note, targets, &query))
+        .collect();
+    record_hook_deliveries(ctx, &outcomes, &levels, &match_sources);
     response
 }
 
@@ -685,6 +796,7 @@ fn record_hook_deliveries(
     ctx: &mut HookContext<'_>,
     outcomes: &[CheckOutcome],
     levels: &[DeliveryLevel],
+    match_sources: &[MatchSource],
 ) {
     if ctx.ev.has_session_id {
         for (outcome, &level) in outcomes.iter().zip(levels.iter()) {
@@ -703,8 +815,10 @@ fn record_hook_deliveries(
             );
         }
     }
-    for (outcome, &level) in outcomes.iter().zip(levels.iter()) {
-        ctx.log(
+    for ((outcome, &level), &match_source) in
+        outcomes.iter().zip(levels.iter()).zip(match_sources.iter())
+    {
+        ctx.log_with_source(
             EventKind::Shown,
             Some(outcome.note_id.as_str()),
             format!(
@@ -712,6 +826,7 @@ fn record_hook_deliveries(
                 outcome.verdict.as_str(),
                 level.as_str()
             ),
+            Some(match_source),
         );
     }
 }
