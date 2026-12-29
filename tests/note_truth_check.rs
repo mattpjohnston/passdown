@@ -1595,3 +1595,179 @@ fn verified_command_claim_validation_and_backward_compat() -> Result<(), Box<dyn
     );
     Ok(())
 }
+
+#[test]
+fn verified_command_claims_cover_render_notices_notes_exclusion_and_filename_redaction(
+) -> Result<(), Box<dyn Error>> {
+    use passdown::note::{PinKind, PinTarget};
+    use passdown::truth_check::compute_repo_tree_hash;
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src"))?;
+    write_file(&repo.join("src/lib.rs"), "pub fn a() {}\n")?;
+    run_git(&repo, &["init", "-b", "main"])?;
+    run_git(&repo, &["add", "src/lib.rs"])?;
+    run_git(&repo, &["commit", "-m", "init"])?;
+
+    let base_hash = compute_repo_tree_hash(&repo)?;
+
+    // Staging under .passdown/notes/ must not invalidate existing command claims.
+    write_file(&repo.join(".passdown/notes/shared.md"), "shared note\n")?;
+    run_git(&repo, &["add", ".passdown/notes/shared.md"])?;
+    assert_eq!(compute_repo_tree_hash(&repo)?, base_hash);
+
+    // exit_code must be surfaced in framed, plain, and JSON output for both 0 and non-zero.
+    let opts = CheckOptions {
+        repo_root: Some(&repo),
+        today: date(2026, 12, 29)?,
+        audience: Audience::SelfAuthor,
+        blind_review: false,
+        external_snapshots: &[],
+    };
+    let pin = PinTarget {
+        kind: PinKind::Command,
+        value: "cargo test".to_owned(),
+    };
+    let pass_note = make_command_claim_note("cmd-pass", Label::How, pin.clone(), 0, &base_hash)?;
+    let fail_note = make_command_claim_note("cmd-fail", Label::How, pin, 101, &base_hash)?;
+    for fmt in [
+        OutputFormat::Framed,
+        OutputFormat::Plain,
+        OutputFormat::Json,
+    ] {
+        let pass_rendered = render_outcome(&check_note(&pass_note, &opts), fmt)?;
+        let fail_rendered = render_outcome(&check_note(&fail_note, &opts), fmt)?;
+        assert!(pass_rendered.contains("exit_code=0"), "{pass_rendered}");
+        assert!(
+            fail_rendered.contains("command failed (exit_code=101)"),
+            "{fail_rendered}"
+        );
+    }
+
+    // Tracked filenames containing secrets or newlines are redacted and single-lined.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let secret = ["ghp_", "0123456789abcdef0123456789abcdef0123"].concat();
+        let bad_name = format!("bad\n{secret}.txt");
+        let bad_path = repo.join(&bad_name);
+        write_file(&bad_path, "secret-named file\n")?;
+        run_git(&repo, &["add", &bad_name])?;
+        fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o000))?;
+        let res = compute_repo_tree_hash(&repo);
+        let _ = fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o644));
+        if let Err(msg) = res {
+            assert!(!msg.contains(&secret), "secret leaked in error: {msg}");
+            assert!(!msg.contains('\n'), "raw newline leaked in error: {msg}");
+            assert!(msg.contains("[redacted]"), "missing [redacted]: {msg}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn verified_command_claims_reject_split_index_and_v4_path_bomb() -> Result<(), Box<dyn Error>> {
+    use passdown::truth_check::compute_repo_tree_hash;
+
+    let tmp_split = tempfile::tempdir()?;
+    let split_repo = tmp_split.path().join("split");
+    fs::create_dir_all(split_repo.join("src"))?;
+    write_file(&split_repo.join("src/a.rs"), "fn a() {}\n")?;
+    run_git(&split_repo, &["init", "-b", "main"])?;
+    run_git(&split_repo, &["add", "src/a.rs"])?;
+    run_git(&split_repo, &["commit", "-m", "init"])?;
+    run_git(&split_repo, &["update-index", "--split-index"])?;
+    let split_err = compute_repo_tree_hash(&split_repo)
+        .err()
+        .ok_or("expected split index rejection")?;
+    assert!(split_err.contains("link"), "unexpected error: {split_err}");
+
+    let tmp_bomb = tempfile::tempdir()?;
+    let bomb_repo = tmp_bomb.path().join("bomb");
+    fs::create_dir_all(&bomb_repo)?;
+    run_git(&bomb_repo, &["init", "-b", "main"])?;
+    let mut idx = Vec::new();
+    idx.extend_from_slice(b"DIRC");
+    idx.extend_from_slice(&4u32.to_be_bytes());
+    idx.extend_from_slice(&1u32.to_be_bytes());
+    idx.extend_from_slice(&[0u8; 40]);
+    idx.extend_from_slice(&[0u8; 20]);
+    idx.extend_from_slice(&0u16.to_be_bytes());
+    idx.push(0);
+    idx.extend(std::iter::repeat_n(b'a', 5000));
+    idx.push(0);
+    idx.extend_from_slice(&[0u8; 20]);
+    fs::write(bomb_repo.join(".git/index"), &idx)?;
+    let bomb_err = compute_repo_tree_hash(&bomb_repo)
+        .err()
+        .ok_or("expected v4 oversized path rejection")?;
+    assert!(bomb_err.contains("4096"), "unexpected error: {bomb_err}");
+    Ok(())
+}
+
+#[test]
+fn verified_command_claims_detect_conflict_edits_and_submodule_commits(
+) -> Result<(), Box<dyn Error>> {
+    use passdown::truth_check::compute_repo_tree_hash;
+
+    let tmp_conf = tempfile::tempdir()?;
+    let conf_repo = tmp_conf.path().join("conf");
+    fs::create_dir_all(&conf_repo)?;
+    write_file(&conf_repo.join("file.txt"), "base\n")?;
+    run_git(&conf_repo, &["init", "-b", "main"])?;
+    run_git(&conf_repo, &["add", "file.txt"])?;
+    run_git(&conf_repo, &["commit", "-m", "base"])?;
+    run_git(&conf_repo, &["checkout", "-b", "side"])?;
+    write_file(&conf_repo.join("file.txt"), "side\n")?;
+    run_git(&conf_repo, &["commit", "-am", "side"])?;
+    run_git(&conf_repo, &["checkout", "main"])?;
+    write_file(&conf_repo.join("file.txt"), "main\n")?;
+    run_git(&conf_repo, &["commit", "-am", "main"])?;
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&conf_repo)
+        .args(["merge", "side"])
+        .status()?;
+    let h_before = compute_repo_tree_hash(&conf_repo)?;
+    write_file(&conf_repo.join("file.txt"), "edited conflict\n")?;
+    let h_after = compute_repo_tree_hash(&conf_repo)?;
+    assert_ne!(h_before, h_after, "conflict worktree edit must change hash");
+
+    let tmp_sub = tempfile::tempdir()?;
+    let sub_origin = tmp_sub.path().join("sub_origin");
+    fs::create_dir_all(&sub_origin)?;
+    write_file(&sub_origin.join("s.txt"), "v1\n")?;
+    run_git(&sub_origin, &["init", "-b", "main"])?;
+    run_git(&sub_origin, &["add", "s.txt"])?;
+    run_git(&sub_origin, &["commit", "-m", "s1"])?;
+
+    let parent = tmp_sub.path().join("parent");
+    fs::create_dir_all(&parent)?;
+    run_git(&parent, &["init", "-b", "main"])?;
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&parent)
+        .args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_origin.to_string_lossy(),
+            "sub",
+        ])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .status()?;
+    assert!(status.success(), "git submodule add failed");
+    run_git(&parent, &["commit", "-m", "add sub"])?;
+    run_git(&parent.join("sub"), &["checkout", "main"])?;
+    let p_before = compute_repo_tree_hash(&parent)?;
+    write_file(&parent.join("sub/s.txt"), "v2\n")?;
+    run_git(&parent.join("sub"), &["commit", "-am", "s2"])?;
+    let p_after = compute_repo_tree_hash(&parent)?;
+    assert_ne!(p_before, p_after, "submodule commit must change hash");
+    Ok(())
+}

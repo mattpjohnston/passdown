@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::note::is_safe_repo_relative_path;
 use crate::project::{discover_repo, read_git_object_format_oid_len};
+use crate::secrets::sanitize_or_redact_secret;
 use crate::truth_check::MAX_SOURCE_BYTES;
 
 /// Maximum git index size read during offline tree hashing (32 MiB).
@@ -19,8 +20,15 @@ pub const MAX_TREE_HASH_FILES: usize = 16_384;
 /// Maximum aggregate file bytes read during tree hashing (64 MiB).
 pub const MAX_TREE_HASH_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Maximum length of a single expanded path in a git index (4 KiB).
+const MAX_INDEX_PATH_BYTES: usize = 4096;
+
+/// Maximum aggregate length of all expanded paths in a git index (16 MiB).
+const MAX_TOTAL_INDEX_PATH_BYTES: usize = 16 * 1024 * 1024;
+
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SUBMODULE_HEAD_BYTES: usize = 4096;
+const MAX_PACKED_REFS_BYTES: usize = 4 * 1024 * 1024;
 
 struct IndexEntry {
     path: String,
@@ -32,14 +40,19 @@ struct IndexEntry {
 /// Compute a deterministic SHA-256 fingerprint of tracked files from `<git_dir>/index`
 /// and the working tree without spawning `git` or using the network.
 ///
-/// Supports git index versions 2, 3, and 4 as well as SHA-1 and SHA-256 object formats
-/// and linked git worktrees.
+/// Supports git index versions 2, 3, and 4 (excluding split/sparse required
+/// extensions), SHA-1 and SHA-256 object formats, linked git worktrees,
+/// conflicted entries, and submodule `HEAD` resolution via loose and packed refs.
+/// Excludes `.passdown/notes/` so sharing notes does not invalidate claims.
+///
+/// Untracked files, uncommitted edits inside submodules, and unstaged mode
+/// (`chmod`) changes are not tracked by this hash.
 ///
 /// # Errors
 ///
-/// Returns a descriptive error message when the directory is not a git repository,
-/// the git index is missing/corrupt/oversized, an entry escapes the repository root,
-/// or file limits are exceeded.
+/// Returns a sanitized error message when the directory is not a git repository,
+/// the git index is missing/corrupt/oversized or uses an unsupported required
+/// extension, an entry escapes the repository root, or file limits are exceeded.
 pub fn compute_repo_tree_hash(repo_root: &Path) -> Result<String, String> {
     let repo = discover_repo(repo_root)
         .map_err(|err| err.to_string())?
@@ -57,46 +70,66 @@ pub fn compute_repo_tree_hash(repo_root: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     hasher.update(b"passdown-git-tree-v1\0");
     let mut total_bytes = 0u64;
+    let mut last_worktree_hashed: Option<&str> = None;
 
     for entry in &entries {
-        hash_index_entry(
-            &mut hasher,
-            &canon_worktree,
-            &canon_common_dir,
-            entry,
-            &mut total_bytes,
-        )?;
+        if is_passdown_notes_path(&entry.path) {
+            continue;
+        }
+        if entry.stage != 0 {
+            hasher.update(b"C\0");
+            feed_len_bytes(&mut hasher, entry.path.as_bytes());
+            hasher.update([entry.stage]);
+            hasher.update(entry.mode.to_be_bytes());
+            hasher.update(&entry.oid);
+        }
+        if entry.stage == 0 || last_worktree_hashed != Some(entry.path.as_str()) {
+            hash_worktree_entry(
+                &mut hasher,
+                &canon_worktree,
+                &canon_common_dir,
+                entry,
+                &mut total_bytes,
+            )?;
+            last_worktree_hashed = Some(entry.path.as_str());
+        }
     }
 
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn hash_index_entry(
+fn is_passdown_notes_path(path: &str) -> bool {
+    path.len() >= ".passdown/notes/".len()
+        && path
+            .get(..".passdown/notes/".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".passdown/notes/"))
+}
+
+fn safe_path_label(path: &str) -> String {
+    sanitize_or_redact_secret("path", path, 160, "[redacted]")
+}
+
+fn hash_worktree_entry(
     hasher: &mut Sha256,
     canon_worktree: &Path,
     canon_common_dir: &Path,
     entry: &IndexEntry,
     total_bytes: &mut u64,
 ) -> Result<(), String> {
-    if entry.stage != 0 {
-        hasher.update(b"C\0");
-        feed_len_bytes(hasher, entry.path.as_bytes());
-        hasher.update([entry.stage]);
-        hasher.update(entry.mode.to_be_bytes());
-        hasher.update(&entry.oid);
-        return Ok(());
-    }
     if entry.mode == 0o160_000 {
         hasher.update(b"G\0");
         feed_len_bytes(hasher, entry.path.as_bytes());
         hasher.update(&entry.oid);
-        if let Some(sub_head) = read_submodule_head(canon_worktree, canon_common_dir, &entry.path) {
+        if let Some(sub_ref) =
+            read_submodule_head_oid(canon_worktree, canon_common_dir, &entry.path)
+        {
             hasher.update(b"H\0");
-            feed_len_bytes(hasher, &sub_head);
+            feed_len_bytes(hasher, &sub_ref);
         }
         return Ok(());
     }
 
+    let safe_path = safe_path_label(&entry.path);
     let candidate = canon_worktree.join(&entry.path);
     match fs::symlink_metadata(&candidate) {
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -104,36 +137,32 @@ fn hash_index_entry(
             feed_len_bytes(hasher, entry.path.as_bytes());
         }
         Err(err) => {
-            return Err(format!("cannot inspect tracked path {}: {err}", entry.path));
+            return Err(format!("cannot inspect tracked path {safe_path}: {err}"));
         }
         Ok(meta) if meta.file_type().is_symlink() => {
             let parent = candidate
                 .parent()
-                .ok_or_else(|| format!("tracked symlink has no parent: {}", entry.path))?;
+                .ok_or_else(|| format!("tracked symlink has no parent: {safe_path}"))?;
             let canon_parent = fs::canonicalize(parent)
-                .map_err(|err| format!("cannot resolve symlink parent {}: {err}", entry.path))?;
+                .map_err(|err| format!("cannot resolve symlink parent {safe_path}: {err}"))?;
             if !canon_parent.starts_with(canon_worktree) {
                 return Err(format!(
-                    "tracked symlink escapes repository root: {}",
-                    entry.path
+                    "tracked symlink escapes repository root: {safe_path}"
                 ));
             }
             let target = fs::read_link(&candidate)
-                .map_err(|err| format!("cannot read symlink {}: {err}", entry.path))?;
+                .map_err(|err| format!("cannot read symlink {safe_path}: {err}"))?;
             hasher.update(b"L\0");
             feed_len_bytes(hasher, entry.path.as_bytes());
             feed_len_bytes(hasher, target.as_os_str().as_encoded_bytes());
         }
         Ok(meta) if meta.file_type().is_file() => {
             let canon_target = fs::canonicalize(&candidate)
-                .map_err(|err| format!("cannot resolve tracked file {}: {err}", entry.path))?;
+                .map_err(|err| format!("cannot resolve tracked file {safe_path}: {err}"))?;
             if !canon_target.starts_with(canon_worktree) {
-                return Err(format!(
-                    "tracked file escapes repository root: {}",
-                    entry.path
-                ));
+                return Err(format!("tracked file escapes repository root: {safe_path}"));
             }
-            let digest = hash_regular_file(&canon_target, &entry.path, total_bytes)?;
+            let digest = hash_regular_file(&canon_target, &safe_path, total_bytes)?;
             hasher.update(b"F\0");
             feed_len_bytes(hasher, entry.path.as_bytes());
             hasher.update(entry.mode.to_be_bytes());
@@ -205,78 +234,175 @@ fn parse_git_index(data: &[u8], oid_len: usize) -> Result<Vec<IndexEntry>, Strin
 
     let mut pos = 12usize;
     let mut prev_path: Vec<u8> = Vec::new();
+    let mut total_path_bytes = 0usize;
+    let mut saw_empty_path = false;
     let mut entries = Vec::with_capacity(entry_count);
 
     for _ in 0..entry_count {
-        let entry_start = pos;
-        let mode = read_be_u32(data, entry_start.saturating_add(24))
-            .ok_or("truncated git index entry stat block")?;
-        let oid_start = entry_start
-            .checked_add(40)
-            .ok_or("git index entry offset overflow")?;
-        let oid_end = oid_start
-            .checked_add(oid_len)
-            .ok_or("git index entry offset overflow")?;
-        let oid = data
-            .get(oid_start..oid_end)
-            .ok_or("truncated git index entry object id")?
-            .to_vec();
-        let flags = read_be_u16(data, oid_end).ok_or("truncated git index entry flags")?;
-        let stage = u8::try_from((flags >> 12) & 0x3).unwrap_or(0);
-        let extended = version >= 3 && (flags & 0x4000) != 0;
-        pos = oid_end
-            .checked_add(2)
-            .ok_or("git index entry offset overflow")?;
-        if extended {
-            pos = pos
-                .checked_add(2)
-                .ok_or("git index entry offset overflow")?;
-            if pos > data.len() {
-                return Err("truncated git index extended flags".to_owned());
-            }
-        }
-
-        let path_bytes = if version == 4 {
-            let strip_len = read_v4_prefix_len(data, &mut pos)?;
-            let suffix = read_nul_terminated(data, &mut pos)?;
-            let keep_len = prev_path
-                .len()
-                .checked_sub(strip_len)
-                .ok_or("invalid git index v4 path prefix length")?;
-            let mut full = Vec::with_capacity(keep_len.saturating_add(suffix.len()));
-            if let Some(prefix) = prev_path.get(..keep_len) {
-                full.extend_from_slice(prefix);
-            }
-            full.extend_from_slice(suffix);
-            prev_path.clone_from(&full);
-            full
-        } else {
-            let raw = read_nul_terminated(data, &mut pos)?.to_vec();
-            let consumed = pos.saturating_sub(entry_start);
-            let pad = (8 - (consumed % 8)) % 8;
-            pos = pos
-                .checked_add(pad)
-                .ok_or("git index entry padding overflow")?;
-            if pos > data.len() {
-                return Err("truncated git index entry padding".to_owned());
-            }
-            raw
-        };
-
-        let path = String::from_utf8(path_bytes)
-            .map_err(|_| "git index entry path is not valid UTF-8".to_owned())?;
-        if !is_safe_repo_relative_path(&path) {
-            return Err("git index entry contains unsafe path".to_owned());
-        }
-        entries.push(IndexEntry {
-            path,
-            stage,
-            mode,
-            oid,
-        });
+        let entry = parse_single_index_entry(
+            data,
+            version,
+            oid_len,
+            &mut pos,
+            &mut prev_path,
+            &mut total_path_bytes,
+            &mut saw_empty_path,
+        )?;
+        entries.push(entry);
     }
 
+    validate_index_extensions(data, pos, oid_len)?;
+    if saw_empty_path {
+        return Err("git index entry contains unsafe path".to_owned());
+    }
     Ok(entries)
+}
+
+fn parse_single_index_entry(
+    data: &[u8],
+    version: u32,
+    oid_len: usize,
+    pos: &mut usize,
+    prev_path: &mut Vec<u8>,
+    total_path_bytes: &mut usize,
+    saw_empty_path: &mut bool,
+) -> Result<IndexEntry, String> {
+    let entry_start = *pos;
+    let mode = read_be_u32(data, entry_start.saturating_add(24))
+        .ok_or("truncated git index entry stat block")?;
+    let oid_start = entry_start
+        .checked_add(40)
+        .ok_or("git index entry offset overflow")?;
+    let oid_end = oid_start
+        .checked_add(oid_len)
+        .ok_or("git index entry offset overflow")?;
+    let oid = data
+        .get(oid_start..oid_end)
+        .ok_or("truncated git index entry object id")?
+        .to_vec();
+    let flags = read_be_u16(data, oid_end).ok_or("truncated git index entry flags")?;
+    let stage = u8::try_from((flags >> 12) & 0x3).unwrap_or(0);
+    let extended = version >= 3 && (flags & 0x4000) != 0;
+    *pos = oid_end
+        .checked_add(2)
+        .ok_or("git index entry offset overflow")?;
+    if extended {
+        *pos = pos
+            .checked_add(2)
+            .ok_or("git index entry offset overflow")?;
+        if *pos > data.len() {
+            return Err("truncated git index extended flags".to_owned());
+        }
+    }
+
+    let path_bytes = if version == 4 {
+        let strip_len = read_v4_prefix_len(data, pos)?;
+        let suffix = read_nul_terminated(data, pos)?;
+        let keep_len = prev_path
+            .len()
+            .checked_sub(strip_len)
+            .ok_or("invalid git index v4 path prefix length")?;
+        let full_len = keep_len
+            .checked_add(suffix.len())
+            .ok_or("git index v4 path length overflow")?;
+        check_index_path_bounds(full_len, total_path_bytes)?;
+        let mut full = Vec::with_capacity(full_len);
+        if let Some(prefix) = prev_path.get(..keep_len) {
+            full.extend_from_slice(prefix);
+        }
+        full.extend_from_slice(suffix);
+        prev_path.clone_from(&full);
+        full
+    } else {
+        let raw_slice = read_nul_terminated(data, pos)?;
+        check_index_path_bounds(raw_slice.len(), total_path_bytes)?;
+        let raw = raw_slice.to_vec();
+        let consumed = pos.saturating_sub(entry_start);
+        let pad = (8 - (consumed % 8)) % 8;
+        *pos = pos
+            .checked_add(pad)
+            .ok_or("git index entry padding overflow")?;
+        if *pos > data.len() {
+            return Err("truncated git index entry padding".to_owned());
+        }
+        raw
+    };
+
+    let path = String::from_utf8(path_bytes)
+        .map_err(|_| "git index entry path is not valid UTF-8".to_owned())?;
+    if path.is_empty() {
+        // Split-index (`link` extension) entries can omit paths; validate extensions first
+        // so callers get the explicit split-index diagnostic before rejecting empty paths.
+        *saw_empty_path = true;
+    } else if !is_safe_repo_relative_path(&path) {
+        return Err("git index entry contains unsafe path".to_owned());
+    }
+    Ok(IndexEntry {
+        path,
+        stage,
+        mode,
+        oid,
+    })
+}
+
+fn check_index_path_bounds(path_len: usize, total_path_bytes: &mut usize) -> Result<(), String> {
+    if path_len > MAX_INDEX_PATH_BYTES {
+        return Err(format!(
+            "git index entry path exceeds {MAX_INDEX_PATH_BYTES} bytes"
+        ));
+    }
+    *total_path_bytes = total_path_bytes.saturating_add(path_len);
+    if *total_path_bytes > MAX_TOTAL_INDEX_PATH_BYTES {
+        return Err(format!(
+            "expanded git index paths exceed {MAX_TOTAL_INDEX_PATH_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_index_extensions(data: &[u8], mut pos: usize, oid_len: usize) -> Result<(), String> {
+    let checksum_start = data
+        .len()
+        .checked_sub(oid_len)
+        .ok_or("truncated git index checksum")?;
+    if pos > checksum_start {
+        return Err("truncated git index checksum".to_owned());
+    }
+    while pos < checksum_start {
+        let header_end = pos
+            .checked_add(8)
+            .ok_or("git index extension offset overflow")?;
+        if header_end > checksum_start {
+            return Err("truncated git index extension header".to_owned());
+        }
+        let sig = data
+            .get(pos..pos + 4)
+            .ok_or("truncated git index extension signature")?;
+        let ext_len = usize::try_from(
+            read_be_u32(data, pos + 4).ok_or("truncated git index extension length")?,
+        )
+        .map_err(|_| "git index extension length overflow")?;
+        let next_pos = header_end
+            .checked_add(ext_len)
+            .ok_or("git index extension offset overflow")?;
+        if next_pos > checksum_start {
+            return Err("truncated git index extension body".to_owned());
+        }
+        if sig == b"link" {
+            return Err(
+                "split git index ('link' extension) is not supported for command claims".to_owned(),
+            );
+        }
+        if sig.first().is_some_and(u8::is_ascii_lowercase) {
+            let label = String::from_utf8_lossy(sig);
+            return Err(format!(
+                "unsupported required git index extension '{}'",
+                sanitize_or_redact_secret("extension", &label, 16, "[redacted]")
+            ));
+        }
+        pos = next_pos;
+    }
+    Ok(())
 }
 
 fn read_v4_prefix_len(data: &[u8], pos: &mut usize) -> Result<usize, String> {
@@ -317,25 +443,25 @@ fn read_nul_terminated<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8], 
 
 fn hash_regular_file(
     path: &Path,
-    display_path: &str,
+    safe_display_path: &str,
     total_bytes: &mut u64,
 ) -> Result<[u8; 32], String> {
     let mut file = File::open(path)
-        .map_err(|err| format!("cannot open tracked file {display_path}: {err}"))?;
+        .map_err(|err| format!("cannot open tracked file {safe_display_path}: {err}"))?;
     let mut file_hasher = Sha256::new();
     let mut file_bytes = 0usize;
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES].into_boxed_slice();
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|err| format!("cannot read tracked file {display_path}: {err}"))?;
+            .map_err(|err| format!("cannot read tracked file {safe_display_path}: {err}"))?;
         if n == 0 {
             break;
         }
         file_bytes = file_bytes.saturating_add(n);
         if file_bytes > MAX_SOURCE_BYTES {
             return Err(format!(
-                "tracked file {display_path} exceeds {MAX_SOURCE_BYTES} bytes"
+                "tracked file {safe_display_path} exceeds {MAX_SOURCE_BYTES} bytes"
             ));
         }
         *total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
@@ -351,7 +477,7 @@ fn hash_regular_file(
     Ok(file_hasher.finalize().into())
 }
 
-fn read_submodule_head(
+fn read_submodule_head_oid(
     canon_worktree: &Path,
     canon_common_dir: &Path,
     rel_path: &str,
@@ -369,13 +495,7 @@ fn read_submodule_head(
     let sub_git_dir = if meta.is_dir() {
         fs::canonicalize(&dot_git).ok()?
     } else if meta.is_file() {
-        let mut raw = Vec::new();
-        File::open(&dot_git)
-            .ok()?
-            .take(u64::try_from(MAX_SUBMODULE_HEAD_BYTES).ok()?)
-            .read_to_end(&mut raw)
-            .ok()?;
-        let text = String::from_utf8(raw).ok()?;
+        let text = read_small_utf8(&dot_git, MAX_SUBMODULE_HEAD_BYTES)?;
         let target = text.trim().strip_prefix("gitdir:")?.trim();
         let target_path = Path::new(target);
         let candidate = if target_path.is_absolute() {
@@ -390,23 +510,72 @@ fn read_submodule_head(
     if !sub_git_dir.starts_with(canon_worktree) && !sub_git_dir.starts_with(canon_common_dir) {
         return None;
     }
-    let head_path = sub_git_dir.join("HEAD");
-    let head_meta = fs::symlink_metadata(&head_path).ok()?;
-    if head_meta.file_type().is_symlink() {
-        let canon_head = fs::canonicalize(&head_path).ok()?;
-        if !canon_head.starts_with(&sub_git_dir) {
-            return None;
+
+    let mut current_ref = "HEAD".to_owned();
+    for _ in 0..4 {
+        let content = resolve_submodule_ref_content(&sub_git_dir, &current_ref)?;
+        let trimmed = content.trim();
+        if let Some(next_ref) = trimmed.strip_prefix("ref:") {
+            let clean = next_ref.trim();
+            if !clean.starts_with("refs/") || !is_safe_repo_relative_path(clean) {
+                return None;
+            }
+            clean.clone_into(&mut current_ref);
+        } else {
+            return Some(trimmed.as_bytes().to_vec());
         }
-    } else if !head_meta.is_file() {
+    }
+    None
+}
+
+fn resolve_submodule_ref_content(sub_git_dir: &Path, rel_ref: &str) -> Option<String> {
+    let ref_path = sub_git_dir.join(rel_ref);
+    if let Ok(meta) = fs::symlink_metadata(&ref_path) {
+        if meta.file_type().is_symlink() {
+            let canon_ref = fs::canonicalize(&ref_path).ok()?;
+            if !canon_ref.starts_with(sub_git_dir) {
+                return None;
+            }
+        }
+        if meta.is_file() || meta.file_type().is_symlink() {
+            return read_small_utf8(&ref_path, MAX_SUBMODULE_HEAD_BYTES);
+        }
+    }
+    if !rel_ref.starts_with("refs/") {
         return None;
     }
-    let mut head_bytes = Vec::new();
-    File::open(head_path)
+    let packed_path = sub_git_dir.join("packed-refs");
+    let packed_meta = fs::symlink_metadata(&packed_path).ok()?;
+    if packed_meta.file_type().is_symlink() || !packed_meta.is_file() {
+        return None;
+    }
+    let packed = read_small_utf8(&packed_path, MAX_PACKED_REFS_BYTES)?;
+    for line in packed.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+            continue;
+        }
+        if let Some((oid, name)) = trimmed.split_once(' ') {
+            if name == rel_ref {
+                return Some(oid.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn read_small_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut raw = Vec::new();
+    let limit = u64::try_from(max_bytes.saturating_add(1)).ok()?;
+    File::open(path)
         .ok()?
-        .take(u64::try_from(MAX_SUBMODULE_HEAD_BYTES).ok()?)
-        .read_to_end(&mut head_bytes)
+        .take(limit)
+        .read_to_end(&mut raw)
         .ok()?;
-    Some(head_bytes)
+    if raw.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(raw).ok()
 }
 
 fn feed_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
