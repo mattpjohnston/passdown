@@ -14,7 +14,9 @@ use crate::cli::hooks_cmd::{run_hook_os, run_inspect_hook, run_mcp, run_setup_ho
 use crate::cli::init_keep::{run_init, run_keep, run_mark_status};
 use crate::cli::query::{run_search, run_show};
 use crate::cli::status_open::{run_open, run_self_test_cmd, run_status};
-use crate::cli::team::{run_agents_index, run_handover, run_pr_check, run_review, run_share};
+use crate::cli::team::{
+    run_agents_index, run_handover, run_pr_check, run_reverify, run_review, run_share,
+};
 use crate::cli::{collect_args, usage_err, write_stdout, CliResult};
 
 const HELP_TEXT: &str = "\
@@ -28,6 +30,7 @@ Usage:
   passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>
   passdown withdraw [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>
   passdown review [--repo <dir>] [--data-dir <dir>] [--dismiss <id>] [--today <YYYY-MM-DD>] [--format plain|json]
+  passdown reverify [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--format plain|json] [--] <id>
   passdown share [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--today <YYYY-MM-DD>] [--dry-run] [--allow-personal] [--allow-expired] [--] <id>
   passdown handover --from <owner> (--to <new-owner> | --archive) [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--format plain|json]
   passdown agents-index [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--write | --check] [--format plain|json]
@@ -134,6 +137,7 @@ fn run(args: &[String]) -> CliResult<()> {
         "show" => run_show(rest),
         "search" => run_search(rest),
         "review" => run_review(rest),
+        "reverify" => run_reverify(rest),
         "share" => run_share(rest),
         "handover" => run_handover(rest),
         "agents-index" => run_agents_index(rest),
@@ -172,6 +176,7 @@ pub(crate) fn print_subcommand_help(cmd: &str) -> CliResult<()> {
         "wrong" => "Usage: passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",
         "withdraw" => "Usage: passdown withdraw [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",
         "review" => "Usage: passdown review [--repo <dir>] [--data-dir <dir>] [--dismiss <id>] [--today <YYYY-MM-DD>] [--format plain|json]\n",
+        "reverify" => "Usage: passdown reverify [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--format plain|json] [--] <id>\n",
         "share" => "Usage: passdown share [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--today <YYYY-MM-DD>] [--dry-run] [--allow-personal] [--allow-expired] [--] <id>\n",
         "handover" => "Usage: passdown handover --from <owner> (--to <new-owner> | --archive) [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--confirm <digest>] [--dry-run] [--allow-personal] [--format plain|json]\n",
         "agents-index" => "Usage: passdown agents-index [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--write | --check] [--format plain|json]\n  Reads team-shared layers only (.passdown/notes/ and optional external repo); private notes are excluded.\n",

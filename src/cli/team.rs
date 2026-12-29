@@ -20,8 +20,8 @@ use passdown::project::{discover_repo, load_project};
 use passdown::read_bounded;
 use passdown::sanitize::{sanitize_single_line_capped, sanitize_text};
 use passdown::share::{
-    build_review_report, dismiss_review_note, execute_share, prepare_share, ReviewReport,
-    ShareOutcome, SharePlan, ShareRequest,
+    build_reverify_report, build_review_report, dismiss_review_note, execute_share, prepare_share,
+    ReverifyReport, ReviewReport, ShareOutcome, SharePlan, ShareRequest,
 };
 use passdown::store::{
     extra_notes_dirs, load_extra_notes_dir, EventEntry, EventKind, EventLog, NoteStore, StoreError,
@@ -147,6 +147,9 @@ fn render_plain_review(report: &ReviewReport) -> String {
         for reason in &item.reasons {
             let _ = writeln!(out, "  Reason: {reason}");
         }
+        if let Some(cmd) = &item.reverify_command {
+            let _ = writeln!(out, "  Next step: {cmd}");
+        }
     }
     if report.dismissed_count > 0 {
         let _ = writeln!(out, "Dismissed from review: {}", report.dismissed_count);
@@ -209,6 +212,178 @@ fn parse_review_args(args: &[String]) -> CliResult<Parsed<ReviewArgs>> {
             }
             other => {
                 return Err(unknown_arg_err("review", other));
+            }
+        }
+        i += 1;
+    }
+    Ok(Parsed::Value(parsed))
+}
+
+struct ReverifyArgs {
+    id: Option<NoteId>,
+    repo: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    today: Option<CalendarDate>,
+    format: StatusFormat,
+}
+
+pub(crate) fn run_reverify(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(parsed) = parse_reverify_args(args)? else {
+        return print_subcommand_help("reverify");
+    };
+    let id = parsed
+        .id
+        .ok_or_else(|| usage_err("usage: passdown reverify <id> [options]"))?;
+    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
+    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
+    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let today = match parsed.today {
+        Some(date) => date,
+        None => current_utc_date()?,
+    };
+
+    let store = NoteStore::new(paths.notes_dir, paths.state_dir);
+    let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
+    // Prefer the active team copy when both exist so shared notes report `sharing=team`
+    // and emit the `passdown share <id>` follow-up; wrong/withdrawn tombstones still win.
+    let note = store
+        .load_by_id_layered_for_audience(&id, &extra_dirs, true)
+        .map_err(|e| store_err(&e))?
+        .ok_or_else(|| usage_err(StoreError::note_not_found(id.as_str()).to_string()))?;
+
+    let report = build_reverify_report(&note, &repo.worktree_root, today);
+    match parsed.format {
+        StatusFormat::Json => {
+            let output = serde_json::to_string(&report).map_err(|err| {
+                (
+                    ExitCode::from(1),
+                    format!("failed to serialize reverify report: {err}"),
+                )
+            })?;
+            write_stdout(&format!("{output}\n"))
+        }
+        StatusFormat::Plain => write_stdout(&render_plain_reverify(&report)),
+    }
+}
+
+fn render_plain_reverify(report: &ReverifyReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Note: {} ({}, status={}, sharing={}, verdict={})",
+        report.id, report.label, report.status, report.sharing, report.verdict
+    );
+    let _ = writeln!(
+        out,
+        "Needs refresh: {}",
+        if report.needs_refresh { "yes" } else { "no" }
+    );
+    for notice in &report.notices {
+        let _ = writeln!(out, "Notice: {notice}");
+    }
+    if !report.sources.is_empty() {
+        out.push_str("Sources:\n");
+        for src in &report.sources {
+            let _ = writeln!(out, "- {}:{} [{}]", src.kind, src.location, src.state);
+            let _ = writeln!(out, "  Detail: {}", src.detail);
+            if let Some(section) = &src.recorded_section {
+                let _ = writeln!(out, "  Recorded section: {section}");
+            }
+            for quote in &src.recorded_quotes {
+                let _ = writeln!(out, "  Recorded quote: {quote}");
+            }
+            if let Some(notice) = &src.snippet_notice {
+                let _ = writeln!(out, "  Snippet notice: {notice}");
+            }
+            if let Some(snippet) = &src.current_snippet {
+                let _ = writeln!(
+                    out,
+                    "  Current snippet (lines {}-{} of {}):",
+                    snippet.start_line, snippet.end_line, snippet.total_lines
+                );
+                for (idx, line) in snippet.text.split('\n').enumerate() {
+                    let _ = writeln!(out, "    L{}: {line}", snippet.start_line + idx);
+                }
+            }
+        }
+    }
+    if let Some(cmd) = &report.suggested_command {
+        if report.command_ready {
+            out.push_str("Suggested command (ready to run after confirming body):\n");
+        } else {
+            out.push_str("Suggested command (review and adjust placeholders before running):\n");
+        }
+        let _ = writeln!(out, "  {cmd}");
+    }
+    if let Some(follow_up) = &report.follow_up {
+        let _ = writeln!(out, "Follow-up: {follow_up}");
+    }
+    out
+}
+
+fn parse_reverify_args(args: &[String]) -> CliResult<Parsed<ReverifyArgs>> {
+    let mut parsed = ReverifyArgs {
+        id: None,
+        repo: None,
+        data_dir: None,
+        today: None,
+        format: StatusFormat::Plain,
+    };
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+    while let Some(arg) = args.get(i) {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if after_double_dash {
+            if parsed.id.is_some() {
+                return Err(usage_err("usage: passdown reverify <id> [options]"));
+            }
+            parsed.id = Some(NoteId::parse(arg).map_err(|err| usage_err(err.to_string()))?);
+        } else {
+            let (flag, inline) = split_flag_inline(arg);
+            match flag {
+                "--help" | "-h" => {
+                    reject_inline_value(flag, inline)?;
+                    return Ok(Parsed::Help);
+                }
+                "--repo" => {
+                    parsed.repo = Some(PathBuf::from(next_checked_arg_inline(
+                        args, &mut i, inline, "--repo", false,
+                    )?));
+                }
+                "--data-dir" => {
+                    parsed.data_dir = Some(PathBuf::from(next_checked_arg_inline(
+                        args,
+                        &mut i,
+                        inline,
+                        "--data-dir",
+                        false,
+                    )?));
+                }
+                "--today" => {
+                    parsed.today = Some(parse_date_arg(next_checked_arg_inline(
+                        args, &mut i, inline, "--today", false,
+                    )?)?);
+                }
+                "--format" => {
+                    parsed.format = parse_plain_json_format(
+                        next_checked_arg_inline(args, &mut i, inline, "--format", false)?,
+                        "reverify",
+                    )?;
+                }
+                other if other.starts_with('-') => {
+                    return Err(unknown_arg_err("reverify", other));
+                }
+                other => {
+                    if parsed.id.is_some() {
+                        return Err(usage_err("usage: passdown reverify <id> [options]"));
+                    }
+                    parsed.id =
+                        Some(NoteId::parse(other).map_err(|err| usage_err(err.to_string()))?);
+                }
             }
         }
         i += 1;

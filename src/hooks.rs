@@ -1018,7 +1018,9 @@ fn validate_binary_path(binary_path: &Path) -> Result<&str, HookSetupError> {
     validate_command_path(binary_path).map_err(HookSetupError::InvalidBinaryPath)
 }
 
-fn quote_shell_arg(text: &str) -> String {
+/// Quote `text` for safe POSIX shell invocation when it contains special characters.
+#[must_use]
+pub fn quote_shell_arg(text: &str) -> String {
     let needs_quoting = text
         .bytes()
         .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b':')));

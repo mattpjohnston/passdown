@@ -713,7 +713,7 @@ fn all_quotes_present(haystack: &str, quotes: &[String]) -> bool {
         .all(|quote| haystack.contains(&normalize_line_endings(quote)))
 }
 
-fn read_bounded_utf8(path: &Path) -> Result<String, String> {
+pub(crate) fn read_bounded_utf8(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|err| format!("cannot open file: {err}"))?;
     let limit = MAX_SOURCE_BYTES.saturating_add(1);
     let mut buf = Vec::new();
