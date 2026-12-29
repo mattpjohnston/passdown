@@ -2706,6 +2706,32 @@ fn test_27_codex_pointer_delivery_records_pointers_only_not_full_body() -> Resul
         bodies.is_empty(),
         "Codex pointer-only hook must not record FullBody delivery: {rec}"
     );
+
+    let show = || -> Result<String, Box<dyn Error>> {
+        let out = run_cli_in(
+            &repo,
+            &[
+                "show",
+                "codex-deliv-note",
+                "--data-dir",
+                path_str(&data)?,
+                "--today",
+                TODAY,
+            ],
+        )?;
+        assert!(out.status.success(), "{out:?}");
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    let current = show()?;
+    assert!(current.contains("verdict=\"valid\"") && current.contains(spec.body));
+
+    write_file(&repo.join(spec.src), "pub fn tick() -> u64 { 2 }\n")?;
+    let stale = show()?;
+    assert!(stale.contains("verdict=\"pointers_only\""));
+    assert!(stale
+        .lines()
+        .any(|line| line.strip_prefix("- ") == Some(spec.src)));
+    assert!(!stale.contains(spec.body));
     Ok(())
 }
 
