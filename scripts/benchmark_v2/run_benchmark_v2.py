@@ -100,6 +100,25 @@ def build_schedule(
     return pairs
 
 
+def prepare_isolated_codex_home(
+    bench_dir: Path,
+    source_codex_home: Path | None = None,
+) -> Path:
+    """Create an isolated `CODEX_HOME` containing only `auth.json` when present."""
+    isolated = bench_dir / "codex-home"
+    isolated.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(isolated, 0o700)
+    if source_codex_home is None:
+        env_home = os.environ.get("CODEX_HOME")
+        source_codex_home = Path(env_home) if env_home else Path.home() / ".codex"
+    src_auth = source_codex_home / "auth.json"
+    if src_auth.is_file():
+        dst_auth = isolated / "auth.json"
+        shutil.copyfile(src_auth, dst_auth)
+        os.chmod(dst_auth, 0o600)
+    return isolated
+
+
 def _build_agent_cmd(
     agent: str,
     binary: str,
@@ -117,8 +136,11 @@ def _build_agent_cmd(
             "--permission-mode",
             "bypassPermissions",
             "--no-session-persistence",
+            "--disallowedTools",
+            "WebFetch,WebSearch",
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "-p",
             prompt,
         ]
@@ -148,7 +170,28 @@ def _build_agent_cmd(
     return cmd
 
 
+def _apply_claude_result(out: dict[str, Any], payload: dict[str, Any]) -> None:
+    out["is_error"] = bool(payload.get("is_error"))
+    out["num_turns"] = payload.get("num_turns")
+    out["duration_ms"] = payload.get("duration_ms")
+    out["duration_api_ms"] = payload.get("duration_api_ms")
+    out["total_cost_usd"] = payload.get("total_cost_usd")
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        out["input_tokens"] = usage.get("input_tokens")
+        out["output_tokens"] = usage.get("output_tokens")
+        out["cached_input_tokens"] = usage.get("cache_read_input_tokens")
+        out["cache_creation_input_tokens"] = usage.get("cache_creation_input_tokens")
+    model_usage = payload.get("modelUsage")
+    if isinstance(model_usage, dict) and model_usage:
+        out["model"] = sorted(str(k) for k in model_usage)[0]
+    if out["is_error"]:
+        out["error"] = str(payload.get("result") or "claude returned is_error=true")[:200]
+
+
 def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
+    tool_calls: dict[str, int] = {}
+    tool_sequence: list[str] = []
     out: dict[str, Any] = {
         "is_error": False,
         "num_turns": None,
@@ -160,34 +203,58 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
         "cached_input_tokens": None,
         "cache_creation_input_tokens": None,
         "model": None,
+        "tool_calls": tool_calls,
+        "tool_sequence": tool_sequence,
         "error": None,
     }
     text = stdout.strip()
     if not text:
         return out
     if agent == "claude":
+        events: list[dict[str, Any]]
         try:
-            payload = json.loads(text)
+            single = json.loads(text)
         except json.JSONDecodeError:
+            single = None
+        if isinstance(single, dict):
+            if single.get("type") == "assistant":
+                events = [single]
+            else:
+                _apply_claude_result(out, single)
+                return out
+        else:
+            events = []
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    evt = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(evt, dict):
+                    events.append(evt)
+        if not events:
             out["error"] = "invalid claude json output"
             return out
-        if isinstance(payload, dict):
-            out["is_error"] = bool(payload.get("is_error"))
-            out["num_turns"] = payload.get("num_turns")
-            out["duration_ms"] = payload.get("duration_ms")
-            out["duration_api_ms"] = payload.get("duration_api_ms")
-            out["total_cost_usd"] = payload.get("total_cost_usd")
-            usage = payload.get("usage")
-            if isinstance(usage, dict):
-                out["input_tokens"] = usage.get("input_tokens")
-                out["output_tokens"] = usage.get("output_tokens")
-                out["cached_input_tokens"] = usage.get("cache_read_input_tokens")
-                out["cache_creation_input_tokens"] = usage.get("cache_creation_input_tokens")
-            model_usage = payload.get("modelUsage")
-            if isinstance(model_usage, dict) and model_usage:
-                out["model"] = sorted(str(k) for k in model_usage)[0]
-            if out["is_error"]:
-                out["error"] = str(payload.get("result") or "claude returned is_error=true")[:200]
+        saw_result = False
+        for evt in events:
+            evt_type = evt.get("type")
+            if evt_type == "assistant":
+                message = evt.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            name = block.get("name")
+                            if isinstance(name, str) and name:
+                                tool_calls[name] = tool_calls.get(name, 0) + 1
+                                tool_sequence.append(name)
+            elif evt_type == "result":
+                saw_result = True
+                _apply_claude_result(out, evt)
+        if not saw_result:
+            out["error"] = "missing result event in claude stream-json output"
         return out
 
     turns = 0
@@ -195,14 +262,55 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
     out_tok = 0
     cached_tok = 0
     saw_usage = False
+    seen_tool_item_ids: set[str] = set()
+    active_tool_item_ids: set[str] = set()
+    seen_cmd_exec_ids: set[str] = set()
+    nested_cmd_exec_ids: set[str] = set()
     for line in text.splitlines():
         try:
             evt = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(evt, dict):
+            continue
         if not out["model"] and isinstance(evt.get("model"), str):
             out["model"] = evt["model"]
-        if evt.get("type") == "turn.completed":
+        evt_type = evt.get("type")
+        if evt_type in ("item.started", "item.completed"):
+            item = evt.get("item")
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            item_id = item.get("id")
+            if item_type == "tool_call":
+                if evt_type == "item.started" and isinstance(item_id, str):
+                    active_tool_item_ids.add(item_id)
+                elif evt_type == "item.completed" and isinstance(item_id, str):
+                    active_tool_item_ids.discard(item_id)
+                tool_name = item.get("tool")
+                if isinstance(tool_name, str) and tool_name:
+                    if isinstance(item_id, str):
+                        if item_id in seen_tool_item_ids:
+                            continue
+                        seen_tool_item_ids.add(item_id)
+                    elif evt_type == "item.completed":
+                        continue
+                    tool_calls[tool_name] = tool_calls.get(tool_name, 0) + 1
+                    tool_sequence.append(tool_name)
+            elif item_type == "command_execution":
+                if active_tool_item_ids:
+                    if isinstance(item_id, str):
+                        nested_cmd_exec_ids.add(item_id)
+                    continue
+                if isinstance(item_id, str):
+                    if item_id in nested_cmd_exec_ids or item_id in seen_cmd_exec_ids:
+                        continue
+                    seen_cmd_exec_ids.add(item_id)
+                elif evt_type == "item.completed":
+                    continue
+                tool_calls["command_execution"] = tool_calls.get("command_execution", 0) + 1
+                tool_sequence.append("command_execution")
+        elif evt_type == "turn.completed":
             turns += 1
             usage = evt.get("usage")
             if isinstance(usage, dict):
@@ -210,7 +318,7 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
                 in_tok += int(usage.get("input_tokens") or 0)
                 out_tok += int(usage.get("output_tokens") or 0)
                 cached_tok += int(usage.get("cached_input_tokens") or 0)
-        elif evt.get("type") == "error":
+        elif evt_type == "error":
             out["is_error"] = True
             out["error"] = str(evt.get("message") or "codex error")[:200]
     out["num_turns"] = turns or None
@@ -236,6 +344,9 @@ def parse_events_jsonl(events_path: Path) -> dict[str, Any]:
         "shown_events": {},
         "shown_events_by_note": {},
         "shown_verdicts_by_note": {},
+        "tool_classes": {},
+        "match_sources": {},
+        "hold_skip_reasons": {},
         "drift_pointers_only": 0,
         "pointers_emitted": 0,
     }
@@ -247,6 +358,9 @@ def parse_events_jsonl(events_path: Path) -> dict[str, Any]:
     shown_events: dict[str, int] = {}
     events_by_note: dict[str, set[str]] = {}
     verdicts_by_note: dict[str, dict[str, int]] = {}
+    tool_classes: dict[str, int] = {}
+    match_sources: dict[str, int] = {}
+    hold_skip_reasons: dict[str, int] = {}
     drift_pointers_only = 0
     pointers_emitted = 0
     for raw_line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -258,6 +372,17 @@ def parse_events_jsonl(events_path: Path) -> dict[str, Any]:
         except json.JSONDecodeError:
             telemetry["corrupt_lines"] += 1
             continue
+        if not isinstance(entry, dict):
+            continue
+        tool_class = entry.get("tool_class")
+        if isinstance(tool_class, str) and tool_class:
+            tool_classes[tool_class] = tool_classes.get(tool_class, 0) + 1
+        match_source = entry.get("match_source")
+        if isinstance(match_source, str) and match_source:
+            match_sources[match_source] = match_sources.get(match_source, 0) + 1
+        hold_skip_reason = entry.get("hold_skip_reason")
+        if isinstance(hold_skip_reason, str) and hold_skip_reason:
+            hold_skip_reasons[hold_skip_reason] = hold_skip_reasons.get(hold_skip_reason, 0) + 1
         kind = entry.get("kind")
         detail = str(entry.get("detail") or "")
         note_id = entry.get("note_id")
@@ -303,6 +428,9 @@ def parse_events_jsonl(events_path: Path) -> dict[str, Any]:
     telemetry["shown_events"] = shown_events
     telemetry["shown_events_by_note"] = {k: sorted(v) for k, v in sorted(events_by_note.items())}
     telemetry["shown_verdicts_by_note"] = {k: dict(sorted(v.items())) for k, v in sorted(verdicts_by_note.items())}
+    telemetry["tool_classes"] = dict(sorted(tool_classes.items()))
+    telemetry["match_sources"] = dict(sorted(match_sources.items()))
+    telemetry["hold_skip_reasons"] = dict(sorted(hold_skip_reasons.items()))
     telemetry["drift_pointers_only"] = drift_pointers_only
     telemetry["pointers_emitted"] = pointers_emitted
     return telemetry
@@ -397,6 +525,8 @@ def run_single(
         "cached_input_tokens": None,
         "cache_creation_input_tokens": None,
         "model": model,
+        "tool_calls": {},
+        "tool_sequence": [],
         "edited_files": [],
         "passdown": None,
     }
@@ -435,6 +565,9 @@ def run_single(
 
         cmd = _build_agent_cmd(agent, agent_bin, ws, task.prompt, model=model)
         env = fixture.isolated_git_env()
+        if agent == "codex":
+            isolated_codex_home = prepare_isolated_codex_home(bench_dir)
+            env["CODEX_HOME"] = str(isolated_codex_home)
         if arm == "passdown":
             passdown_dir = os.path.dirname(os.path.abspath(passdown_bin))
             env["PATH"] = passdown_dir + os.pathsep + env.get("PATH", "")
@@ -451,7 +584,7 @@ def run_single(
             )
             record["exit_code"] = proc.returncode
             parsed = _parse_agent_json(agent, proc.stdout)
-            record["is_error"] = bool(parsed["is_error"]) or proc.returncode != 0
+            record["is_error"] = bool(parsed["is_error"] or parsed["error"]) or proc.returncode != 0
             for field in (
                 "num_turns",
                 "duration_ms",
@@ -461,19 +594,32 @@ def run_single(
                 "output_tokens",
                 "cached_input_tokens",
                 "cache_creation_input_tokens",
+                "tool_calls",
+                "tool_sequence",
             ):
                 record[field] = parsed[field]
             if parsed["model"]:
                 record["model"] = parsed["model"]
-            if parsed["error"]:
+            if parsed["error"] and (proc.returncode == 0 or parsed["is_error"]):
                 record["error"] = parsed["error"]
             elif proc.returncode != 0:
-                err_tail = (proc.stderr or proc.stdout).strip()[:200]
+                stderr_text = proc.stderr.strip()
+                err_tail = stderr_text[:200] if stderr_text else proc.stdout.strip()[-200:]
                 record["error"] = f"exit {proc.returncode}: {err_tail}"
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             record["timed_out"] = True
             record["is_error"] = True
             record["error"] = f"timeout after {timeout_s}s"
+            raw_stdout = exc.stdout
+            if raw_stdout:
+                partial_stdout = (
+                    raw_stdout.decode("utf-8", errors="replace")
+                    if isinstance(raw_stdout, (bytes, bytearray))
+                    else str(raw_stdout)
+                )
+                partial = _parse_agent_json(agent, partial_stdout)
+                record["tool_calls"] = partial["tool_calls"]
+                record["tool_sequence"] = partial["tool_sequence"]
         finally:
             record["agent_wall_ms"] = int((time.monotonic() - t_agent) * 1000)
 
@@ -524,6 +670,10 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
         for r in recs
         if isinstance(r.get("cache_creation_input_tokens"), (int, float))
     ]
+    tool_calls_total: dict[str, int] = {}
+    for r in recs:
+        for tool_name, count in (r.get("tool_calls") or {}).items():
+            tool_calls_total[tool_name] = tool_calls_total.get(tool_name, 0) + int(count)
     out: dict[str, Any] = {
         "total": n,
         "passed": passed,
@@ -541,6 +691,7 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
         "cache_creation_input_tokens_total": (
             int(sum(cache_create_tok_vals)) if cache_create_tok_vals else None
         ),
+        "tool_calls": dict(sorted(tool_calls_total.items())),
         "agent_wall_ms": _stats_summary(
             [r["agent_wall_ms"] for r in recs if isinstance(r.get("agent_wall_ms"), (int, float))]
         ),
@@ -555,6 +706,9 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
         verdicts: dict[str, int] = {}
         deliveries: dict[str, int] = {}
         shown_events: dict[str, int] = {}
+        tool_classes: dict[str, int] = {}
+        match_sources: dict[str, int] = {}
+        hold_skip_reasons: dict[str, int] = {}
         hook_seen = 0
         shown = 0
         manual_show = 0
@@ -578,6 +732,12 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
                 deliveries[k] = deliveries.get(k, 0) + int(v)
             for k, v in (pd.get("shown_events") or {}).items():
                 shown_events[k] = shown_events.get(k, 0) + int(v)
+            for k, v in (pd.get("tool_classes") or {}).items():
+                tool_classes[k] = tool_classes.get(k, 0) + int(v)
+            for k, v in (pd.get("match_sources") or {}).items():
+                match_sources[k] = match_sources.get(k, 0) + int(v)
+            for k, v in (pd.get("hold_skip_reasons") or {}).items():
+                hold_skip_reasons[k] = hold_skip_reasons.get(k, 0) + int(v)
         out["passdown"] = {
             "hook_seen": hook_seen,
             "shown": shown,
@@ -589,6 +749,9 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
             "verdicts": verdicts,
             "deliveries": deliveries,
             "shown_events": shown_events,
+            "tool_classes": dict(sorted(tool_classes.items())),
+            "match_sources": dict(sorted(match_sources.items())),
+            "hold_skip_reasons": dict(sorted(hold_skip_reasons.items())),
         }
     return out
 
