@@ -991,6 +991,12 @@ fn assert_share_cli_today_boundary(
         "{}",
         String::from_utf8_lossy(&ok_on_expiry.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&ok_on_expiry.stdout)
+            .contains("Date: 2027-01-15 (overridden via --today)"),
+        "{}",
+        String::from_utf8_lossy(&ok_on_expiry.stdout)
+    );
 
     let blocked_after = run_share_cmd(
         repo,

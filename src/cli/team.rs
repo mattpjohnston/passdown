@@ -271,7 +271,9 @@ pub(crate) fn run_share(args: &[String]) -> CliResult<()> {
     .map_err(|e| share_err(&e))?;
 
     match outcome {
-        ShareOutcome::Preview(plan) => write_stdout(&format_share_preview(&plan, today)),
+        ShareOutcome::Preview(plan) => {
+            write_stdout(&format_share_preview(&plan, today, parsed.today.is_some()))
+        }
         ShareOutcome::Shared(plan) => {
             let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
             log_event_best_effort(
@@ -302,7 +304,7 @@ pub(crate) fn run_share(args: &[String]) -> CliResult<()> {
     }
 }
 
-fn format_share_preview(plan: &SharePlan, today: CalendarDate) -> String {
+fn format_share_preview(plan: &SharePlan, today: CalendarDate, today_overridden: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Status: preview (nothing written)");
     let _ = writeln!(out, "ID: {}", plan.note.header.id);
@@ -314,6 +316,9 @@ fn format_share_preview(plan: &SharePlan, today: CalendarDate) -> String {
     let _ = writeln!(out, "Sharing: team");
     let _ = writeln!(out, "Target: {}", plan.target_kind.as_str());
     let _ = writeln!(out, "Destination: {}", plan.destination.display());
+    if today_overridden {
+        let _ = writeln!(out, "Date: {today} (overridden via --today)");
+    }
     if let Some(prev_sha) = &plan.replaced_content_sha256 {
         let _ = writeln!(
             out,

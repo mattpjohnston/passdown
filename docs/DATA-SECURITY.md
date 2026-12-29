@@ -46,7 +46,7 @@ Passdown separates private state from repository checkouts.
 
 - Running Passdown commands or hooks against a repository without `passdown init` does nothing and emits no notes.
 - `passdown init` writes only under `<data_dir>/projects/<project_id>/` and leaves the git checkout untouched.
-- Note writes modify repository files only when a user explicitly approves `passdown share <id> --confirm <digest>` (expired notes remain blocked unless `--allow-expired` is passed) or `passdown handover --from <owner> (--to <new-owner> | --archive) --confirm <digest>`, where `<digest>` is the SHA-256 hash of the reviewed approval preview.
+- Note writes modify repository files only when a user explicitly approves `passdown share <id> --confirm <digest>` (expired notes remain blocked relative to the current UTC date, or `--today`, unless `--allow-expired` is passed) or `passdown handover --from <owner> (--to <new-owner> | --archive) --confirm <digest>`, where `<digest>` is the SHA-256 hash of the reviewed approval preview.
 - `passdown agents-index` previews by default (`--check` exits non-zero on drift) and modifies `<repo>/AGENTS.md` only when `--write` is passed. It reads only team-shared layers (`.passdown/notes/` and external repo `notes/`), never private notes.
 - Explicit-path commands `passdown setup-hooks --settings <path>`, `passdown open --output <path>`, and `passdown guard promote <id> --guards-dir <dir>` write to the path provided by the caller.
 - Withdrawal leaves a tombstone that clears the body, trigger phrases, `not_read` entries, quotes, and section metadata, and blocks revival from older copies across layers.

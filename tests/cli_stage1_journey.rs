@@ -4131,3 +4131,62 @@ fn secret_shaped_valid_note_id_and_source_version_are_redacted() -> Result<(), B
     }
     Ok(())
 }
+
+#[test]
+fn show_external_version_redacts_secret_location() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    make_fake_git_repo(&repo, "main", Some("https://example.test/org/extver.git"))?;
+    let _ = init_repo(&repo, &data)?;
+    let r = path_str(&repo)?;
+    let d = path_str(&data)?;
+    let keep_out = run_cli(
+        &[
+            "keep",
+            "--repo",
+            r,
+            "--data-dir",
+            d,
+            "--id",
+            "ext-ver-redact",
+            "--label",
+            "why",
+            "--pin",
+            "document=https://docs.example.test/api",
+            "--source",
+            "external:https://docs.example.test/api",
+            "--quote",
+            "rate limit",
+            "--body",
+            "API note.",
+        ],
+        b"",
+        None,
+        &[],
+    )?;
+    assert!(keep_out.status.success());
+    let secret = synthetic_gh_token();
+    let ext_ver = format!("{secret}=v1");
+    let out = run_cli(
+        &[
+            "show",
+            "--repo",
+            r,
+            "--data-dir",
+            d,
+            "--external-version",
+            &ext_ver,
+            "ext-ver-redact",
+        ],
+        b"",
+        None,
+        &[],
+    )?;
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains(&secret) && stderr.contains("[redacted]"),
+        "stderr={stderr}"
+    );
+    Ok(())
+}
