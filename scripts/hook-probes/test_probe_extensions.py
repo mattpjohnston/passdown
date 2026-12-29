@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -358,6 +360,60 @@ class CliAndSubprocessTests(unittest.TestCase):
             child_pid = int(pid_file.read_text(encoding="utf-8").strip())
             with self.assertRaises(ProcessLookupError):
                 os.kill(child_pid, 0)
+
+    def test_run_probe_sigint_kills_child_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "child.pid"
+            fake = _write_exec(
+                Path(td) / "fake-sigint-hang",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import subprocess, sys, time\n"
+                    "if sys.argv[1:] == ['--version']:\n"
+                    "    sys.stdout.write('2.7.0-fake\\n')\n"
+                    "    raise SystemExit(0)\n"
+                    "child = subprocess.Popen(['sleep', '30'])\n"
+                    f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
+                    "time.sleep(30)\n"
+                ),
+            )
+            runner_code = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(HERE)!r})\n"
+                "import probe_extensions\n"
+                f"probe_extensions.run_probe('opencode', {str(fake)!r}, dry_run=False, keep_tmp=False, timeout_s=30)\n"
+            )
+            runner = subprocess.Popen(
+                [sys.executable, "-c", runner_code],
+                env={**os.environ, "TMPDIR": td},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while not pid_file.is_file() or not pid_file.read_text(encoding="utf-8").strip():
+                if runner.poll() is not None or time.monotonic() >= deadline:
+                    _, stderr = runner.communicate()
+                    self.fail(f"fake probe child did not start (rc={runner.returncode}): {stderr}")
+                time.sleep(0.02)
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            os.killpg(runner.pid, signal.SIGINT)
+            runner.communicate(timeout=10)
+            self.assertNotEqual(runner.returncode, 0)
+            self.assertEqual(list(Path(td).glob("passdown-probe-opencode-*")), [])
+            reap_deadline = time.monotonic() + 2.0
+            while True:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                if time.monotonic() >= reap_deadline:
+                    os.kill(child_pid, signal.SIGKILL)
+                    self.fail(f"orphaned child process {child_pid} still alive after SIGINT")
+                time.sleep(0.02)
 
 
 if __name__ == "__main__":

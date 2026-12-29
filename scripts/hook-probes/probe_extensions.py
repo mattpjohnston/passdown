@@ -167,13 +167,15 @@ def _run_with_timeout(
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
         return proc.returncode, stdout, stderr, False
-    except subprocess.TimeoutExpired:
+    except BaseException as exc:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         stdout, stderr = proc.communicate()
-        return -1, stdout, stderr, True
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return -1, stdout, stderr, True
+        raise
 
 
 def make_pi_extension_source() -> str:
