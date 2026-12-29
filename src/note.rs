@@ -9,7 +9,8 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use crate::sanitize::{sanitize_single_line_capped, sanitize_text};
 use crate::secrets::{redact_if_secret, sanitize_or_redact_secret};
 use crate::section::{
-    find_section, is_markdown_path, is_valid_sha256_hex, normalize_line_endings, split_sections,
+    find_section, is_markdown_path, is_valid_sha256_hex, normalize_heading_query,
+    normalize_line_endings, split_sections,
 };
 
 /// Maximum accepted note file size (1 MiB).
@@ -867,14 +868,19 @@ fn validate_quotes_impl(
             )));
         }
         let sections = split_sections(path_hint, &normalized);
-        let section = find_section(&sections, Some(heading.trim())).ok_or_else(|| {
-            NoteError::SectionNotFound(sanitize_or_redact_secret(
-                "section",
-                heading,
-                160,
-                "[redacted]",
-            ))
-        })?;
+        let section = find_section(&sections, Some(heading.trim()))
+            .or_else(|| {
+                normalize_heading_query(heading)
+                    .and_then(|norm| find_section(&sections, Some(norm)))
+            })
+            .ok_or_else(|| {
+                NoteError::SectionNotFound(sanitize_or_redact_secret(
+                    "section",
+                    heading,
+                    160,
+                    "[redacted]",
+                ))
+            })?;
         (
             section.content.clone(),
             Some(SectionRef {

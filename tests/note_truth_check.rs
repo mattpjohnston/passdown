@@ -6,7 +6,8 @@ use std::process::Command;
 
 use common::{run_cli, write_file};
 use passdown::note::{
-    load_note_by_id, parse_note, CalendarDate, Label, NoteError, NoteId, DIRECT_OPEN_BANNER,
+    load_note_by_id, parse_note, validate_quotes_for_source, CalendarDate, Label, NoteError,
+    NoteId, DIRECT_OPEN_BANNER,
 };
 use passdown::render::{render_outcome, OutputFormat};
 use passdown::sanitize::{escape_wrapper_tags, sanitize_single_line, sanitize_text};
@@ -2045,5 +2046,92 @@ fn verified_command_claims_hub_and_pr_check_surface_exit_code() -> Result<(), Bo
         "{plain}"
     );
     assert!(json.contains("command failed (exit_code=101)"), "{json}");
+    Ok(())
+}
+
+#[test]
+fn markdown_section_query_strips_optional_leading_hashes() -> Result<(), Box<dyn Error>> {
+    let doc = "\
+# Overview
+Top line.
+
+### Claude Code
+Use hooks carefully.
+
+# #define FOO
+Macro rule.
+
+## # of Workers
+Worker count rule.
+
+## # of Retries
+Retry count rule.
+
+## of Retries
+Plain retries rule.
+";
+    let sections = split_sections("docs/agents.md", doc);
+
+    for query in [
+        "Claude Code",
+        "### Claude Code",
+        "##   Claude Code  ",
+        "###\tClaude Code",
+        "###\u{00a0}Claude Code",
+    ] {
+        let sec_ref = validate_quotes_for_source(
+            "docs/agents.md",
+            doc,
+            Some(query),
+            &["Use hooks carefully.".to_owned()],
+        )?
+        .ok_or("missing SectionRef")?;
+        assert_eq!(sec_ref.heading.as_deref(), Some("Claude Code"));
+    }
+
+    let workers = validate_quotes_for_source(
+        "docs/agents.md",
+        doc,
+        Some("# of Workers"),
+        &["Worker count rule.".to_owned()],
+    )?
+    .ok_or("missing # of Workers SectionRef")?;
+    assert_eq!(workers.heading.as_deref(), Some("# of Workers"));
+    assert!(find_section(&sections, workers.heading.as_deref()).is_some());
+
+    let retries = validate_quotes_for_source(
+        "docs/agents.md",
+        doc,
+        Some("# of Retries"),
+        &["Retry count rule.".to_owned()],
+    )?
+    .ok_or("missing # of Retries SectionRef")?;
+    assert_eq!(retries.heading.as_deref(), Some("# of Retries"));
+
+    let macro_sec = find_section(&sections, Some("#define FOO")).ok_or("missing #define FOO")?;
+    assert_eq!(macro_sec.heading.as_deref(), Some("#define FOO"));
+    assert!(find_section(&sections, Some("### Claude Code")).is_none());
+
+    for rejected in [
+        "###   ",
+        "###",
+        "   ",
+        "",
+        "### claude code",
+        "####### Claude Code",
+    ] {
+        assert!(
+            matches!(
+                validate_quotes_for_source(
+                    "docs/agents.md",
+                    doc,
+                    Some(rejected),
+                    &["Use hooks carefully.".to_owned()],
+                ),
+                Err(NoteError::SectionNotFound(_))
+            ),
+            "expected SectionNotFound for {rejected:?}"
+        );
+    }
     Ok(())
 }
