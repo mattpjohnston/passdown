@@ -6,15 +6,16 @@ They resolve past `agent-launch` PATH wrappers (and support `--claude-bin`,
 `--agy-bin`, and `--codex-bin` overrides, normalizing relative paths that
 contain `/` before changing into the workspace) so live probes invoke the
 underlying agent binaries directly without modifying global agent configuration
-or running sessions. For Codex probes that run with `bypass_hook_trust=True`,
-`_build_codex_cmd` passes an inline
+or running sessions. For Codex probes that run with `bypass_hook_trust=True`, `_build_codex_cmd`
+passes an inline
 `-c 'projects = { "<realpath>" = { trust_level = "trusted" } }'` override
-before `exec` instead of editing `~/.codex`; `trust_gate_without_bypass` omits
-that override, and `trust_gate_project_trust_only` passes that inline override
-with `--ignore-user-config` and `-s read-only` while omitting
-`--dangerously-bypass-hook-trust` (verified standalone against
-`codex-cli 0.180.0` on `2026-12-27`: `exit_code: 0`, `hooks_fired_count: 0`,
-`hook_applied_count: 0`, `trust_gate_blocked_hooks: true`).
+before `exec` instead of editing `~/.codex`. The `trust_gate_without_bypass`
+case omits that override. The `trust_gate_project_trust_only` case passes
+that override with `--ignore-user-config` and `-s read-only`, and omits
+`--dangerously-bypass-hook-trust`. In `results/latest.json` for
+`codex-cli 0.180.0`, `trust_gate_project_trust_only` recorded `status: "ok"`,
+`exit_code: 0`, `hooks_fired_count: 0`, `hook_applied_count: 0`, and
+`trust_gate_blocked_hooks: true`.
 
 ## Usage
 
