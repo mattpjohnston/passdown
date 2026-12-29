@@ -346,6 +346,62 @@ pub fn validate_path_glob(raw: &str) -> Result<String, GuardError> {
     Ok(norm.to_owned())
 }
 
+/// Maximum byte length accepted for a `PinKind::Glob` pattern.
+pub const MAX_GLOB_PATTERN_BYTES: usize = 256;
+/// Maximum slash-separated segments accepted in a `PinKind::Glob` pattern.
+pub const MAX_GLOB_SEGMENTS: usize = 32;
+/// Maximum `*` wildcard characters accepted in a `PinKind::Glob` pattern.
+pub const MAX_GLOB_WILDCARDS: usize = 16;
+/// Maximum byte length evaluated by [`bounded_glob_matches`].
+pub const MAX_GLOB_PATH_BYTES: usize = 1024;
+/// Maximum slash-separated segments evaluated by [`bounded_glob_matches`].
+pub const MAX_GLOB_PATH_SEGMENTS: usize = 64;
+/// Maximum DP table cells (`glob_segs * path_segs`) evaluated by [`bounded_glob_matches`].
+pub const MAX_GLOB_DP_CELLS: usize = 2048;
+
+/// Validate a safe repo-relative path or `*`/`**` glob pattern with byte,
+/// segment, and wildcard bounds for `PinKind::Glob` pins.
+///
+/// # Errors
+///
+/// Returns [`GuardError::UnsafePath`] when path validation or complexity bounds fail.
+pub fn validate_bounded_pin_glob(raw: &str) -> Result<String, GuardError> {
+    let norm = validate_path_glob(raw)?;
+    let seg_count = norm.split('/').filter(|s| !s.is_empty()).count();
+    let wildcard_count = norm.bytes().filter(|&b| b == b'*').count();
+    if norm.len() > MAX_GLOB_PATTERN_BYTES
+        || seg_count > MAX_GLOB_SEGMENTS
+        || wildcard_count > MAX_GLOB_WILDCARDS
+    {
+        return Err(GuardError::UnsafePath(sanitize_or_redact_secret(
+            "glob",
+            raw,
+            160,
+            "[redacted]",
+        )));
+    }
+    Ok(norm)
+}
+
+/// Match a path against a glob pattern within byte, segment, wildcard, and DP-cell caps.
+#[must_use]
+pub fn bounded_glob_matches(glob: &str, path: &str) -> bool {
+    if glob.len() > MAX_GLOB_PATTERN_BYTES || path.len() > MAX_GLOB_PATH_BYTES {
+        return false;
+    }
+    let glob_segs = glob.split('/').filter(|s| !s.is_empty()).count();
+    let file_segs = path.split('/').filter(|s| !s.is_empty()).count();
+    if glob_segs == 0
+        || glob_segs > MAX_GLOB_SEGMENTS
+        || file_segs > MAX_GLOB_PATH_SEGMENTS
+        || glob.bytes().filter(|&b| b == b'*').count() > MAX_GLOB_WILDCARDS
+        || glob_segs.saturating_mul(file_segs) > MAX_GLOB_DP_CELLS
+    {
+        return false;
+    }
+    glob_matches(glob, path)
+}
+
 /// Match a validated repo-relative path against a validated path prefix or glob.
 #[must_use]
 pub fn glob_matches(glob: &str, path: &str) -> bool {

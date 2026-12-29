@@ -1543,6 +1543,7 @@ const fn pin_kind_str(kind: PinKind) -> &'static str {
     match kind {
         PinKind::File => "file",
         PinKind::Folder => "folder",
+        PinKind::Glob => "glob",
         PinKind::Document => "document",
         PinKind::WebPage => "web_page",
         PinKind::Command => "command",

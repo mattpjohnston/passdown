@@ -855,6 +855,7 @@ fn select_codex_target_label(matched_notes: &[&Note], query: &ExactMatchQuery) -
     match chosen {
         Some(PinKind::File) => "this file",
         Some(PinKind::Folder) => "this folder",
+        Some(PinKind::Glob) => "this path pattern",
         Some(PinKind::Document) => "this document",
         Some(PinKind::WebPage) => "this web page",
         Some(PinKind::Command) => "this command",
@@ -875,7 +876,7 @@ fn record_pin_kind(kind: PinKind, slot: &mut Option<PinKind>, mixed: &mut bool) 
 fn pin_kind_relevant_to_query(kind: PinKind, label: Label, query: &ExactMatchQuery) -> bool {
     match kind {
         PinKind::File => !query.paths.is_empty() || query.prompt_text.is_some(),
-        PinKind::Folder => !query.paths.is_empty(),
+        PinKind::Folder | PinKind::Glob => !query.paths.is_empty(),
         PinKind::Document => {
             !query.paths.is_empty() || !query.urls.is_empty() || query.prompt_text.is_some()
         }

@@ -47,7 +47,7 @@ Usage:
 Options for `keep`:
   --id <id>                       Explicit note ID ([a-z0-9_-], cannot start with '-')
   --label <label>                 why, dont (or don't), how, map, or handoff
-  --pin <kind>=<value>            Pin target (file, folder, document, web_page, command, workflow, branch; inferred from --source when omitted)
+  --pin <kind>=<value>            Pin target (file, folder, glob, document, web_page, command, workflow, branch; inferred from --source when omitted)
   --source <kind>:<loc>           Source backing the note (code, script, command, external)
   --source-version <loc>=<ver>    Record source version string for <loc>
   --quote <text>                  Verbatim quote from source (repeatable)

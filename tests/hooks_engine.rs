@@ -3903,3 +3903,231 @@ fn inspect_hooks_preserves_windows_backslashes_and_setup_hooks_checks_repo_relat
     }
     Ok(())
 }
+
+fn b1_fixture_notes() -> Result<Vec<passdown::note::Note>, Box<dyn Error>> {
+    use passdown::note::{
+        CalendarDate, Evidence, Label, Note, NoteHeader, PinKind, PinTarget, Sharing, Source,
+        SourceKind, Status,
+    };
+    use passdown::section::sha256_normalized;
+
+    let make = |id_raw: &str, kind, pin_val: &str, src_kind, loc: &str, body: &str| {
+        Ok::<Note, Box<dyn Error>>(Note {
+            header: NoteHeader {
+                id: NoteId::parse(id_raw)?,
+                label: Label::Why,
+                evidence: Evidence::Measured,
+                owner: "alice".to_owned(),
+                author: "agent".to_owned(),
+                status: Status::Active,
+                status_reason: None,
+                sharing: Sharing::Private,
+                created: CalendarDate::new(2026, 12, 29)?,
+                last_worked_on: None,
+                expires: None,
+                links: Vec::new(),
+                trigger_phrases: Vec::new(),
+                not_read: Vec::new(),
+                pinned_to: vec![PinTarget {
+                    kind,
+                    value: pin_val.to_owned(),
+                }],
+                sources: vec![Source {
+                    kind: src_kind,
+                    location: loc.to_owned(),
+                    version: None,
+                    file_sha256: Some(sha256_normalized("retry backoff line\n")),
+                    quotes: vec!["retry backoff line".to_owned()],
+                    section: None,
+                    command_claim: None,
+                }],
+            },
+            body: body.to_owned(),
+        })
+    };
+
+    Ok(vec![
+        make(
+            "n-retry",
+            PinKind::File,
+            "src/retry.rs",
+            SourceKind::Code,
+            "src/retry.rs",
+            "Retry cap rationale.",
+        )?,
+        make(
+            "n-auth",
+            PinKind::File,
+            "src/auth.rs",
+            SourceKind::Code,
+            "src/auth.rs",
+            "Auth invariant.",
+        )?,
+        make(
+            "n-api",
+            PinKind::Glob,
+            "src/api/**/*.ts",
+            SourceKind::Code,
+            "src/api/users.ts",
+            "API convention.",
+        )?,
+        make(
+            "n-docs",
+            PinKind::Folder,
+            "docs",
+            SourceKind::Code,
+            "docs/architecture.md",
+            "Docs note.",
+        )?,
+        make(
+            "n-scripts",
+            PinKind::Folder,
+            "scripts",
+            SourceKind::Script,
+            "scripts/check.sh",
+            "Scripts note.",
+        )?,
+    ])
+}
+
+fn post_tool_paths(
+    repo: &Path,
+    cmd: &str,
+    response: &str,
+    simulate_pre_b1_error_gate: bool,
+) -> Result<(Vec<String>, Vec<String>), Box<dyn Error>> {
+    let mut payload = json!({
+        "hook_event_name": "PostToolUse",
+        "cwd": path_str(repo)?,
+        "tool_name": "Bash",
+        "tool_input": { "command": cmd },
+        "tool_response": response,
+    });
+    if simulate_pre_b1_error_gate {
+        payload["error"] = json!("baseline-gate");
+    }
+    let raw = serde_json::to_vec(&payload)?;
+    let ev = parse_hook_event(
+        AgentKind::Claude,
+        "PostToolUse",
+        &raw,
+        DEFAULT_MAX_HOOK_BYTES,
+    )?;
+    let targets = extract_targets(&ev, Some(repo));
+    Ok((targets.paths, targets.errors))
+}
+
+fn b1_cases<'a>(
+    listing_output: &'a str,
+    grep_output: &'a str,
+    cat_output: &'a str,
+    diff_output: &'a str,
+) -> Vec<(&'static str, &'a str, bool)> {
+    vec![
+        ("ls", listing_output, true),
+        ("ls -la", listing_output, true),
+        ("ls src", "src/retry.rs\nsrc/auth.rs\n", true),
+        ("find . -maxdepth 3 -type f", listing_output, true),
+        ("fd", listing_output, true),
+        ("fd -e rs", listing_output, true),
+        ("fd -ex", listing_output, true),
+        ("fd -e rs src", "src/retry.rs\nsrc/auth.rs\n", true),
+        ("tree -L 2", listing_output, true),
+        ("dir /b", listing_output, true),
+        ("git status", listing_output, true),
+        ("git status --short", listing_output, true),
+        ("git -C . status -s", listing_output, true),
+        ("git ls-files", listing_output, true),
+        ("git ls-tree --name-only HEAD", listing_output, true),
+        ("git ls-files | head -n 10", listing_output, true),
+        ("git ls-files | sort -k 2", listing_output, true),
+        ("git ls-files | sort -ko", listing_output, true),
+        ("cd src && ls -la", "src/retry.rs\nsrc/auth.rs\n", true),
+        ("rg retry", grep_output, false),
+        ("grep -n backoff src", grep_output, false),
+        ("cat src/retry.rs", cat_output, false),
+        ("git diff", diff_output, false),
+        ("git status -v", diff_output, false),
+        ("find src -type f -exec grep retry {} +", grep_output, false),
+        ("fd -x grep retry", grep_output, false),
+        ("fd -Hx grep retry", grep_output, false),
+        ("fd -X wc -l", listing_output, false),
+        ("fd --exec grep retry", grep_output, false),
+        ("fd --exec-batch=cat", listing_output, false),
+        ("fd -e rs -x grep retry", grep_output, false),
+        ("ls && cat src/retry.rs", listing_output, false),
+        ("git status && git diff", diff_output, false),
+        ("ls | grep retry", grep_output, false),
+        ("git ls-files | xargs cat", grep_output, false),
+        ("git ls-files | sort -o out.txt", listing_output, false),
+        ("git ls-files | sort -oout.txt", listing_output, false),
+        ("git ls-files | sort --output=out.txt", listing_output, false),
+        ("git ls-files | sort -ro out.txt", listing_output, false),
+        (
+            "ls missing_dir",
+            "Command exited with code 2.\nls: cannot access 'missing_dir': No such file or directory\nsrc/retry.rs\n",
+            false,
+        ),
+    ]
+}
+
+#[test]
+fn post_tool_use_suppresses_listing_noise_and_preserves_reads_searches_diffs_and_errors(
+) -> Result<(), Box<dyn Error>> {
+    use passdown::store::{match_notes_exact, ExactMatchQuery};
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let files = [
+        "src/retry.rs",
+        "src/auth.rs",
+        "src/api/users.ts",
+        "src/api/v1/billing.ts",
+        "src/api/v1/tokens.ts",
+        "src/web/app.ts",
+        "docs/architecture.md",
+        "docs/ops.md",
+        "scripts/check.sh",
+        "scripts/deploy.sh",
+        "Cargo.toml",
+        "README.md",
+    ];
+    for file in files {
+        write_file(&repo.join(file), "retry backoff line\n")?;
+    }
+    let listing_output = files.join("\n");
+    let grep_output = "src/retry.rs:1:retry backoff line\nsrc/auth.rs:1:retry backoff line\n";
+    let cat_output = "pub fn retry() {}\n// see docs/architecture.md\n";
+    let diff_output = "--- a/src/retry.rs\n+++ b/src/retry.rs\n@@ -1 +1 @@\nsrc/auth.rs\n";
+    let notes = b1_fixture_notes()?;
+
+    for (cmd, response, expect_suppressed) in
+        b1_cases(&listing_output, grep_output, cat_output, diff_output)
+    {
+        let (before_paths, _) = post_tool_paths(&repo, cmd, response, true)?;
+        let (after_paths, after_errors) = post_tool_paths(&repo, cmd, response, false)?;
+        let after_notes = match_notes_exact(
+            &notes,
+            &ExactMatchQuery {
+                paths: after_paths.clone(),
+                ..ExactMatchQuery::default()
+            },
+        );
+        if expect_suppressed {
+            assert!(after_paths.len() < before_paths.len(), "cmd={cmd}");
+            if matches!(cmd, "ls src" | "cd src && ls -la" | "fd -e rs src") {
+                assert_eq!(after_paths, vec!["src"], "cmd={cmd}");
+                assert!(after_notes.is_empty(), "cmd={cmd}");
+            } else {
+                assert!(after_paths.is_empty(), "cmd={cmd} after={after_paths:?}");
+                assert!(after_notes.is_empty(), "cmd={cmd}");
+            }
+        } else {
+            assert_eq!(after_paths, before_paths, "cmd={cmd}");
+            if cmd == "ls missing_dir" {
+                assert_eq!(after_errors.len(), 1);
+            }
+        }
+    }
+    Ok(())
+}

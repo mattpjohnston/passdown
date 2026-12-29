@@ -1049,6 +1049,7 @@ fn parse_pin_arg(raw: &str) -> CliResult<PinTarget> {
     let kind = match kind_raw {
         "file" => PinKind::File,
         "folder" => PinKind::Folder,
+        "glob" => PinKind::Glob,
         "document" => PinKind::Document,
         "web_page" => PinKind::WebPage,
         "command" => PinKind::Command,
@@ -1056,7 +1057,7 @@ fn parse_pin_arg(raw: &str) -> CliResult<PinTarget> {
         "branch" => PinKind::Branch,
         _ => {
             return Err(usage_err(
-                "invalid --pin kind; expected file, folder, document, web_page, command, workflow, or branch",
+                "invalid --pin kind; expected file, folder, glob, document, web_page, command, workflow, or branch",
             ));
         }
     };
