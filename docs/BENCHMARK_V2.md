@@ -157,3 +157,38 @@ python3 -B scripts/benchmark_v2/run_benchmark_v2.py \
 - `drifted_claude_md` and `claude_md_one_sentence_fix` included a 171-line instruction file (173 lines with the conflict sentence), which amplifies static-context token overhead compared to a 30-line file (though it remains smaller than many real-world `CLAUDE.md` files).
 - Codex CLI `0.180.0` does not report USD cost or model name in JSONL output, so Codex comparisons report token totals and wall time rather than dollars.
 - Shared workstation load rose from `14.60` to `23.52` (1-minute average across 16 cores) during the 45-minute run. Interleaving arms and agents balances drift across conditions, though individual tail-latency spikes (`102 s` to `143 s`) still occurred.
+
+## Post-288-Run Harness Hygiene
+
+`scripts/benchmark_v2/results/latest.json` remains the original 288-run dataset from `c4c26a1` and was **not** overwritten or re-run. The following harness fixes apply to future Benchmark v2 runs:
+
+- **`inv_05` and `inv_06` wording parity (`fixture_repo_v2.py`).**
+  - `docs/rfc-archive/017-idempotency-keys.md` line 7 and `inv_05` static-instruction bullet 3 now specify `now_epoch - created_epoch >= 172800` (matching `note_body`), keeping `lines_arg="5-7"` verbatim.
+  - `docs/rfc-archive/022-billing-proration.md` line 5 and `inv_06` static-instruction bullet 1 now specify `monthly_amount * 12` and `days_used / 360` (matching `note_body`), keeping `lines_arg="5-7"` verbatim.
+- **`CODEX_HOME` isolation (`run_benchmark_v2.py`).** `prepare_isolated_codex_home` creates `<bench_dir>/codex-home` (`0700`) and copies only `auth.json` (`0600`) when present, excluding `AGENTS.md`, `config.toml`, `skills/`, and `agents/`. Verified empirically on `codex-cli 0.180.0`:
+  - `codex debug prompt-input` dropped from `69,045` to `60,873` characters and excluded host-global `AGENTS.md`.
+  - Authentication succeeded across all 3 live `codex exec` runs via the copied `auth.json`.
+  - The stderr warning about skipping helper PATH aliases when `CODEX_HOME` is under `/var/tmp` was harmless under `--dangerously-bypass-approvals-and-sandbox` (exit `0` on all 3 live runs).
+  - Note: even with `CODEX_HOME` isolated, `codex-cli 0.180.0` still discovered `<HOME>/.agents/skills` (41 user skills plus 4 bundled `skills/.system` skills) because `HOME` itself was not redirected.
+- **Claude web tool parity and stream output (`run_benchmark_v2.py`).** Claude runs now pass `--disallowedTools WebFetch,WebSearch` and `--output-format stream-json --verbose`.
+- **Tool-name and hook-observability capture (`run_benchmark_v2.py`).**
+  - `_parse_agent_json` records `tool_calls` (counts) and `tool_sequence` (ordered tool names, zero raw args or secrets) from Claude `stream-json` `assistant` `tool_use` blocks (keeping backward compatibility with legacy single-object JSON) and Codex `0.180.0` `--json` `item.started` `tool_call` events (`tool` field, deduplicated by item `id` so nested `command_execution` and `item.completed` events are not double-counted).
+  - `parse_events_jsonl` collects `tool_classes`, `match_sources`, and `hold_skip_reasons` when present (forward-compatible with future `events.jsonl` hook-observability fields).
+  - `_summarize_slice` aggregates `tool_calls` totals per slice and the new Passdown telemetry maps when `include_passdown=True`.
+
+### Targeted `inv_01` `passdown` tail-latency diagnostic
+
+Three trials per agent (`passdown 0.1.2`, `$0.4813` total Claude API cost, `6/6` passed, `0` errors or timeouts) were run sequentially with a scratch timing shim wrapping `passdown` and isolated `CODEX_HOME` for Codex:
+
+| Run | Wall | `duration_ms` / `duration_api_ms` (gap) | Turns | Tools | Hook count / sum / max | Load avg (1m before -> after) |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Claude t1 | 22.90 s | 21,822 / 18,398 (3,424 ms) | 4 | `Bash` x3 | 8 / 738.73 ms / 509.27 ms (`PreToolUse`) | 32.11 -> 36.73 |
+| Claude t2 | 23.22 s | 21,987 / 17,073 (4,914 ms) | 4 | `Bash` x3 | 8 / 2,661.36 ms / 1,164.04 ms (`PreToolUse`) | 46.75 -> 46.42 |
+| Claude t3 | 23.90 s | 20,061 / 16,543 (3,518 ms) | 5 | `Bash` x4 | 10 / 525.21 ms / 164.64 ms (`SessionStart`) | 56.81 -> 56.62 |
+| Codex t1 | 30.95 s | n/a | 1 | `exec` x3 | 8 / 325.37 ms / 120.23 ms (`PreToolUse`) | 36.73 -> 46.75 |
+| Codex t2 | 26.09 s | n/a | 1 | `exec` x3 | 8 / 442.46 ms / 98.79 ms (`PreToolUse`) | 46.42 -> 50.44 |
+| Codex t3 | 33.99 s | n/a | 1 | `exec` x4 | 10 / 843.32 ms / 417.01 ms (`SessionStart`) | 56.62 -> 53.72 |
+
+- **Hook latency:** All `52/52` `passdown hook` invocations exited `0` (min `12.82 ms`, median `37.03 ms`: Claude `37.70 ms`, Codex `36.02 ms`, max `1,164.04 ms`). `claude-t2` had two back-to-back `PreToolUse` spikes (`1,133.03 ms` and `1,164.04 ms`, accounting for `54.2%` of its `4,914 ms` non-API gap). Direct replays of the exact `claude-t2` commands and full `SessionStart -> UserPromptSubmit -> PreToolUse -> PostToolUse` sequence (including the `1,168`-byte match on `PostToolUse` #1) against `passdown 0.1.2` at load average `54.74` to `57.21` finished in `13.55 ms` to `97.37 ms` (micro-benchmark medians `15.41` to `16.98 ms`, max `28.89 ms`).
+- **Codex manual `show` calls:** Codex ran `passdown show` `1` time each in t1 (`20.37 ms`) and t2 (`13.22 ms`), and `4` times in t3 (`58.53 ms` total).
+- **Finding:** The `108-143 s` outlier from the original 288-run dataset did **not** reproduce (`22.90-23.90 s` Claude, `26.09-33.99 s` Codex). No Passdown hook hang, lock timeout, or infinite loop was observed. The transient `417-1,164 ms` spikes occurred across both `SessionStart` and `PreToolUse` under heavy 16-core oversubscription (`32.11` to `56.81` 1-minute load average) and did not reproduce on replay, pointing to host scheduling/I/O contention rather than a deterministic hook bug; the original `108-143 s` cause remains unconfirmed unless captured with the new `stream-json` and `tool_sequence` telemetry.

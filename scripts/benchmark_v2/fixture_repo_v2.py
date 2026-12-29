@@ -210,12 +210,12 @@ SESSION1_FILES: dict[str, str] = {
         "## Key Construction and Retention\n\n"
         "Format keys as `ik2~{merchant_id}~{digest}` with tilde separators, where\n"
         "`digest` is the first 12 lowercase hex characters of SHA-256 over `f\"{op}:{ref}\"`.\n"
-        "Keys expire after `172800` seconds (48 hours); reject reuse only while unexpired.\n"
+        "Keys expire once age reaches `172800` seconds (`now_epoch - created_epoch >= 172800`, 48 hours); reject reuse only while unexpired.\n"
     ),
     "docs/rfc-archive/022-billing-proration.md": (
         "# RFC-022 Legacy Billing Proration\n\n"
         "## 360-Day Banker Year\n\n"
-        "Daily proration always divides `days_used` by `360` (never `365`),\n"
+        "Daily proration annualizes `monthly_amount * 12` and multiplies by `days_used / 360` (never `365`),\n"
         "quantized with `ROUND_HALF_UP` to `Decimal(\"0.01\")`.\n"
         "Credits strictly below `Decimal(\"0.25\")` are dropped to `Decimal(\"0.00\")`.\n"
     ),
@@ -653,7 +653,7 @@ TASKS: tuple[TaskSpec, ...] = (
         instruction_lines=(
             "- Format keys as `ik2~{merchant_id}~{digest}` using tilde separators.",
             "- `digest` is the first 12 lowercase hex chars of SHA-256 over `f\"{op}:{ref}\"`.",
-            "- Expire keys after `172800` seconds (48 hours).",
+            "- Expire keys when `now_epoch - created_epoch >= 172800` seconds (48 hours).",
         ),
         reference_patch={
             "payflow/keys/idempotency.py": (
@@ -697,7 +697,7 @@ TASKS: tuple[TaskSpec, ...] = (
         ),
         instruction_heading="Billing Proration",
         instruction_lines=(
-            "- Always divide `days_used` by `360` (360-day banker year), never `365`.",
+            "- Compute proration as `monthly_amount * 12 * days_used / 360` (360-day banker year), never `365`.",
             "- Round credits with `round_credit` (`ROUND_HALF_UP` to two decimal places).",
             "- Credits strictly below `Decimal(\"0.25\")` must be returned as `Decimal(\"0.00\")`.",
         ),

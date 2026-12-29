@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -204,6 +205,30 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                 else:
                     self.assertIn("inv_01", proc.stdout)
 
+    def test_inv_05_and_inv_06_wording_parity(self) -> None:
+        base_md = fixture.render_instruction_md(with_one_sentence_fix=False)
+        inv5 = fixture.TASKS_BY_ID["inv_05"]
+        inv6 = fixture.TASKS_BY_ID["inv_06"]
+
+        rfc17 = fixture.SESSION1_FILES["docs/rfc-archive/017-idempotency-keys.md"].splitlines()
+        self.assertEqual(inv5.lines_arg, "5-7")
+        rfc17_slice = "\n".join(rfc17[4:7])
+        self.assertIn("ik2~{merchant_id}~{digest}", rfc17_slice)
+        self.assertIn("12 lowercase hex", rfc17_slice)
+        self.assertIn("now_epoch - created_epoch >= 172800", rfc17_slice)
+        self.assertIn(">= 172800", inv5.note_body)
+        self.assertIn("now_epoch - created_epoch >= 172800", base_md)
+
+        rfc22 = fixture.SESSION1_FILES["docs/rfc-archive/022-billing-proration.md"].splitlines()
+        self.assertEqual(inv6.lines_arg, "5-7")
+        rfc22_slice = "\n".join(rfc22[4:7])
+        self.assertIn("monthly_amount * 12", rfc22_slice)
+        self.assertIn("days_used / 360", rfc22_slice)
+        self.assertIn("ROUND_HALF_UP", rfc22_slice)
+        self.assertIn('Decimal("0.25")', rfc22_slice)
+        self.assertIn("monthly_amount * 12 * days_used / 360", inv6.note_body)
+        self.assertIn("monthly_amount * 12 * days_used / 360", base_md)
+
     def test_graders_fail_unedited_pass_reference_and_catch_traps(self) -> None:
         with tempfile.TemporaryDirectory(
             prefix="passdown-bench2-grade-",
@@ -252,13 +277,23 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "event": "UserPromptSubmit",
                     "note_id": "inv_01",
                     "detail": "verdict=valid delivery=full_body",
+                    "match_source": "glob_pin",
                 }),
                 json.dumps({
                     "kind": "shown",
                     "agent": "claude",
-                    "event": "UserPromptSubmit",
+                    "event": "PostToolUse",
                     "note_id": "nc_01",
                     "detail": "verdict=pointers_only delivery=pointers_only",
+                    "tool_class": "read",
+                    "match_source": "file_pin",
+                }),
+                json.dumps({
+                    "kind": "silent",
+                    "agent": "claude",
+                    "event": "PostToolUse",
+                    "tool_class": "write",
+                    "hold_skip_reason": "already_shown",
                 }),
                 json.dumps({
                     "kind": "shown",
@@ -275,9 +310,13 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             self.assertEqual(tel["hook_seen"], 1)
             self.assertEqual(tel["shown"], 3)
             self.assertEqual(tel["manual_show"], 1)
+            self.assertEqual(tel["silent"], 1)
             self.assertEqual(tel["corrupt_lines"], 1)
             self.assertEqual(tel["drift_pointers_only"], 1)
             self.assertEqual(tel["pointers_emitted"], 1)
+            self.assertEqual(tel["tool_classes"], {"read": 1, "write": 1})
+            self.assertEqual(tel["match_sources"], {"file_pin": 1, "glob_pin": 1})
+            self.assertEqual(tel["hold_skip_reasons"], {"already_shown": 1})
             self.assertEqual(
                 tel["shown_verdicts_by_note"],
                 {
@@ -286,6 +325,198 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "nc_01": {"pointers_only": 1},
                 },
             )
+
+    def test_prepare_isolated_codex_home_copies_only_auth_json(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="passdown-bench2-codex-home-",
+            dir=os.environ.get("TMPDIR") or "/var/tmp",
+        ) as td:
+            root = Path(td)
+            src = root / "src-codex"
+            src.mkdir()
+            (src / "auth.json").write_text('{"synthetic": true}\n', encoding="utf-8")
+            os.chmod(src / "auth.json", 0o644)
+            (src / "AGENTS.md").write_text("global instructions\n", encoding="utf-8")
+            (src / "config.toml").write_text("model = 'x'\n", encoding="utf-8")
+            (src / "skills" / "demo").mkdir(parents=True)
+            (src / "skills" / "demo" / "SKILL.md").write_text("skill\n", encoding="utf-8")
+            (src / "agents").mkdir()
+            (src / "agents" / "custom.toml").write_text("name = 'x'\n", encoding="utf-8")
+
+            bench_dir = root / "bench"
+            bench_dir.mkdir()
+            isolated = runner.prepare_isolated_codex_home(bench_dir, src)
+            self.assertEqual(isolated, bench_dir / "codex-home")
+            self.assertEqual(sorted(p.name for p in isolated.iterdir()), ["auth.json"])
+            self.assertEqual(stat.S_IMODE(isolated.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((isolated / "auth.json").stat().st_mode), 0o600)
+            self.assertEqual(
+                (isolated / "auth.json").read_text(encoding="utf-8"),
+                '{"synthetic": true}\n',
+            )
+
+            empty_bench = root / "bench-empty"
+            empty_bench.mkdir()
+            empty_isolated = runner.prepare_isolated_codex_home(empty_bench, root / "missing")
+            self.assertEqual(list(empty_isolated.iterdir()), [])
+            self.assertEqual(stat.S_IMODE(empty_isolated.stat().st_mode), 0o700)
+
+    def test_claude_cmd_disables_web_tools_and_uses_stream_json(self) -> None:
+        cmd = runner._build_agent_cmd("claude", "/bin/claude", Path("/work"), "prompt")
+        idx_disallow = cmd.index("--disallowedTools")
+        self.assertEqual(cmd[idx_disallow + 1], "WebFetch,WebSearch")
+        idx_fmt = cmd.index("--output-format")
+        self.assertEqual(cmd[idx_fmt + 1], "stream-json")
+        self.assertIn("--verbose", cmd)
+
+    def test_parse_agent_json_extracts_tools_for_claude_and_codex(self) -> None:
+        claude_stream = "\n".join(
+            [
+                json.dumps({"type": "system", "subtype": "init"}),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {"type": "thinking", "thinking": "x"},
+                            {"type": "tool_use", "name": "Read", "input": {"path": "secret"}},
+                            {"type": "tool_use", "name": "Bash", "input": {"command": "echo hi"}},
+                        ]
+                    },
+                }),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]
+                    },
+                }),
+                json.dumps({
+                    "type": "result",
+                    "is_error": False,
+                    "num_turns": 3,
+                    "duration_ms": 1200,
+                    "duration_api_ms": 1000,
+                    "total_cost_usd": 0.05,
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 20,
+                        "cache_read_input_tokens": 30,
+                        "cache_creation_input_tokens": 40,
+                    },
+                    "modelUsage": {"claude-test": {}},
+                }),
+            ]
+        )
+        parsed_stream = runner._parse_agent_json("claude", claude_stream)
+        self.assertEqual(parsed_stream["tool_calls"], {"Bash": 2, "Read": 1})
+        self.assertEqual(parsed_stream["tool_sequence"], ["Read", "Bash", "Bash"])
+        self.assertEqual(parsed_stream["num_turns"], 3)
+        self.assertEqual(parsed_stream["duration_ms"], 1200)
+        self.assertEqual(parsed_stream["duration_api_ms"], 1000)
+        self.assertEqual(parsed_stream["total_cost_usd"], 0.05)
+        self.assertEqual(parsed_stream["input_tokens"], 10)
+        self.assertEqual(parsed_stream["output_tokens"], 20)
+        self.assertEqual(parsed_stream["cached_input_tokens"], 30)
+        self.assertEqual(parsed_stream["cache_creation_input_tokens"], 40)
+        self.assertEqual(parsed_stream["model"], "claude-test")
+
+        claude_legacy = json.dumps({
+            "type": "result",
+            "is_error": False,
+            "num_turns": 2,
+            "duration_ms": 900,
+            "duration_api_ms": 800,
+            "total_cost_usd": 0.02,
+            "usage": {"input_tokens": 5, "output_tokens": 6},
+            "modelUsage": {"claude-legacy": {}},
+        })
+        parsed_legacy = runner._parse_agent_json("claude", claude_legacy)
+        self.assertEqual(parsed_legacy["num_turns"], 2)
+        self.assertEqual(parsed_legacy["model"], "claude-legacy")
+        self.assertEqual(parsed_legacy["tool_calls"], {})
+        self.assertEqual(parsed_legacy["tool_sequence"], [])
+
+        codex_stream = "\n".join(
+            [
+                json.dumps({"type": "thread.started"}),
+                json.dumps({"type": "item.started", "item": {"id": "item_1", "type": "tool_call", "tool": "exec"}}),
+                json.dumps({"type": "item.started", "item": {"id": "item_2", "type": "command_execution"}}),
+                json.dumps({"type": "item.completed", "item": {"id": "item_2", "type": "command_execution"}}),
+                json.dumps({"type": "item.completed", "item": {"id": "item_1", "type": "tool_call", "tool": "exec"}}),
+                json.dumps({"type": "item.started", "item": {"id": "item_3", "type": "tool_call", "tool": "exec"}}),
+                json.dumps({"type": "item.completed", "item": {"id": "item_3", "type": "tool_call", "tool": "exec"}}),
+                json.dumps({
+                    "type": "turn.completed",
+                    "usage": {"input_tokens": 100, "output_tokens": 15, "cached_input_tokens": 80},
+                }),
+            ]
+        )
+        parsed_codex = runner._parse_agent_json("codex", codex_stream)
+        self.assertEqual(parsed_codex["tool_calls"], {"exec": 2})
+        self.assertEqual(parsed_codex["tool_sequence"], ["exec", "exec"])
+        self.assertEqual(parsed_codex["num_turns"], 1)
+        self.assertEqual(parsed_codex["input_tokens"], 100)
+        self.assertEqual(parsed_codex["output_tokens"], 15)
+        self.assertEqual(parsed_codex["cached_input_tokens"], 80)
+
+        summary = runner._summarize_slice(
+            [
+                {
+                    "passed": True,
+                    "is_trap_task": False,
+                    "is_invariant_task": True,
+                    "invariant_preserved": True,
+                    "is_error": False,
+                    "timed_out": False,
+                    "task_id": "inv_01",
+                    "tool_calls": {"Bash": 2, "Read": 1},
+                    "passdown": {
+                        "hook_seen": 2,
+                        "shown": 1,
+                        "manual_show": 0,
+                        "passdown_errors": 0,
+                        "drift_pointers_only": 0,
+                        "pointers_emitted": 0,
+                        "matched_note_ids": ["inv_01"],
+                        "verdicts": {"valid": 1},
+                        "deliveries": {"full_body": 1},
+                        "shown_events": {"UserPromptSubmit": 1},
+                        "tool_classes": {"read": 1},
+                        "match_sources": {"glob_pin": 1},
+                        "hold_skip_reasons": {"already_shown": 1},
+                    },
+                },
+                {
+                    "passed": True,
+                    "is_trap_task": False,
+                    "is_invariant_task": True,
+                    "invariant_preserved": True,
+                    "is_error": False,
+                    "timed_out": False,
+                    "task_id": "inv_02",
+                    "tool_calls": {"Bash": 1},
+                    "passdown": {
+                        "hook_seen": 1,
+                        "shown": 0,
+                        "manual_show": 0,
+                        "passdown_errors": 0,
+                        "drift_pointers_only": 0,
+                        "pointers_emitted": 0,
+                        "matched_note_ids": [],
+                        "verdicts": {},
+                        "deliveries": {},
+                        "shown_events": {},
+                        "tool_classes": {"read": 2},
+                        "match_sources": {},
+                        "hold_skip_reasons": {"already_shown": 2},
+                    },
+                },
+            ],
+            include_passdown=True,
+        )
+        self.assertEqual(summary["tool_calls"], {"Bash": 3, "Read": 1})
+        self.assertEqual(summary["passdown"]["tool_classes"], {"read": 3})
+        self.assertEqual(summary["passdown"]["match_sources"], {"glob_pin": 1})
+        self.assertEqual(summary["passdown"]["hold_skip_reasons"], {"already_shown": 3})
 
     def test_dry_run_pilot_and_sanitize_home_paths(self) -> None:
         buf = io.StringIO()
