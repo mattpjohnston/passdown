@@ -1892,6 +1892,61 @@ fn verified_command_claims_submodule_fail_closed_and_commondir() -> Result<(), B
 }
 
 #[test]
+fn verified_command_claims_submodule_git_file_bom_crlf_and_extra_lines(
+) -> Result<(), Box<dyn Error>> {
+    use passdown::truth_check::compute_repo_tree_hash;
+
+    let tmp = tempfile::tempdir()?;
+    let sub_origin = tmp.path().join("sub_origin");
+    fs::create_dir_all(&sub_origin)?;
+    write_file(&sub_origin.join("s.txt"), "v1\n")?;
+    run_git(&sub_origin, &["init", "-b", "main"])?;
+    run_git(&sub_origin, &["add", "s.txt"])?;
+    run_git(&sub_origin, &["commit", "-m", "s1"])?;
+
+    let parent = tmp.path().join("parent");
+    fs::create_dir_all(&parent)?;
+    run_git(&parent, &["init", "-b", "main"])?;
+    add_test_submodule(&parent, &sub_origin)?;
+
+    let sub_dir = parent.join("sub");
+    let sub_dot_git = sub_dir.join(".git");
+    let orig_dot_git = fs::read_to_string(&sub_dot_git)?;
+    let plain_before = compute_repo_tree_hash(&parent)?;
+
+    fs::write(&sub_dot_git, "\u{feff}gitdir: ../.git/modules/sub\r\n")?;
+    let bom_before = compute_repo_tree_hash(&parent)?;
+    assert_eq!(bom_before, plain_before);
+
+    fs::write(
+        &sub_dot_git,
+        "gitdir: ../.git/modules/sub\n# extra trailing line\n",
+    )?;
+    assert_eq!(compute_repo_tree_hash(&parent)?, plain_before);
+
+    fs::write(&sub_dot_git, "gitdir: \n../.git/modules/sub\n")?;
+    let err = compute_repo_tree_hash(&parent)
+        .err()
+        .ok_or("expected invalid submodule .git file error")?;
+    assert!(
+        err.contains("invalid submodule .git file"),
+        "unexpected error: {err}"
+    );
+
+    fs::write(&sub_dot_git, &orig_dot_git)?;
+    write_file(&sub_dir.join("s.txt"), "v2\n")?;
+    run_git(&sub_dir, &["add", "s.txt"])?;
+    run_git(&sub_dir, &["commit", "-m", "s2"])?;
+    let plain_after = compute_repo_tree_hash(&parent)?;
+
+    fs::write(&sub_dot_git, "\u{feff}gitdir: ../.git/modules/sub\r\n")?;
+    let bom_after = compute_repo_tree_hash(&parent)?;
+    assert_eq!(bom_after, plain_after);
+    assert_ne!(bom_before, bom_after);
+    Ok(())
+}
+
+#[test]
 fn verified_command_claims_hub_and_pr_check_surface_exit_code() -> Result<(), Box<dyn Error>> {
     use passdown::note::{Label, PinKind, PinTarget};
     use passdown::open_hub::{render_hub_html, HubOptions};
