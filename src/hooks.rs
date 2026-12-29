@@ -2950,14 +2950,18 @@ fn is_fd_exec_args(args: &[ShellToken]) -> bool {
             return true;
         }
         if let Some(short) = text.strip_prefix('-').filter(|s| !s.starts_with('-')) {
-            let trimmed_digits: String = short.chars().filter(|c| !c.is_ascii_digit()).collect();
-            let normalized = format!("-{trimmed_digits}");
-            if let Some((ch, needs_next)) = short_flag_value_char(&normalized, FD_VALUE_SHORT_FLAGS)
-            {
-                if matches!(ch, 'x' | 'X') {
-                    return true;
+            let mut chars = short.chars();
+            while let Some(ch) = chars.next() {
+                if FD_VALUE_SHORT_FLAGS.contains(&ch) {
+                    if matches!(ch, 'x' | 'X') {
+                        return true;
+                    }
+                    skip_next = chars.next().is_none();
+                    break;
                 }
-                skip_next = needs_next;
+                if !ch.is_ascii_alphanumeric() {
+                    break;
+                }
             }
         }
     }
