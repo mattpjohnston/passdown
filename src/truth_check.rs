@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::git_tree::compute_repo_tree_hash as compute_tree_hash;
 use crate::note::{
-    CalendarDate, CommandClaim, Evidence, Label, Note, NoteError, NoteId, Sharing, Source,
-    SourceKind, Status,
+    is_safe_repo_relative_path, CalendarDate, CommandClaim, Evidence, Label, Note, NoteError,
+    NoteId, Sharing, Source, SourceKind, Status,
 };
 use crate::sanitize::push_unique;
 use crate::secrets::sanitize_or_redact_secret;
@@ -69,6 +69,51 @@ pub fn resolve_command_claim(
         exit_code: code,
         git_tree_hash,
     }))
+}
+
+/// Validate and canonicalize a repo-relative source file path.
+///
+/// Rejects unsafe relative paths, escaping symlinks, dangling symlinks, and
+/// non-regular files. Redacts secret-shaped paths and error messages.
+///
+/// # Errors
+///
+/// Returns a descriptive redacted error when the path is unsafe, missing,
+/// unreadable, a dangling symlink, escapes `repo_root`, or is not a regular
+/// file.
+pub fn resolve_repo_file_checked(repo_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let safe_display = || sanitize_or_redact_secret("path", rel_path, 160, "[redacted]");
+    if !is_safe_repo_relative_path(rel_path) {
+        return Err(NoteError::UnsafePath(safe_display()).to_string());
+    }
+    let canon_root = std::fs::canonicalize(repo_root).map_err(|err| {
+        let err_msg = sanitize_or_redact_secret("error", &err.to_string(), 200, "[redacted]");
+        format!("cannot resolve repository root: {err_msg}")
+    })?;
+    let candidate = canon_root.join(rel_path);
+    let meta = std::fs::symlink_metadata(&candidate).map_err(|err| {
+        let display = safe_display();
+        let err_msg = sanitize_or_redact_secret("error", &err.to_string(), 200, "[redacted]");
+        format!("cannot inspect source {display}: {err_msg}")
+    })?;
+    let canon_target = std::fs::canonicalize(&candidate).map_err(|err| {
+        let display = safe_display();
+        if err.kind() == ErrorKind::NotFound && meta.file_type().is_symlink() {
+            format!("source {display} is a dangling symlink")
+        } else {
+            let err_msg = sanitize_or_redact_secret("error", &err.to_string(), 200, "[redacted]");
+            format!("cannot resolve source {display}: {err_msg}")
+        }
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        let display = safe_display();
+        return Err(format!("source {display} escapes repository root"));
+    }
+    if !canon_target.is_file() {
+        let display = safe_display();
+        return Err(format!("source {display} is not a regular file"));
+    }
+    Ok(canon_target)
 }
 
 /// Maximum local source file size read during truth checks (16 MiB).
@@ -764,6 +809,65 @@ mod tests {
         assert_eq!(s1, SourceState::Unchanged);
         assert_eq!(s2, SourceState::Unchanged);
         assert_eq!(reads, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_repo_file_checked_validates_and_redacts() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir(&src_dir)?;
+        let file = src_dir.join("lib.rs");
+        std::fs::write(&file, "pub fn ok() {}\n")?;
+
+        let resolved = resolve_repo_file_checked(dir.path(), "src/lib.rs")?;
+        assert_eq!(resolved, std::fs::canonicalize(&file)?);
+
+        let dir_err = resolve_repo_file_checked(dir.path(), "src")
+            .err()
+            .ok_or("directory must fail")?;
+        assert!(dir_err.contains("not a regular file"), "{dir_err}");
+
+        let secret = ["gh", "p_", "a1b2c3d4e5f6g7h8i9j0k1l2"].concat();
+
+        let missing_err = resolve_repo_file_checked(dir.path(), &format!("src/{secret}.rs"))
+            .err()
+            .ok_or("missing secret path must fail")?;
+        assert!(!missing_err.contains(&secret), "{missing_err}");
+        assert!(missing_err.contains("[redacted]"), "{missing_err}");
+
+        let traversal_err = resolve_repo_file_checked(dir.path(), &format!("../{secret}.rs"))
+            .err()
+            .ok_or("traversal secret path must fail")?;
+        assert!(!traversal_err.contains(&secret), "{traversal_err}");
+        assert!(traversal_err.contains("[redacted]"), "{traversal_err}");
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir()?;
+            let outside_file = outside.path().join("secret.txt");
+            std::fs::write(&outside_file, "outside")?;
+            let escape_name = format!("escape-{secret}");
+            std::os::unix::fs::symlink(&outside_file, dir.path().join(&escape_name))?;
+            let escape_err = resolve_repo_file_checked(dir.path(), &escape_name)
+                .err()
+                .ok_or("escaping symlink must fail")?;
+            assert!(!escape_err.contains(&secret), "{escape_err}");
+            assert!(
+                escape_err.contains("escapes repository root"),
+                "{escape_err}"
+            );
+            assert!(escape_err.contains("[redacted]"), "{escape_err}");
+
+            let dangling_name = format!("dangling-{secret}");
+            std::os::unix::fs::symlink(dir.path().join("absent"), dir.path().join(&dangling_name))?;
+            let dangling_err = resolve_repo_file_checked(dir.path(), &dangling_name)
+                .err()
+                .ok_or("dangling symlink must fail")?;
+            assert!(!dangling_err.contains(&secret), "{dangling_err}");
+            assert!(dangling_err.contains("dangling symlink"), "{dangling_err}");
+            assert!(dangling_err.contains("[redacted]"), "{dangling_err}");
+        }
         Ok(())
     }
 }

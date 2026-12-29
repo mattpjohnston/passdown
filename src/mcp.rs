@@ -13,9 +13,9 @@ use crate::guards::load_guard_stats;
 use crate::hook_input::{parse_hook_json, read_bounded, HookInputError};
 use crate::hooks::{codex_hook_trust_guidance, inspect_hooks_file, AgentKind, HookFileDiagnostic};
 use crate::note::{
-    contains_self_output, is_safe_repo_relative_path, validate_keep_inputs,
-    validate_quotes_for_source, CalendarDate, Evidence, Label, Note, NoteError, NoteHeader, NoteId,
-    PinKind, PinTarget, Sharing, Source, SourceKind, Status,
+    contains_self_output, validate_keep_inputs, validate_quotes_for_source, CalendarDate, Evidence,
+    Label, Note, NoteError, NoteHeader, NoteId, PinKind, PinTarget, Sharing, Source, SourceKind,
+    Status,
 };
 use crate::open_hub::{format_guard_review_warning, guards_needing_review, GuardNeedingReview};
 use crate::project::{
@@ -33,8 +33,8 @@ use crate::store::{
     StoreError,
 };
 use crate::truth_check::{
-    check_note, resolve_command_claim, Audience, CheckOptions, CheckOutcome, ExternalSnapshot,
-    MAX_SOURCE_BYTES,
+    check_note, resolve_command_claim, resolve_repo_file_checked, Audience, CheckOptions,
+    CheckOutcome, ExternalSnapshot, MAX_SOURCE_BYTES,
 };
 
 /// Default maximum accepted JSON-RPC message size (1 MiB).
@@ -2282,38 +2282,8 @@ fn build_mcp_sources(
     Ok(built)
 }
 
-fn resolve_repo_file_checked(repo_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
-    if !is_safe_repo_relative_path(rel_path) {
-        return Err(NoteError::UnsafePath(rel_path.to_owned()).to_string());
-    }
-    let canon_root = fs::canonicalize(repo_root)
-        .map_err(|err| format!("cannot resolve repository root: {err}"))?;
-    let candidate = canon_root.join(rel_path);
-    let meta = fs::symlink_metadata(&candidate).map_err(|err| {
-        let display = sanitize_single_line_capped(rel_path, 160);
-        format!("cannot inspect source {display}: {err}")
-    })?;
-    let canon_target = fs::canonicalize(&candidate).map_err(|err| {
-        let display = sanitize_single_line_capped(rel_path, 160);
-        if err.kind() == ErrorKind::NotFound && meta.file_type().is_symlink() {
-            format!("source {display} is a dangling symlink")
-        } else {
-            format!("cannot resolve source {display}: {err}")
-        }
-    })?;
-    if !canon_target.starts_with(&canon_root) {
-        let display = sanitize_single_line_capped(rel_path, 160);
-        return Err(format!("source {display} escapes repository root"));
-    }
-    if !canon_target.is_file() {
-        let display = sanitize_single_line_capped(rel_path, 160);
-        return Err(format!("source {display} is not a regular file"));
-    }
-    Ok(canon_target)
-}
-
 fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
-    let display = sanitize_single_line_capped(&path.display().to_string(), 160);
+    let display = sanitize_or_redact_secret("path", &path.display().to_string(), 160, "[redacted]");
     let file =
         fs::File::open(path).map_err(|err| format!("failed to read {label} {display}: {err}"))?;
     let bytes = read_bounded(file, max_bytes).map_err(|err| match err {
@@ -2350,4 +2320,168 @@ fn generate_note_id(
     let digest = sha256_hex(seed.as_bytes());
     let short_hex: String = digest.chars().take(12).collect();
     NoteId::parse(&format!("{}-{short_hex}", label.as_str())).map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn sample_keep_input(pin: &str, location: &str) -> KeepInput {
+        KeepInput {
+            id: None,
+            label: Label::Why,
+            pins: vec![PinTarget {
+                kind: PinKind::File,
+                value: pin.to_owned(),
+            }],
+            raw_sources: vec![RawSourceInput {
+                kind: SourceKind::Code,
+                location: location.to_owned(),
+                version: None,
+                section: None,
+                quotes: vec!["pub fn ok()".to_owned()],
+            }],
+            body: "Keep check.".to_owned(),
+            evidence: Evidence::Measured,
+            owner: "self".to_owned(),
+            author: "agent".to_owned(),
+            expires: None,
+            last_worked_on: None,
+            exit_code: None,
+            git_tree_hash: None,
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            allow_personal: false,
+            replace_wrong: false,
+        }
+    }
+
+    #[test]
+    fn passdown_keep_redacts_secret_shaped_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let repo = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let secret = ["gh", "p_", "a1b2c3d4e5f6g7h8i9j0k1l2"].concat();
+        let config = McpConfig::new(
+            repo.path().to_path_buf(),
+            Some(data.path().to_path_buf()),
+            Some(CalendarDate::new(2026, 12, 29)?),
+        );
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "passdown_keep",
+                "arguments": {
+                    "label": "why",
+                    "pins": [{ "kind": "file", "value": "src/lib.rs" }],
+                    "sources": [{
+                        "kind": "code",
+                        "location": format!("src/{secret}.rs"),
+                        "quotes": ["pub fn ok()"]
+                    }],
+                    "body": "Keep check."
+                }
+            }
+        });
+        let mut input = serde_json::to_vec(&req)?;
+        input.push(b'\n');
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output, &config)?;
+        let resp: Value = serde_json::from_slice(&output)?;
+        assert_eq!(resp["result"]["isError"], Value::Bool(true));
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing MCP tool reply text")?;
+        assert!(
+            !text.contains(&secret),
+            "secret leaked in MCP reply: {text}"
+        );
+
+        // Also exercise the source builder directly so redaction in
+        // truth_check::resolve_repo_file_checked is covered without the
+        // pre-scan short-circuit.
+        let keep_input = sample_keep_input("src/lib.rs", &format!("src/{secret}.rs"));
+        let err = build_mcp_sources(repo.path(), Label::Why, &keep_input)
+            .err()
+            .ok_or("missing secret path must fail")?;
+        assert!(
+            !err.contains(&secret),
+            "secret leaked in source error: {err}"
+        );
+        assert!(err.contains("[redacted]"), "expected [redacted] in: {err}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passdown_keep_redacts_symlink_target_secret_on_read_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let git_dir = repo.path().join(".git");
+        fs::create_dir(&git_dir)?;
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(
+            git_dir.join("config"),
+            "[remote \"origin\"]\n\turl = https://example.com/org/repo.git\n",
+        )?;
+        crate::project::init_project(repo.path(), data.path())?;
+
+        let secret = ["gh", "p_", "a1b2c3d4e5f6g7h8i9j0k1l2"].concat();
+        let target = repo.path().join(&secret);
+        fs::write(&target, [0xffu8, 0xfeu8])?;
+        std::os::unix::fs::symlink(&target, repo.path().join("safe.rs"))?;
+
+        let direct_err = read_file_bounded(&target, MAX_SOURCE_BYTES, "source file")
+            .err()
+            .ok_or("invalid UTF-8 file must fail")?;
+        assert!(!direct_err.contains(&secret), "{direct_err}");
+        assert!(direct_err.contains("[redacted]"), "{direct_err}");
+
+        let keep_input = sample_keep_input("safe.rs", "safe.rs");
+        let build_err = build_mcp_sources(repo.path(), Label::Why, &keep_input)
+            .err()
+            .ok_or("symlink to invalid UTF-8 file must fail")?;
+        assert!(!build_err.contains(&secret), "{build_err}");
+        assert!(build_err.contains("[redacted]"), "{build_err}");
+
+        let config = McpConfig::new(
+            repo.path().to_path_buf(),
+            Some(data.path().to_path_buf()),
+            Some(CalendarDate::new(2026, 12, 29)?),
+        );
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "passdown_keep",
+                "arguments": {
+                    "label": "why",
+                    "pins": [{ "kind": "file", "value": "safe.rs" }],
+                    "sources": [{
+                        "kind": "code",
+                        "location": "safe.rs",
+                        "quotes": ["pub fn ok()"]
+                    }],
+                    "body": "Keep check."
+                }
+            }
+        });
+        let mut input = serde_json::to_vec(&req)?;
+        input.push(b'\n');
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(input), &mut output, &config)?;
+        let resp: Value = serde_json::from_slice(&output)?;
+        assert_eq!(resp["result"]["isError"], Value::Bool(true));
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing MCP tool reply text")?;
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        Ok(())
+    }
 }
