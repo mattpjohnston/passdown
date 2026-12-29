@@ -611,7 +611,7 @@ def main(argv: list[str] | None = None) -> int:
         {
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
             "passdown_version": _get_version([passdown_bin, "--version"]),
-            "passdown_commit": commit_sha,
+            "harness_commit": commit_sha,
             "agent": args.agent,
             "agent_version": _get_version([agent_bin, "--version"]),
             "model": args.model or next((r["model"] for r in records if r.get("model")), None),

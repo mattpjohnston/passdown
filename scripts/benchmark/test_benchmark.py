@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -339,6 +340,62 @@ class BenchmarkRunnerTests(unittest.TestCase):
             run_benchmark.resolve_agent_binary("claude", "/usr/bin/env"),
             os.path.abspath("/usr/bin/env"),
         )
+
+    def test_latest_results_and_runner_use_harness_commit(self) -> None:
+        latest = json.loads((HERE / "results" / "latest.json").read_text(encoding="utf-8"))
+        self.assertIn("harness_commit", latest)
+        self.assertIn("binary_built_from_commit", latest)
+        self.assertNotIn("passdown_commit", latest)
+        self.assertTrue(latest["harness_commit"])
+        self.assertTrue(latest["binary_built_from_commit"])
+
+        fake_record = {
+            "task_id": "drift_01",
+            "category": "drifted",
+            "arm": "raw",
+            "model": "test-model",
+            "is_trap_task": True,
+            "is_invariant_task": False,
+            "passed": True,
+            "trap_triggered": False,
+            "invariant_preserved": None,
+            "is_error": False,
+            "timed_out": False,
+            "agent_wall_ms": 100,
+            "total_wall_ms": 120,
+            "duration_ms": 90,
+            "duration_api_ms": 80,
+            "num_turns": 1,
+        }
+        with tempfile.TemporaryDirectory(
+            prefix="passdown-bench-meta-",
+            dir=os.environ.get("TMPDIR") or "/var/tmp",
+        ) as td:
+            out_path = Path(td) / "out.json"
+            with (
+                mock.patch.object(run_benchmark, "run_single", return_value=fake_record),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = run_benchmark.main(
+                    [
+                        "--tasks",
+                        "drift_01",
+                        "--arms",
+                        "raw",
+                        "--jobs",
+                        "1",
+                        "--agent-bin",
+                        "/usr/bin/env",
+                        "--passdown-bin",
+                        "/usr/bin/env",
+                        "--output",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            emitted = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertIn("harness_commit", emitted)
+        self.assertNotIn("passdown_commit", emitted)
 
 
 if __name__ == "__main__":
