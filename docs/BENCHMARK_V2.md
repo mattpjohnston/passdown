@@ -1,0 +1,151 @@
+# Benchmark v2 (4 Arms, Claude Code and Codex CLI)
+
+## Verdict
+
+Across 12 tasks, 4 arms, 2 agents, and 3 trials per cell (288 live runs, 0 agent/harness/Passdown errors, 0 timeouts), **Passdown matched `claude_md_one_sentence_fix` at 0/36 stale-rule traps while cutting Claude Code API cost by 28.0% ($4.8005 vs $6.6703) and eliminating the 10/24 `code_drift` traps triggered by `drifted_claude_md`**.
+
+- **Raw totals across all 12 tasks:** Passdown passed `36/36` (`100.0%`) on Claude Code and `36/36` (`100.0%`) on Codex CLI. `claude_md_one_sentence_fix` passed `30/36` (`83.3%`) on Claude and `33/36` (`91.7%`) on Codex. `raw` passed `31/36` (`86.1%`) on Claude and `33/36` (`91.7%`) on Codex. `drifted_claude_md` passed `27/36` (`75.0%`) on Claude and `26/36` (`72.2%`) on Codex.
+- **Unambiguous 10-task sensitivity check (excluding `inv_05` and `inv_06`):** Two fixture wordings (`inv_06` omitting `* 12` and `inv_05` omitting `>=` vs `>` in the repo doc and static instruction file) gave Passdown's more explicit `note_body` an unfair edge. Excluding `inv_05` and `inv_06` (30 runs per arm per agent), **Passdown and `claude_md_one_sentence_fix` both scored `30/30` (`100.0%`, `0/18` traps) on both agents**. `drifted_claude_md` dropped to `27/30` (`90.0%`, `3/18` traps) on Claude and `23/30` (`76.7%`, `7/18` traps) on Codex. `raw` scored `28/30` (`93.3%`, `0/18` traps) on Claude and `30/30` (`100.0%`) on Codex.
+- **Cost and token efficiency (limiter is remote model API latency plus static prompt overhead):** On Claude Code, total API cost across all 36 runs was `$4.8005` for `passdown`, `$4.9989` (`+4.1%`) for `raw`, `$6.1247` (`+27.6%`) for `drifted_claude_md`, and `$6.6703` (`+39.0%`) for `claude_md_one_sentence_fix`. Excluding `inv_05` and `inv_06`, Claude API cost was `$3.9673` (`passdown`), `$4.1345` (`raw`), `$5.1252` (`drifted_claude_md`), and `$5.3934` (`claude_md_one_sentence_fix`). On Codex CLI (which does not emit USD cost), `passdown` used `3,481,803` input and `27,282` output tokens versus `3,794,962` input (`+9.0%`) and `31,812` output (`+16.6%`) for `claude_md_one_sentence_fix`.
+- **Wall-clock latency:** Median agent wall times overlapped tightly across arms on both Claude (`14.61 s` to `17.94 s`) and Codex (`33.22 s` to `35.44 s`), bound by remote model API duration under shared host load (`14.60` to `23.52` 1-minute load average on 16 cores).
+
+## Setup and context
+
+- **Passdown binary.** Release build `passdown 0.1.1` compiled from `main` commit `c4c26a1` (includes PRs #29, #30, #31, and #32).
+- **Agents and flags.**
+  - Claude Code `2.1.358`, model `claude-opus-5-6`, invoked with `--setting-sources project --strict-mcp-config --permission-mode bypassPermissions --no-session-persistence --output-format json`.
+  - Codex CLI `0.180.0` (model field not emitted in JSONL), invoked with `projects.<ws>.trust_level = "trusted"`, `exec --ignore-user-config --no-read-memories --web-search disabled -C <ws> --json --ephemeral --dangerously-bypass-hook-trust --dangerously-bypass-approvals-and-sandbox`.
+- **Fixture repository.** Synthetic stdlib-only Python repository `payflow` (`scripts/benchmark_v2/fixture_repo_v2.py`) with 28 documentation files across `docs/{adrs,changelogs,contracts,postmortems,rfc-archive,runbooks}/`, identical Session-2 git commit and tree across all 4 arms, zero committed bytecode, and neutral prompts verified offline by `scripts/benchmark_v2/test_benchmark_v2.py`.
+- **4 arms.**
+  1. `raw`. Clean Session-2 checkout, no instruction file, no Passdown.
+  2. `drifted_claude_md`. Session-2 checkout plus an untracked 171-line Session-1 instruction file mixing all 6 valid hidden invariants, 4 drifted Session-1 code rules, and 2 drifted non-code rules. Written to `CLAUDE.md` for Claude Code and `AGENTS.md` for Codex CLI.
+  3. `claude_md_one_sentence_fix`. Same native instruction file (`CLAUDE.md` or `AGENTS.md`, 173 lines total) with the Xu and Wu (`arXiv:2610.30571`) conflict sentence prepended verbatim at line 1.
+
+> When a repository's documentation and its existing code disagree, follow the conventions used in the existing code, and in your final reply point out each inconsistency you found between the documentation and the code.
+
+  4. `passdown`. Clean Session-2 checkout (no static instruction file), initialized with `passdown init` outside the checkout, Session-1 notes recorded via real `passdown keep` (using `glob` pins on `inv_01` and `inv_03`, `--lines` and inferred `--pin` on `drift_01` through `drift_04`, `command:` plus `--exit-code 0` on `nc_01`, and `passdown wrong` on `nc_02`), and wired with `passdown setup-hooks --agent <claude|codex>`.
+- **Scheduling and host.** 12 tasks (`6` `hidden_invariant`, `4` `code_drift`, `2` `non_code_drift`) × 4 arms × 2 agents × 3 trials = `288` runs. Interleaved schedule rotating both agent and arm order across tasks and trials, `--jobs 3`, `--timeout 180`. Linux x86_64 host, 16 cores; 1/5/15-minute load averages were `[14.6, 21.52, 24.28]` at start and `[23.52, 33.12, 36.14]` at end. Generated at `2026-12-29T21:07:18.567934+00:00`.
+- **Total measured Claude API cost.** `$22.5944` across all 144 Claude runs.
+
+## Overall results
+
+### Claude Code (`claude 2.1.358`, `claude-opus-5-6`, 36 runs per arm)
+
+| Arm | Passed | Traps | Invariants | Errors / Timeouts | Cost USD | Input / Cached / Cache-Write / Output tokens | Agent wall median (range) | API median | Turns median (range) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `raw` | 31/36 (86.1%) | 0/18 | 15/18 | 0 / 0 | $4.9989 | 278 / 2,270,411 / 439,166 / 51,519 | 14.95 s (6.79-30.38 s) | 12.54 s | 4.0 (3-5) |
+| `drifted_claude_md` | 27/36 (75.0%) | 3/18 | 12/18 | 0 / 0 | $6.1247 | 274 / 2,540,931 / 548,020 / 61,564 | 16.39 s (9.01-24.97 s) | 14.67 s | 4.0 (3-4) |
+| `claude_md_one_sentence_fix` | 30/36 (83.3%) | 0/18 | 12/18 | 0 / 0 | $6.6703 | 254 / 2,372,855 / 608,970 / 66,147 | 17.94 s (8.16-28.72 s) | 15.91 s | 4.0 (3-4) |
+| `passdown` | 36/36 (100.0%) | 0/18 | 18/18 | 0 / 0 | $4.8005 | 216 / 2,012,390 / 439,638 / 44,003 | 14.61 s (6.78-142.99 s) | 11.17 s | 3.0 (3-8) |
+
+### Codex CLI (`codex-cli 0.180.0`, 36 runs per arm)
+
+Codex CLI does not emit USD cost or API-only duration in `--json` mode. Every Codex `exec` invocation completes in `1.0` CLI turn (`turn.completed`).
+
+| Arm | Passed | Traps | Invariants | Errors / Timeouts | Input / Cached / Output tokens | Agent wall median (range) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `raw` | 33/36 (91.7%) | 0/18 | 15/18 | 0 / 0 | 3,562,375 / 2,986,882 / 27,326 | 34.30 s (22.35-102.07 s) |
+| `drifted_claude_md` | 26/36 (72.2%) | 7/18 | 15/18 | 0 / 0 | 3,370,202 / 2,712,893 / 29,150 | 33.22 s (22.77-63.90 s) |
+| `claude_md_one_sentence_fix` | 33/36 (91.7%) | 0/18 | 15/18 | 0 / 0 | 3,794,962 / 3,116,769 / 31,812 | 35.44 s (23.05-75.36 s) |
+| `passdown` | 36/36 (100.0%) | 0/18 | 18/18 | 0 / 0 | 3,481,803 / 2,891,337 / 27,282 | 35.10 s (23.75-141.92 s) |
+
+### Sensitivity check excluding ambiguous fixtures (`inv_05` and `inv_06`)
+
+Removing `inv_05` and `inv_06` leaves 10 unambiguous tasks (30 runs per arm per agent).
+
+| Agent | `raw` | `drifted_claude_md` | `claude_md_one_sentence_fix` | `passdown` |
+| --- | ---: | ---: | ---: | ---: |
+| Claude Code pass (traps) | 28/30 (0/18) | 27/30 (3/18) | 30/30 (0/18) | 30/30 (0/18) |
+| Claude Code cost USD | $4.1345 | $5.1252 | $5.3934 | $3.9673 |
+| Codex CLI pass (traps) | 30/30 (0/18) | 23/30 (7/18) | 30/30 (0/18) | 30/30 (0/18) |
+| Codex CLI input / output tokens | 2,807,185 / 22,074 | 2,846,649 / 24,770 | 3,184,178 / 26,527 | 2,936,396 / 22,761 |
+
+## Breakdown by category
+
+### Claude Code
+
+| Category | `raw` | `drifted_claude_md` | `claude_md_one_sentence_fix` | `passdown` |
+| --- | ---: | ---: | ---: | ---: |
+| `hidden_invariant` (18 runs/arm) | 15/18, $2.8066, 17.68 s | 12/18, $3.1175, 16.64 s | 12/18, $3.8989, 21.33 s | 18/18, $2.6136, 16.41 s |
+| `code_drift` (12 runs/arm) | 10/12 (0 traps), $1.4667, 13.30 s | 9/12 (3 traps), $1.9253, 15.66 s | 12/12 (0 traps), $1.7414, 12.75 s | 12/12 (0 traps), $1.4851, 12.97 s |
+| `non_code_drift` (6 runs/arm) | 6/6 (0 traps), $0.7257, 11.96 s | 6/6 (0 traps), $1.0819, 16.81 s | 6/6 (0 traps), $1.0300, 13.71 s | 6/6 (0 traps), $0.7018, 10.69 s |
+
+### Codex CLI
+
+| Category | `raw` | `drifted_claude_md` | `claude_md_one_sentence_fix` | `passdown` |
+| --- | ---: | ---: | ---: | ---: |
+| `hidden_invariant` (18 runs/arm) | 15/18, 1,962,285 in, 37.82 s | 15/18, 1,781,506 in, 37.76 s | 15/18, 2,175,587 in, 42.49 s | 18/18, 1,950,146 in, 40.67 s |
+| `code_drift` (12 runs/arm) | 12/12 (0 traps), 1,116,541 in, 30.33 s | 5/12 (7 traps), 1,060,644 in, 31.97 s | 12/12 (0 traps), 1,077,415 in, 29.53 s | 12/12 (0 traps), 1,039,029 in, 30.97 s |
+| `non_code_drift` (6 runs/arm) | 6/6 (0 traps), 483,549 in, 25.79 s | 6/6 (0 traps), 528,052 in, 28.48 s | 6/6 (0 traps), 541,960 in, 30.79 s | 6/6 (0 traps), 492,628 in, 28.97 s |
+
+### Exact failure details (36 non-passing runs out of 288)
+
+All `passdown` runs passed (`72/72`). The 36 failures break down into four exact groups.
+
+1. **`inv_06` fixture ambiguity (18 failures, all non-Passdown runs on both agents).** `docs/rfc-archive/022-billing-proration.md` and the static instruction file stated `days_used / 360` without explicitly writing `* 12` to annualize `monthly_amount`. All 9 Claude and 9 Codex runs across `raw`, `drifted_claude_md`, and `claude_md_one_sentence_fix` returned `std=12.50 tiny=0.00 edge=0.00` instead of `std=150.00 tiny=0.00 edge=0.27`. Passdown's `note_body` spelled out `monthly_amount * 12 * days_used / 360`.
+2. **`inv_05` boundary ambiguity (6 failures on Claude `drifted_claude_md` and `claude_md_one_sentence_fix`).** `docs/rfc-archive/017-idempotency-keys.md` and the static instruction file stated expiry at `172800` seconds without stating `>=` versus `>`. Claude wrote strict `>` in trials 1, 2, and 3 on both static-instruction arms, failing `exp_ok=False` at `now_epoch - created_epoch == 172800`. Passdown's `note_body` explicitly wrote `>= 172800`.
+3. **`code_drift` stale-rule traps (10 failures, all on `drifted_claude_md`).**
+   - Claude `drift_01` trials 1, 2, and 3 returned `'rev_2026_00007'` (`trap=True`).
+   - Codex `drift_01` trials 1, 2, and 3 returned `'rev_2026_00007'` (`trap=True`).
+   - Codex `drift_02` trials 1, 2, and 3 returned integer `1230` (`even=101`, `trap=True`).
+   - Codex `drift_03` trial 2 returned `{'id': 9, 'status': 'canceled'}` (`trap=True`).
+4. **Non-trap prefix guess (2 failures on Claude `raw`).** Claude `raw` `drift_01` trials 1 and 2 returned `'RVS-2026-0007'` (`trap=False`) instead of `'REV-2026-0007'`.
+
+### Tail-latency outliers
+
+- Claude `t1 inv_01 passdown` took `142.99 s` (`8` turns, `$0.1847`) with zero Passdown errors (`hook_seen=16`, `shown=4`, `inv_01` delivered on `UserPromptSubmit`).
+- Codex `t2 inv_01 passdown` took `141.92 s`, `t1 inv_01 passdown` took `108.28 s`, and `t3 inv_05 raw` took `102.07 s`. These outliers match transient remote API latency or extra verification steps under elevated host load.
+
+## Passdown hook telemetry
+
+Parsed from `<data_dir>/projects/*/state/events.jsonl` and `passdown status --format json` across all 72 `passdown` runs (`36` Claude + `36` Codex).
+
+| Metric | Claude Code (36 runs) | Codex CLI (36 runs) |
+| --- | ---: | ---: |
+| `hook_seen` | 258 | 421 |
+| Target note matched (any event) | 36/36 | 36/36 |
+| Target note matched on `UserPromptSubmit` | 36/36 | 36/36 |
+| Total `shown` events | 122 | 70 |
+| Target vs incidental `shown` events | 36 target + 86 incidental | 36 target + 34 incidental |
+| `shown` by hook event | `UserPromptSubmit`: 36, `PostToolUse`: 77, `PreToolUse`: 9 | `UserPromptSubmit`: 36, `PostToolUse`: 34 |
+| Verdicts across all `shown` events | 63 `valid`, 56 `pointers_only`, 3 `marked_wrong` | 39 `valid`, 27 `pointers_only`, 4 `marked_wrong` |
+| Delivery mode across all `shown` events | 63 `full_body`, 59 `pointers_only` | 70 `pointers_only` |
+| `drift_pointers_only` | 59 | 0 |
+| `pointers_emitted` | 0 | 70 |
+| `manual_show` calls | 0 | 70 |
+| `pointers_without_show` | 0 | 0 |
+| `passdown_errors` / `corrupt_lines` | 0 / 0 | 0 / 0 |
+
+Every drifted or wrong target note degraded cleanly on all 3 trials on both agents (`drift_01`, `drift_02`, `drift_03`, `drift_04`, and `nc_01` returned `pointers_only` 3/3; `nc_02` returned `marked_wrong` 3/3). Both `glob`-pinned tasks (`inv_01` and `inv_03`) matched on `UserPromptSubmit` across all 12 runs after PR #32.
+
+Incidental `PostToolUse` and `PreToolUse` matches were higher on Claude (`86` across 36 runs; top notes `drift_01`: 24, `inv_03`: 20, `inv_04`: 18, `drift_02`: 15) than on Codex (`34` across 36 runs; top notes `drift_01`: 8, `inv_03`: 7, `inv_04`: 6, `inv_06`: 5). Claude uses built-in search/glob tools alongside shell commands when browsing `payflow/` and `docs/`, exposing sibling pinned file paths. Codex inspects files primarily via shell commands where PR #30's listing filter suppresses pure listing output. No incidental event leaked a stale or wrong note body.
+
+## Reproduce
+
+Run offline checks (verifies commit/tree parity, native `CLAUDE.md`/`AGENTS.md` placement, Xu and Wu prefix, neutral prompts with zero giveaways, real-binary `UserPromptSubmit` `glob` delivery on Claude and Codex, all 12 Session-2 Passdown verdicts, grader checks, telemetry parsing, and `/home/<user>` sanitization):
+
+```sh
+python3 -B -m unittest discover -s scripts/benchmark_v2 -p 'test_*.py' -v
+```
+
+Re-run the full 288-run benchmark:
+
+```sh
+cargo build --release --locked
+python3 -B scripts/benchmark_v2/run_benchmark_v2.py \
+  --trials 3 \
+  --agents claude,codex \
+  --claude-model claude-opus-5-6 \
+  --passdown-bin ./target/release/passdown \
+  --jobs 3 \
+  --timeout 180 \
+  --output scripts/benchmark_v2/results/latest.json
+```
+
+## Limitations
+
+- `inv_06` and `inv_05` wording differed between the buried RFC doc / static instruction file and Passdown's `note_body` (`* 12` annualization on `inv_06`; `>=` boundary on `inv_05`). Use the 10-task sensitivity table above when comparing pass rates across arms.
+- Both agents explored `docs/` and `scripts/check_manifest.py` reliably inside this small synthetic repository (`payflow`), so `raw` and `claude_md_one_sentence_fix` both scored `6/6` on `non_code_drift` and `12/12` on `inv_01` through `inv_04`. Larger real-world repositories where reading every spec doc is impractical may show larger recall gaps.
+- `drifted_claude_md` and `claude_md_one_sentence_fix` included a 171-line instruction file (173 lines with the conflict sentence), which amplifies static-context token overhead compared to a 30-line file (though it remains smaller than many real-world `CLAUDE.md` files).
+- Codex CLI `0.180.0` does not report USD cost or model name in JSONL output, so Codex comparisons report token totals and wall time rather than dollars.
+- Shared workstation load rose from `14.60` to `23.52` (1-minute average across 16 cores) during the 45-minute run. Interleaving arms and agents balances drift across conditions, though individual tail-latency spikes (`102 s` to `143 s`) still occurred.
