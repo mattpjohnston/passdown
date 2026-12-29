@@ -15,7 +15,7 @@ Run Passdown alongside `AGENTS.md`, `CLAUDE.md`, Claude Code Auto Memory, and Co
 
 Check every new fact before saving it.
 
-1. Ask whether a local file hash, verbatim quote, Markdown section digest, command exit code, or expiry date can detect when the fact changes. If yes, store it in Passdown only and delete any copy in `MEMORY.md`, `CLAUDE.md`, or `AGENTS.md`.
+1. Ask whether a local file hash, verbatim quote, Markdown section digest, git tree hash recorded with a command's exit code, or expiry date can detect when the fact changes (except universal build, test, and check commands, which stay in `AGENTS.md`). If yes, store it in Passdown only and delete any copy in `MEMORY.md`, `CLAUDE.md`, or `AGENTS.md`.
 2. If no local check applies, ask whether the rule binds every contributor and agent. If yes, add one concise line to `AGENTS.md`. If no, keep it in native agent memory or gitignored `CLAUDE.local.md`.
 
 ## Keeping static instruction files lean
@@ -37,5 +37,5 @@ Passdown rejects these additions to preserve its small, offline, auditable desig
 3. No unverified auto-memory prose dumps.
 4. No issue tracker, task graph, or sprint state (use dedicated task tools instead).
 5. No always-loaded codebase overviews or full `AGENTS.md` replacement (`agents-index` stays capped at 10 team-shared `how` notes).
-6. No silent writes into git-tracked files without explicit digest confirmation (`share --confirm`, `handover --confirm`, or `agents-index --write`).
+6. No silent writes into git-tracked files. Writes need `share --confirm <digest>`, `handover --confirm <digest>`, or an explicit `agents-index --write`.
 7. No multi-tenant API server, web dashboard daemon, or hosted sync service.
