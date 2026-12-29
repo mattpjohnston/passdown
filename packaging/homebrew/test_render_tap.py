@@ -13,11 +13,11 @@ HERE = Path(__file__).resolve().parent
 RENDER_SCRIPT = HERE / "render-tap.py"
 COMMITTED_FORMULA = HERE / "passdown.rb"
 
-V011_CHECKSUMS = {
-    "aarch64-apple-darwin": "7515890646df71d275ee63cae197b75bdf157212351e142025f159bf161291a6",
-    "x86_64-apple-darwin": "439d38274226f39b1204e75753984d8dea806c0104e4d0c0c0a34026a070c7a5",
-    "aarch64-unknown-linux-gnu": "37f923ab63f4efae83bf650f9ddc89c7992a9db29b6f2a8822a522a4e63ffe90",
-    "x86_64-unknown-linux-gnu": "974f556ab2261ce3d4438bf39c9c0a3aa7eecb7089221c2225d57d023da013a2",
+V012_CHECKSUMS = {
+    "aarch64-apple-darwin": "0b9f025d7d50b9b6667f267e233ce05a865ab8733b4f7def3bd06718e02ba9e7",
+    "x86_64-apple-darwin": "c6c7c184e8356760fb6879995c5cddec51893ff1f5febc000678c6ec45f87fda",
+    "aarch64-unknown-linux-gnu": "8810e5144833a93a59a988f4cd07436edbaeef150a4f487eae19c12b2278689d",
+    "x86_64-unknown-linux-gnu": "8fda77ad347fac9fe433c929bf254a50051d14c4a857a0ae5ac14f4f6f6f58d1",
 }
 
 SYNTHETIC_CHECKSUMS = {
@@ -62,16 +62,16 @@ def run_render(
 
 
 class RenderTapTest(unittest.TestCase):
-    def test_v011_matches_committed_formula_byte_for_byte(self) -> None:
+    def test_v012_matches_committed_formula_byte_for_byte(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             checksums = root / "SHA256SUMS.txt"
             out_dir = root / "out"
-            checksums.write_text(format_checksums("v0.1.1", V011_CHECKSUMS), encoding="utf-8")
+            checksums.write_text(format_checksums("v0.1.2", V012_CHECKSUMS), encoding="utf-8")
 
             proc = run_render(
-                version="0.1.1",
-                tag="v0.1.1",
+                version="0.1.2",
+                tag="v0.1.2",
                 checksums_path=checksums,
                 out_dir=out_dir,
             )
