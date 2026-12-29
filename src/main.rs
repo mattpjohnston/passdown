@@ -54,7 +54,9 @@ Options for `keep`:
   --evidence <level>              measured (default), reported, or inferred
   --owner <name>                  Note owner (default: self)
   --author <name>                 Note author (default: agent)
-  --expires <YYYY-MM-DD>          Expiry date (required for command-only how notes)
+  --expires <YYYY-MM-DD>          Expiry date (required for unverified command-only how notes)
+  --exit-code <int>               Recorded exit code for command sources (pins git tree hash)
+  --git-tree-hash <sha256>        Optional explicit git tree hash for --exit-code
   --last-worked-on <YYYY-MM-DD>   Last date a workflow was known to work
   --trigger-phrase <phrase>       Exact prompt phrase for how notes (repeatable)
   --not-read <entry>              Sibling file or section not read (map notes, repeatable)

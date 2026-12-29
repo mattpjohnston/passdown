@@ -72,6 +72,7 @@ fn sample_code_note(
                 file_sha256: Some(hash),
                 quotes: vec!["let x = 1;".to_owned()],
                 section: None,
+                command_claim: None,
             }],
         },
         body: body.to_owned(),
@@ -212,6 +213,7 @@ fn serialize_note_round_trips_rich_metadata_and_validates_fields() -> Result<(),
                         heading: Some("Intro".to_owned()),
                         sha256: section_hash,
                     }),
+                    command_claim: None,
                 },
                 Source {
                     kind: SourceKind::Command,
@@ -220,6 +222,7 @@ fn serialize_note_round_trips_rich_metadata_and_validates_fields() -> Result<(),
                     file_sha256: None,
                     quotes: Vec::new(),
                     section: None,
+                    command_claim: None,
                 },
             ],
         },
@@ -1008,6 +1011,7 @@ fn withdraw_clears_tombstone_text_and_round_trips_empty_quotes() -> Result<(), B
             heading: Some("Release Step 445".to_owned()),
             sha256: sha256_normalized("echo SECRET_SCRIPT_444\n"),
         }),
+        command_claim: None,
     });
     let saved_path = store.save_note(&note)?;
 
@@ -1707,6 +1711,7 @@ fn make_command_note(id: &str, token: &str, body: &str) -> Result<Note, Box<dyn 
                 file_sha256: None,
                 quotes: Vec::new(),
                 section: None,
+                command_claim: None,
             }],
         },
         body: body.to_owned(),
@@ -2124,6 +2129,7 @@ fn check_note_caps_sources_per_note() -> Result<(), Box<dyn Error>> {
                 file_sha256: None,
                 quotes: Vec::new(),
                 section: None,
+                command_claim: None,
             })
             .collect();
         Ok(n)

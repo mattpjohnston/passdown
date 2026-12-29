@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::guards::GuardStats;
 use crate::note::{CalendarDate, Evidence, Label, Note, PinKind, Sharing, Status};
 use crate::project::RepoInfo;
+use crate::render::collect_notices;
 use crate::sanitize::{sanitize_single_line, sanitize_text};
 use crate::secrets::{sanitize_or_redact_secret, scan_note, scan_text, Severity};
 use crate::store::{
@@ -289,6 +290,9 @@ fn item_needs_attention(item: &EvaluatedNote<'_>) -> bool {
     if item.has_secrets {
         return true;
     }
+    if item.outcome.has_failed_command_claim() {
+        return true;
+    }
     if item.is_offline_external {
         return false;
     }
@@ -499,7 +503,7 @@ fn compact_attention_reason(item: &EvaluatedNote<'_>) -> String {
     if let Some(reason) = &item.note.header.status_reason {
         return escape_html_single_line(reason);
     }
-    let notices = verdict_notices(&item.outcome.verdict);
+    let notices = collect_notices(&item.outcome);
     if let Some(first) = notices.first() {
         escape_html_single_line(first)
     } else {
@@ -760,7 +764,7 @@ fn write_note_card(
             escape_html_single_line(reason)
         );
     }
-    for notice in verdict_notices(&item.outcome.verdict) {
+    for notice in collect_notices(&item.outcome) {
         let _ = writeln!(
             out,
             "<p class=\"reason\">{}</p>",
@@ -978,18 +982,6 @@ fn write_hook_activity_table(out: &mut String, events: &[EventEntry]) {
     }
 }
 
-fn verdict_notices(verdict: &Verdict) -> Vec<String> {
-    match verdict {
-        Verdict::Valid | Verdict::Withdrawn => Vec::new(),
-        Verdict::FileChangedSince { warnings } => warnings.clone(),
-        Verdict::UncheckedHow { last_worked_on } => {
-            vec![format!("not checked, last worked on {last_worked_on}")]
-        }
-        Verdict::PointersOnly { reason } => vec![reason.clone()],
-        Verdict::MarkedWrong => vec!["marked as wrong; answer hidden".to_owned()],
-    }
-}
-
 fn item_verdict_presentation(
     item: &EvaluatedNote<'_>,
 ) -> (&'static str, &'static str, &'static str) {
@@ -1000,6 +992,9 @@ fn item_verdict_presentation(
         return ("Unchecked offline", "badge-info", "tone-info");
     }
     match &item.outcome.verdict {
+        Verdict::Valid if item.outcome.has_failed_command_claim() => {
+            ("Command failed", "badge-warn", "tone-warn")
+        }
         Verdict::Valid => ("Verified", "badge-ok", "tone-ok"),
         Verdict::FileChangedSince { .. } => ("File changed", "badge-warn", "tone-warn"),
         Verdict::UncheckedHow { .. } => ("Unchecked workflow", "badge-warn", "tone-warn"),

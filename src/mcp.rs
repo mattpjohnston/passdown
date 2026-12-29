@@ -32,7 +32,8 @@ use crate::store::{
     StoreError,
 };
 use crate::truth_check::{
-    check_note, Audience, CheckOptions, CheckOutcome, ExternalSnapshot, MAX_SOURCE_BYTES,
+    check_note, resolve_command_claim, Audience, CheckOptions, CheckOutcome, ExternalSnapshot,
+    MAX_SOURCE_BYTES,
 };
 
 /// Default maximum accepted JSON-RPC message size (1 MiB).
@@ -872,6 +873,8 @@ fn keep_tool_definition() -> Value {
                 "author": { "type": "string" },
                 "expires": { "type": "string", "description": "YYYY-MM-DD" },
                 "last_worked_on": { "type": "string", "description": "YYYY-MM-DD" },
+                "exit_code": { "type": "integer", "description": "Recorded exit code for command sources (pins current git tree hash)." },
+                "git_tree_hash": { "type": "string", "description": "Optional explicit 64-char lowercase SHA-256 git tree hash for exit_code." },
                 "trigger_phrases": { "type": "array", "items": { "type": "string" } },
                 "not_read": { "type": "array", "items": { "type": "string" }, "description": "Map-only list of sibling files or sections intentionally not read." },
                 "allow_personal": { "type": "boolean", "description": "Allow personal details in private notes only; never bypasses secret scanning." },
@@ -1491,6 +1494,8 @@ struct KeepInput {
     author: String,
     expires: Option<CalendarDate>,
     last_worked_on: Option<CalendarDate>,
+    exit_code: Option<i32>,
+    git_tree_hash: Option<String>,
     trigger_phrases: Vec<String>,
     not_read: Vec<String>,
     allow_personal: bool,
@@ -1850,6 +1855,8 @@ fn parse_keep_input(args: &Map<String, Value>) -> Result<KeepInput, String> {
             "author",
             "expires",
             "last_worked_on",
+            "exit_code",
+            "git_tree_hash",
             "trigger_phrases",
             "not_read",
             "allow_personal",
@@ -1878,6 +1885,8 @@ fn parse_keep_input(args: &Map<String, Value>) -> Result<KeepInput, String> {
     let body = require_str(args, "body")?.to_owned();
     let expires = parse_opt_date(args, "expires")?;
     let last_worked_on = parse_opt_date(args, "last_worked_on")?;
+    let exit_code = parse_opt_i32(args, "exit_code")?;
+    let git_tree_hash = parse_opt_str(args, "git_tree_hash")?.map(str::to_owned);
     let trigger_phrases = parse_opt_string_array(args, "trigger_phrases")?;
     let not_read = parse_opt_string_array(args, "not_read")?;
 
@@ -1892,11 +1901,28 @@ fn parse_keep_input(args: &Map<String, Value>) -> Result<KeepInput, String> {
         author: parse_opt_str(args, "author")?.unwrap_or("agent").to_owned(),
         expires,
         last_worked_on,
+        exit_code,
+        git_tree_hash,
         trigger_phrases,
         not_read,
         allow_personal: parse_opt_bool(args, "allow_personal", false)?,
         replace_wrong: parse_opt_bool(args, "replace_wrong", false)?,
     })
+}
+
+fn parse_opt_i32(args: &Map<String, Value>, key: &str) -> Result<Option<i32>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val
+        .as_i64()
+        .ok_or_else(|| format!("field {key:?} must be an integer"))?;
+    i32::try_from(raw)
+        .map(Some)
+        .map_err(|_| format!("field {key:?} is out of range for 32-bit signed integer"))
 }
 
 fn parse_opt_date(args: &Map<String, Value>, key: &str) -> Result<Option<CalendarDate>, String> {
@@ -2016,6 +2042,8 @@ fn scan_json_map(prefix: &str, map: &Map<String, Value>, out: &mut Vec<Finding>)
         "author",
         "expires",
         "last_worked_on",
+        "exit_code",
+        "git_tree_hash",
         "trigger_phrases",
         "not_read",
         "allow_personal",
@@ -2164,6 +2192,17 @@ fn build_mcp_sources(
         return Err(NoteError::MixedSourceKinds.to_string());
     }
     let has_non_command = has_local || has_external;
+    let has_command = input
+        .raw_sources
+        .iter()
+        .any(|s| s.kind == SourceKind::Command);
+    let command_claim = resolve_command_claim(
+        repo_root,
+        label,
+        has_command,
+        input.exit_code,
+        input.git_tree_hash.as_deref(),
+    )?;
 
     let mut built = Vec::with_capacity(input.raw_sources.len());
     for raw in &input.raw_sources {
@@ -2187,6 +2226,7 @@ fn build_mcp_sources(
                     file_sha256: Some(file_hash),
                     quotes: raw.quotes.clone(),
                     section,
+                    command_claim: None,
                 });
             }
             SourceKind::External => {
@@ -2207,13 +2247,19 @@ fn build_mcp_sources(
                     file_sha256: None,
                     quotes: raw.quotes.clone(),
                     section: None,
+                    command_claim: None,
                 });
             }
             SourceKind::Command => {
-                if label != Label::How {
+                let allowed_label = if command_claim.is_some() {
+                    matches!(label, Label::How | Label::Handoff)
+                } else {
+                    label == Label::How
+                };
+                if !allowed_label {
                     return Err(NoteError::CommandSourceNotHow.to_string());
                 }
-                if !has_non_command && input.expires.is_none() {
+                if !has_non_command && command_claim.is_none() && input.expires.is_none() {
                     return Err(NoteError::ExpiryRequiredForUnquotedHow.to_string());
                 }
                 if raw.quotes.iter().any(|q| contains_self_output(q)) {
@@ -2226,6 +2272,7 @@ fn build_mcp_sources(
                     file_sha256: None,
                     quotes: raw.quotes.clone(),
                     section: None,
+                    command_claim: command_claim.clone(),
                 });
             }
         }

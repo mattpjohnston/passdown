@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 
 use crate::sanitize::{escape_wrapper_tags, sanitize_single_line, sanitize_text};
-use crate::truth_check::{CheckOutcome, Verdict};
+use crate::truth_check::{CheckOutcome, SourceState, Verdict};
 
 /// Output encoding for `passdown show`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub fn render_outcome(
         });
     }
 
-    let notices = collect_notices(&outcome.verdict);
+    let notices = collect_notices(outcome);
     let clean_pointers: Vec<String> = outcome
         .pointers
         .iter()
@@ -98,8 +98,11 @@ pub fn render_outcome(
     }
 }
 
-fn collect_notices(verdict: &Verdict) -> Vec<String> {
-    match verdict {
+/// Collect single-line sanitized notices describing the outcome's verdict and
+/// any verified command claims on the current git tree.
+#[must_use]
+pub fn collect_notices(outcome: &CheckOutcome) -> Vec<String> {
+    let mut notices = match &outcome.verdict {
         Verdict::Valid | Verdict::Withdrawn => Vec::new(),
         Verdict::FileChangedSince { warnings } => {
             warnings.iter().map(|w| sanitize_single_line(w)).collect()
@@ -109,7 +112,22 @@ fn collect_notices(verdict: &Verdict) -> Vec<String> {
         }
         Verdict::PointersOnly { reason } => vec![sanitize_single_line(reason)],
         Verdict::MarkedWrong => vec!["marked as wrong; answer hidden".to_owned()],
+    };
+    for sc in &outcome.source_checks {
+        if let SourceState::VerifiedCommand { exit_code } = sc.state {
+            let safe_loc = sanitize_single_line(&sc.location);
+            if exit_code == 0 {
+                notices.push(format!(
+                    "command succeeded (exit_code=0) on current git tree: {safe_loc}"
+                ));
+            } else {
+                notices.push(format!(
+                    "command failed (exit_code={exit_code}) on current git tree: {safe_loc}"
+                ));
+            }
+        }
     }
+    notices
 }
 
 fn render_plain(

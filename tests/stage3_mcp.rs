@@ -764,6 +764,7 @@ fn mcp_layered_stores_duplicate_secret_key_and_search_body_truncation() -> Resul
                 file_sha256: Some(passdown::section::sha256_normalized(src_text)),
                 quotes: vec!["pub fn shared_fn() {}".to_owned()],
                 section: None,
+                command_claim: None,
             }],
         },
         body: "SHARED_MCP_NEEDLE team rationale".to_owned(),
@@ -1875,5 +1876,105 @@ fn self_test_format_unknown_args_and_discover_repo_redact_secrets() -> Result<()
             "discover_repo leaked secret: {msg}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn mcp_keep_exit_code_verifies_and_degrades_on_git_edit() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(repo.join("src"))?;
+    write_file(&repo.join("src/mod.rs"), "pub fn v() -> u8 { 1 }\n")?;
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "src/mod.rs"][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .status()?;
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    let init = run_cli_args(
+        &[
+            "init",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--data-dir",
+            &data.to_string_lossy(),
+        ],
+        None,
+    )?;
+    assert!(init.status.success());
+
+    let mut client = spawn_mcp(&repo, &data)?;
+    assert_handshake_and_tools(&mut client)?;
+
+    let (keep_text, keep_err) = call_tool(
+        &mut client,
+        10,
+        "passdown_keep",
+        &json!({
+            "id": "mcp-cmd-claim",
+            "label": "how",
+            "pins": [{ "kind": "command", "value": "cargo test" }],
+            "sources": [{ "kind": "command", "location": "cargo test" }],
+            "exit_code": 0,
+            "body": "Tests green on initial commit."
+        }),
+    )?;
+    assert!(!keep_err, "unexpected error: {keep_text}");
+
+    let (show_text, show_err) = call_tool(
+        &mut client,
+        11,
+        "passdown_show",
+        &json!({ "id": "mcp-cmd-claim", "format": "json" }),
+    )?;
+    assert!(!show_err, "unexpected error: {show_text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&show_text)?["verdict"],
+        "valid"
+    );
+
+    write_file(&repo.join("src/mod.rs"), "pub fn v() -> u8 { 2 }\n")?;
+    let (stale_text, stale_err) = call_tool(
+        &mut client,
+        12,
+        "passdown_show",
+        &json!({ "id": "mcp-cmd-claim", "format": "json" }),
+    )?;
+    assert!(!stale_err, "unexpected error: {stale_text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&stale_text)?["verdict"],
+        "pointers_only"
+    );
+
+    let (_, bad_err) = call_tool(
+        &mut client,
+        13,
+        "passdown_keep",
+        &json!({
+            "id": "bad-hash-claim",
+            "label": "how",
+            "pins": [{ "kind": "command", "value": "cargo test" }],
+            "sources": [{ "kind": "command", "location": "cargo test" }],
+            "exit_code": 0,
+            "git_tree_hash": "bad-hash",
+            "body": "Should fail."
+        }),
+    )?;
+    assert!(bad_err);
+
+    let (status, _) = client.finish_eof()?;
+    assert!(status.success());
     Ok(())
 }

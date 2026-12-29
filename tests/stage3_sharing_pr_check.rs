@@ -82,6 +82,7 @@ fn build_code_note(
                     vec![quote.to_owned()]
                 },
                 section: None,
+                command_claim: None,
             }],
         },
         body: if status == Status::Withdrawn {
@@ -132,6 +133,7 @@ fn build_external_note(
                     vec![quote.to_owned()]
                 },
                 section: None,
+                command_claim: None,
             }],
         },
         body: if status == Status::Withdrawn {
@@ -171,6 +173,7 @@ fn build_command_how_note(id: &str, cmd: &str, body: &str) -> Result<Note, Box<d
                 file_sha256: None,
                 quotes: Vec::new(),
                 section: None,
+                command_claim: None,
             }],
         },
         body: body.to_owned(),
@@ -864,6 +867,7 @@ fn share_rejects_ineligible_notes() -> Result<(), Box<dyn Error>> {
         file_sha256: None,
         quotes: vec!["q".to_owned()],
         section: None,
+        command_claim: None,
     });
     assert!(try_share(&mixed, Some(&ext_repo)).is_err());
     Ok(())

@@ -72,6 +72,7 @@ fn make_clean_note() -> Result<Note, Box<dyn Error>> {
                     sha256: code_hash,
                 }),
                 quotes: vec!["fn ok() {}".to_owned()],
+                command_claim: None,
             }],
             evidence: Evidence::Measured,
             owner: "team-core".to_owned(),
