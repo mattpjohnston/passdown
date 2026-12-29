@@ -2940,6 +2940,40 @@ fn binary_diff_edge_cases_and_required_path() -> Result<(), Box<dyn Error>> {
         "diff --git a/assets/logo.png b/assets/logo.png\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n\ndiff --cc src/lib.rs\nBinary files differ\n"
     )
     .is_err());
+    // `GIT binary patch` directly after a completed text/combined hunk or `+++` header without a
+    // fresh diff header must fail closed, while a fresh `diff --git` header still parses cleanly.
+    let patch_after_text_hunk = "diff --git a/src/text.rs b/src/text.rs\n--- a/src/text.rs\n+++ b/src/text.rs\n@@ -0,0 +1,1 @@\n+let safe = 1;\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n";
+    let patch_after_combined_hunk = "diff --cc src/lib.rs\n@@@ -1,1 -1,1 +1,1 @@@\n++let safe = 1;\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n";
+    let patch_after_plus_header = "diff --git a/src/text.rs b/src/text.rs\n--- a/src/text.rs\n+++ b/src/text.rs\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n";
+    for bad in [
+        patch_after_text_hunk,
+        patch_after_combined_hunk,
+        patch_after_plus_header,
+    ] {
+        assert!(
+            matches!(
+                passdown::pr_check::parse_unified_diff(bad),
+                Err(passdown::pr_check::PrCheckError::MalformedDiff(_))
+            ),
+            "expected MalformedDiff from parse_unified_diff for:\n{bad}"
+        );
+        assert!(
+            check_diff_with_guards(std::slice::from_ref(&block_guard), vec![], bad).is_err(),
+            "expected error from check_diff_with_guards for:\n{bad}"
+        );
+    }
+    let text_then_fresh_patch = "diff --git a/src/text.rs b/src/text.rs\n--- a/src/text.rs\n+++ b/src/text.rs\n@@ -0,0 +1,1 @@\n+let safe = 1;\n\ndiff --git a/src/bin.rs b/src/bin.rs\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n";
+    let fresh_paths = passdown::pr_check::parse_unified_diff(text_then_fresh_patch)?;
+    assert_eq!(fresh_paths, vec!["src/bin.rs", "src/text.rs"]);
+    let fresh_rep = check_diff_with_guards(
+        std::slice::from_ref(&block_guard),
+        vec![],
+        text_then_fresh_patch,
+    )?;
+    assert_eq!(fresh_rep.block_count, 1);
+    assert_eq!(fresh_rep.findings[0].path, "src/bin.rs");
+    assert_eq!(fresh_rep.findings[0].match_kind, "binary_diff");
+
     // Plain `Binary files` and plain unified hunks after a `GIT binary patch` are not skipped.
     let patch_then_summary = "diff --git a/assets/logo.png b/assets/logo.png\nGIT binary patch\nliteral 4\nLcmZQ%;6!#00031\n\nBinary files a/src/lib.rs and b/src/lib.rs differ\n";
     let sum_rep = check_diff_with_guards(
@@ -3595,6 +3629,41 @@ fn tsx_generic_arrows_and_js_keyword_quotes_stay_accurate() -> Result<(), Box<dy
             "src/r.tsx",
             "const f = <T = string>(\n  x: T\n): Promise<\n  T\n> => eval(x);",
             true,
+        ),
+        (
+            "src/s.tsx",
+            "const f = <T = string>(\n  x: T\n):\n  T => eval(x);",
+            true,
+        ),
+        (
+            "src/t.tsx",
+            "const f = <T = string>(\n  x: T\n):\n  Promise<\n    T\n  > => eval(x);",
+            true,
+        ),
+        (
+            "src/u.tsx",
+            "const f = <T = string>(x: T):\n  {\n    a: T\n  } => eval(x);",
+            true,
+        ),
+        (
+            "src/v.tsx",
+            "const label = <Label>(eval(x)):\n  example</Label>;",
+            false,
+        ),
+        (
+            "src/w.tsx",
+            "const label = <Label>(eval(x)):\n  example\n  => ok</Label>;",
+            false,
+        ),
+        (
+            "src/x.tsx",
+            "const label = <Label>(eval(x)):\n  => ok</Label>;",
+            false,
+        ),
+        (
+            "src/y.tsx",
+            "const label = <Label>(eval(x)):\n</Label>;",
+            false,
         ),
     ] {
         let lines: Vec<&str> = added.lines().collect();

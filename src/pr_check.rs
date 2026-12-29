@@ -810,6 +810,11 @@ impl DiffParserCtx {
 
     fn handle_git_binary_patch(&mut self) -> Result<(), PrCheckError> {
         self.reject_unmatched_minus()?;
+        if self.state.saw_any_hunk || self.state.phase == SectionPhase::AfterPlus {
+            return Err(PrCheckError::MalformedDiff(
+                "binary patch missing file header".to_owned(),
+            ));
+        }
         self.flush_hunk();
         self.resolve_pending_git_header()?;
         self.state.phase = SectionPhase::InBinaryPatch;
@@ -817,9 +822,8 @@ impl DiffParserCtx {
         if !self.state.is_deleted {
             let path = self
                 .state
-                .cur_path
+                .git_dest
                 .as_deref()
-                .or_else(|| self.state.git_dest.as_deref())
                 .or(self.state.combined_path.as_deref())
                 .map(str::to_owned)
                 .ok_or_else(|| {
