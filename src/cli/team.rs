@@ -21,7 +21,7 @@ use passdown::read_bounded;
 use passdown::sanitize::{sanitize_single_line_capped, sanitize_text};
 use passdown::share::{
     build_review_report, dismiss_review_note, execute_share, prepare_share, ReviewReport,
-    ShareOutcome, ShareRequest,
+    ShareOutcome, SharePlan, ShareRequest,
 };
 use passdown::store::{
     extra_notes_dirs, load_extra_notes_dir, EventEntry, EventKind, EventLog, NoteStore, StoreError,
@@ -267,42 +267,7 @@ pub(crate) fn run_share(args: &[String]) -> CliResult<()> {
     .map_err(|e| share_err(&e))?;
 
     match outcome {
-        ShareOutcome::Preview(plan) => {
-            let mut out = String::new();
-            let _ = writeln!(out, "Status: preview (nothing written)");
-            let _ = writeln!(out, "ID: {}", plan.note.header.id);
-            let _ = writeln!(
-                out,
-                "Owner: {}",
-                sanitize_single_line_capped(&plan.note.header.owner, 120)
-            );
-            let _ = writeln!(out, "Sharing: team");
-            let _ = writeln!(out, "Target: {}", plan.target_kind.as_str());
-            let _ = writeln!(out, "Destination: {}", plan.destination.display());
-            if let Some(prev_sha) = &plan.replaced_content_sha256 {
-                let _ = writeln!(
-                    out,
-                    "Action: overwrite existing team note (previous sha256: {prev_sha})"
-                );
-            }
-            let _ = writeln!(out, "Digest: {}", plan.digest);
-            if let Some(exp) = plan.note.header.expires {
-                if exp < today {
-                    let _ = writeln!(out, "Warning: sharing expired note (expired on {exp})");
-                }
-            }
-            for warn in &plan.personal_detail_warnings {
-                let _ = writeln!(out, "Warning: personal detail allowed: {warn}");
-            }
-            let _ = writeln!(
-                out,
-                "To approve and write, re-run with: --confirm {}",
-                plan.digest
-            );
-            out.push_str("\n---\n");
-            out.push_str(&sanitize_text(&plan.serialized_content));
-            write_stdout(&out)
-        }
+        ShareOutcome::Preview(plan) => write_stdout(&format_share_preview(&plan, today)),
         ShareOutcome::Shared(plan) => {
             let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
             log_event_best_effort(
@@ -331,6 +296,46 @@ pub(crate) fn run_share(args: &[String]) -> CliResult<()> {
             write_stdout(&out)
         }
     }
+}
+
+fn format_share_preview(plan: &SharePlan, today: CalendarDate) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Status: preview (nothing written)");
+    let _ = writeln!(out, "ID: {}", plan.note.header.id);
+    let _ = writeln!(
+        out,
+        "Owner: {}",
+        sanitize_single_line_capped(&plan.note.header.owner, 120)
+    );
+    let _ = writeln!(out, "Sharing: team");
+    let _ = writeln!(out, "Target: {}", plan.target_kind.as_str());
+    let _ = writeln!(out, "Destination: {}", plan.destination.display());
+    if let Some(prev_sha) = &plan.replaced_content_sha256 {
+        let _ = writeln!(
+            out,
+            "Action: overwrite existing team note (previous sha256: {prev_sha})"
+        );
+    }
+    let _ = writeln!(out, "Digest: {}", plan.digest);
+    if let Some(exp) = plan.note.header.expires {
+        if exp < today {
+            let _ = writeln!(out, "Warning: sharing expired note (expired on {exp})");
+        }
+    }
+    for warn in &plan.personal_detail_warnings {
+        let _ = writeln!(out, "Warning: personal detail allowed: {warn}");
+    }
+    for warn in &plan.failed_command_warnings {
+        let _ = writeln!(out, "Warning: {warn}");
+    }
+    let _ = writeln!(
+        out,
+        "To approve and write, re-run with: --confirm {}",
+        plan.digest
+    );
+    out.push_str("\n---\n");
+    out.push_str(&sanitize_text(&plan.serialized_content));
+    out
 }
 
 fn share_err(err: &passdown::share::ShareError) -> CliError {

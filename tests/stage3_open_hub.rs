@@ -230,7 +230,7 @@ fn assert_hub_html_safe_and_complete(html: &str) {
         "<div class=\"stat-card tone-neutral\"><dt class=\"stat-label\">Guards needing review</dt><dd class=\"stat-value\">0</dd></div>"
     ));
     assert!(html.contains(
-        "2 stale, changed, or secret-blocked &middot; 1 wrong &middot; 1 corrupt file(s)."
+        "2 stale, changed, failed-command, or secret-blocked &middot; 1 wrong &middot; 1 corrupt file(s)."
     ));
     // Title and header show repo basename alongside project ID.
     assert!(html.contains("<h1>repo</h1>"));
@@ -1678,5 +1678,134 @@ fn open_hub_singular_attention_grammar_and_hook_table_cards() -> Result<(), Box<
     ));
     assert!(html.contains("<td class=\"id-col\" data-label=\"ID\">"));
     assert!(!html.contains("Should stay hidden."));
+    Ok(())
+}
+
+fn make_cmd_claim_note(
+    id: &str,
+    sources: Vec<Source>,
+    checked_day: CalendarDate,
+) -> Result<Note, Box<dyn Error>> {
+    Ok(Note {
+        header: NoteHeader {
+            id: NoteId::parse(id)?,
+            label: Label::How,
+            evidence: Evidence::Measured,
+            owner: "self".to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing: Sharing::Private,
+            created: checked_day,
+            last_worked_on: Some(checked_day),
+            expires: None,
+            links: Vec::new(),
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            pinned_to: vec![PinTarget {
+                kind: PinKind::Command,
+                value: "cargo test".to_owned(),
+            }],
+            sources,
+        },
+        body: "Check test failure output.".to_owned(),
+    })
+}
+
+#[test]
+fn open_hub_failed_command_preview_label_and_external_combo_attention() -> Result<(), Box<dyn Error>>
+{
+    use passdown::note::CommandClaim;
+    use passdown::truth_check::compute_repo_tree_hash;
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    write_file(&repo.join("src/a.rs"), "pub fn a() {}\n")?;
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "src/a.rs"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        let status = Command::new("git").current_dir(&repo).args(args).status()?;
+        assert!(status.success(), "git {args:?} failed");
+    }
+    let repo_info = discover_repo(&repo)?.ok_or("missing repo info")?;
+    let tree_hash = compute_repo_tree_hash(&repo)?;
+    let checked_day: CalendarDate = TODAY.parse()?;
+
+    let cmd_src = Source {
+        kind: SourceKind::Command,
+        location: "cargo test".to_owned(),
+        version: None,
+        file_sha256: None,
+        quotes: Vec::new(),
+        section: None,
+        command_claim: Some(CommandClaim {
+            exit_code: 101,
+            git_tree_hash: tree_hash,
+        }),
+    };
+
+    let cmd_fail = make_cmd_claim_note("cmd-fail-only", vec![cmd_src.clone()], checked_day)?;
+    let cmd_html = render_hub_html(&HubOptions {
+        repo: &repo_info,
+        notes: &[cmd_fail],
+        corrupt: &[],
+        events: &[],
+        event_summary: &EventSummary::default(),
+        today: checked_day,
+    });
+    assert!(cmd_html.contains(
+        "<summary aria-label=\"Note text (command failed) for cmd-fail-only\">Note text (command failed)</summary>"
+    ));
+    assert!(!cmd_html.contains("Verified note text"));
+    assert!(cmd_html.contains(
+        "1 stale, changed, failed-command, or secret-blocked &middot; 0 wrong &middot; 0 corrupt file(s)."
+    ));
+    assert!(cmd_html.contains("<span class=\"badge badge-warn\">Command failed</span>"));
+
+    let ext_combo = make_cmd_claim_note(
+        "ext-and-cmd-fail",
+        vec![
+            Source {
+                kind: SourceKind::External,
+                location: "https://docs.example.test/runbook".to_owned(),
+                version: Some("v1".to_owned()),
+                file_sha256: None,
+                quotes: vec!["Run tests before release.".to_owned()],
+                section: None,
+                command_claim: None,
+            },
+            cmd_src,
+        ],
+        checked_day,
+    )?;
+    let combo_html = render_hub_html(&HubOptions {
+        repo: &repo_info,
+        notes: &[ext_combo],
+        corrupt: &[],
+        events: &[],
+        event_summary: &EventSummary::default(),
+        today: checked_day,
+    });
+    assert!(!combo_html.contains("Unchecked offline"));
+    assert!(combo_html.contains("<span class=\"badge badge-danger\">Pointers only</span>"));
+    assert!(combo_html.contains(
+        "<li class=\"attention-row tone-danger\"><a class=\"attention-link\" href=\"#note-ext-and-cmd-fail\">"
+    ));
+    assert!(combo_html.contains(
+        "<span class=\"reason\">https://docs.example.test/runbook: outside source cannot be checked offline; command failed (exit_code=101) on current git tree: cargo test</span>"
+    ));
+    assert!(combo_html.contains(
+        "1 stale, changed, failed-command, or secret-blocked &middot; 0 wrong &middot; 0 corrupt file(s)."
+    ));
     Ok(())
 }

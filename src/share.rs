@@ -17,6 +17,7 @@ use crate::project::{
     discover_repo, load_project_config, normalize_lexically, save_project_config, ProjectPaths,
     RepoInfo,
 };
+use crate::render::collect_notices;
 use crate::sanitize::sanitize_single_line_capped;
 use crate::secrets::{
     format_findings_summary, redact_if_secret, sanitize_or_redact_secret, scan_note, Finding,
@@ -151,6 +152,7 @@ pub struct SharePlan {
     pub replaces_existing: bool,
     pub replaced_content_sha256: Option<String>,
     pub personal_detail_warnings: Vec<String>,
+    pub failed_command_warnings: Vec<String>,
 }
 
 /// Result of running [`execute_share`].
@@ -221,17 +223,22 @@ pub fn build_review_report(
         }
 
         let is_offline_external = is_only_offline_external(note, &outcome);
-        let is_broken_or_stale = !is_offline_external
-            && matches!(
-                outcome.verdict,
-                Verdict::PointersOnly { .. } | Verdict::FileChangedSince { .. }
-            );
+        let is_broken_or_stale = outcome.has_failed_command_claim()
+            || (!is_offline_external
+                && matches!(
+                    outcome.verdict,
+                    Verdict::PointersOnly { .. } | Verdict::FileChangedSince { .. }
+                ));
         if is_broken_or_stale {
+            let reasons = collect_notices(&outcome)
+                .into_iter()
+                .map(|r| sanitize_single_line_capped(&r, 240))
+                .collect();
             needs_attention.push(AttentionItem {
                 id: note.header.id.as_str().to_owned(),
                 label: note.header.label.as_str().to_owned(),
                 verdict: outcome.verdict.as_str().to_owned(),
-                reasons: attention_reasons(&outcome.verdict),
+                reasons,
                 pointers,
             });
             continue;
@@ -356,6 +363,22 @@ pub fn prepare_share(req: &ShareRequest<'_>) -> Result<SharePlan, ShareError> {
         .map_err(|err| ShareError::Ineligible(redact_if_secret("id", id_str), err.to_string()))?;
 
     let personal_detail_warnings = enforce_share_scan(&team_note, id_str, req.allow_personal)?;
+    let failed_command_warnings = team_note
+        .header
+        .sources
+        .iter()
+        .filter(|s| s.kind == SourceKind::Command)
+        .filter_map(|s| {
+            let code = s.command_claim.as_ref()?.exit_code;
+            if code == 0 {
+                return None;
+            }
+            let loc = sanitize_single_line_capped(&s.location, 200);
+            Some(format!(
+                "command claim recorded non-zero exit_code={code}: {loc}"
+            ))
+        })
+        .collect();
     let replaced_content_sha256 = check_destination_existing_status(&destination)?;
     let replaces_existing = replaced_content_sha256.is_some();
 
@@ -376,6 +399,7 @@ pub fn prepare_share(req: &ShareRequest<'_>) -> Result<SharePlan, ShareError> {
         replaces_existing,
         replaced_content_sha256,
         personal_detail_warnings,
+        failed_command_warnings,
     })
 }
 
@@ -599,21 +623,6 @@ fn has_external_source(note: &Note) -> bool {
         .sources
         .iter()
         .any(|s| s.kind == SourceKind::External)
-}
-
-fn attention_reasons(verdict: &Verdict) -> Vec<String> {
-    match verdict {
-        Verdict::PointersOnly { reason } => vec![sanitize_single_line_capped(reason, 240)],
-        Verdict::FileChangedSince { warnings } => warnings
-            .iter()
-            .map(|w| sanitize_single_line_capped(w, 240))
-            .collect(),
-        Verdict::MarkedWrong => vec!["marked as wrong".to_owned()],
-        Verdict::UncheckedHow { last_worked_on } => {
-            vec![format!("not checked, last worked on {last_worked_on}")]
-        }
-        Verdict::Valid | Verdict::Withdrawn => Vec::new(),
-    }
 }
 
 fn resolve_share_destination(
