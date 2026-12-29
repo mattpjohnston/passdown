@@ -9,8 +9,8 @@ use serde::Serialize;
 use crate::guards::GuardStats;
 use crate::note::{CalendarDate, Evidence, Label, Note, PinKind, Sharing, Status};
 use crate::project::RepoInfo;
-use crate::render::collect_notices;
-use crate::sanitize::{sanitize_single_line, sanitize_text};
+use crate::render::{collect_attention_notices, collect_notices};
+use crate::sanitize::{sanitize_single_line, sanitize_single_line_capped, sanitize_text};
 use crate::secrets::{sanitize_or_redact_secret, scan_note, scan_text, Severity};
 use crate::store::{
     write_atomic_private, CorruptNote, EventEntry, EventKind, EventSummary, StoreError,
@@ -503,11 +503,12 @@ fn compact_attention_reason(item: &EvaluatedNote<'_>) -> String {
     if let Some(reason) = &item.note.header.status_reason {
         return escape_html_single_line(reason);
     }
-    let notices = collect_notices(&item.outcome);
+    let notices = collect_attention_notices(&item.outcome);
     if notices.is_empty() {
         "Needs review".to_owned()
     } else {
-        escape_html_single_line(&notices.join("; "))
+        let capped = sanitize_single_line_capped(&notices.join("; "), 240);
+        escape_html_single_line(&capped)
     }
 }
 

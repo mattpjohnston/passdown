@@ -75,6 +75,14 @@ pub enum StoreError {
     InvalidPath(String),
 }
 
+impl StoreError {
+    /// Construct [`StoreError::NoteNotFound`] with secret-shaped IDs redacted.
+    #[must_use]
+    pub fn note_not_found(id: &str) -> Self {
+        Self::NoteNotFound(redact_if_secret("id", id))
+    }
+}
+
 /// Cross-platform OS-managed advisory lock guard for per-project state mutations.
 ///
 /// Acquires an exclusive lock on the persistent `<state_dir>/.passdown.lock`
@@ -651,7 +659,7 @@ impl NoteStore {
         let _lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
         let mut note = self
             .load_by_id_layered(id, extra_notes_dirs)?
-            .ok_or_else(|| StoreError::NoteNotFound(id.as_str().to_owned()))?;
+            .ok_or_else(|| StoreError::note_not_found(id.as_str()))?;
         if note.header.status == Status::Withdrawn {
             return Err(StoreError::CannotReviveWithdrawn(id.as_str().to_owned()));
         }
@@ -679,7 +687,7 @@ impl NoteStore {
         let _lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
         let mut note = self
             .load_by_id_layered(id, extra_notes_dirs)?
-            .ok_or_else(|| StoreError::NoteNotFound(id.as_str().to_owned()))?;
+            .ok_or_else(|| StoreError::note_not_found(id.as_str()))?;
         note.header.status = Status::Withdrawn;
         note.body.clear();
         note.header.trigger_phrases.clear();
@@ -760,7 +768,7 @@ impl NoteStore {
                 Ok(self.load_by_id(id)?)
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                Err(StoreError::NoteNotFound(id.as_str().to_owned()))
+                Err(StoreError::note_not_found(id.as_str()))
             }
             Err(err) => Err(StoreError::Io(err)),
         }

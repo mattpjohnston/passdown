@@ -1712,14 +1712,7 @@ fn make_cmd_claim_note(
     })
 }
 
-#[test]
-fn open_hub_failed_command_preview_label_and_external_combo_attention() -> Result<(), Box<dyn Error>>
-{
-    use passdown::note::CommandClaim;
-    use passdown::truth_check::compute_repo_tree_hash;
-
-    let tmp = tempfile::tempdir()?;
-    let repo = tmp.path().join("repo");
+fn init_hub_git_repo(repo: &Path) -> Result<(RepoInfo, String), Box<dyn Error>> {
     write_file(&repo.join("src/a.rs"), "pub fn a() {}\n")?;
     for args in [
         &["init", "-b", "main"][..],
@@ -1734,11 +1727,22 @@ fn open_hub_failed_command_preview_label_and_external_combo_attention() -> Resul
             "init",
         ][..],
     ] {
-        let status = Command::new("git").current_dir(&repo).args(args).status()?;
+        let status = Command::new("git").current_dir(repo).args(args).status()?;
         assert!(status.success(), "git {args:?} failed");
     }
-    let repo_info = discover_repo(&repo)?.ok_or("missing repo info")?;
-    let tree_hash = compute_repo_tree_hash(&repo)?;
+    let repo_info = discover_repo(repo)?.ok_or("missing repo info")?;
+    let tree_hash = passdown::truth_check::compute_repo_tree_hash(repo)?;
+    Ok((repo_info, tree_hash))
+}
+
+#[test]
+fn open_hub_failed_command_preview_label_and_external_combo_attention() -> Result<(), Box<dyn Error>>
+{
+    use passdown::note::CommandClaim;
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let (repo_info, tree_hash) = init_hub_git_repo(&repo)?;
     let checked_day: CalendarDate = TODAY.parse()?;
 
     let cmd_src = Source {
@@ -1807,5 +1811,138 @@ fn open_hub_failed_command_preview_label_and_external_combo_attention() -> Resul
     assert!(combo_html.contains(
         "1 stale, changed, failed-command, or secret-blocked &middot; 0 wrong &middot; 0 corrupt file(s)."
     ));
+    Ok(())
+}
+
+fn attention_row_reason(html: &str, note_id: &str) -> Result<String, Box<dyn Error>> {
+    let marker = format!("href=\"#note-{note_id}\"");
+    let row_start = html
+        .find(&marker)
+        .ok_or_else(|| format!("missing attention row for {note_id}"))?;
+    let row_end = html[row_start..]
+        .find("</li>")
+        .map(|off| row_start + off)
+        .ok_or("unclosed attention row")?;
+    let row = &html[row_start..row_end];
+    let reason_tag = "<span class=\"reason\">";
+    let start = row
+        .find(reason_tag)
+        .map(|off| off + reason_tag.len())
+        .ok_or("missing reason span")?;
+    let end = row[start..]
+        .find("</span>")
+        .map(|off| start + off)
+        .ok_or("unclosed reason span")?;
+    Ok(row[start..end].to_owned())
+}
+
+fn changed_section_source(repo: &Path, rel: &str, quote: &str) -> Result<Source, Box<dyn Error>> {
+    use passdown::note::SectionRef;
+    use passdown::section::{find_section, sha256_normalized, split_sections};
+
+    let initial = format!("# Intro\n\n{quote}\n\n# Other\n\nOld text.\n");
+    write_file(
+        &repo.join(rel),
+        &format!("# Intro\n\n{quote}\n\n# Other\n\nUpdated text.\n"),
+    )?;
+    let sec_sha = find_section(&split_sections(rel, &initial), Some("Intro"))
+        .ok_or("missing Intro section")?
+        .sha256
+        .clone();
+    Ok(Source {
+        kind: SourceKind::Code,
+        location: rel.to_owned(),
+        version: None,
+        file_sha256: Some(sha256_normalized(&initial)),
+        quotes: vec![quote.to_owned()],
+        section: Some(SectionRef {
+            heading: Some("Intro".to_owned()),
+            sha256: sec_sha,
+        }),
+        command_claim: None,
+    })
+}
+
+#[test]
+fn open_hub_attention_dedupes_caps_and_omits_passing_command_notice() -> Result<(), Box<dyn Error>>
+{
+    use passdown::note::CommandClaim;
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let (repo_info, tree_hash) = init_hub_git_repo(&repo)?;
+    let checked_day: CalendarDate = TODAY.parse()?;
+
+    let dup_and_pass = make_cmd_claim_note(
+        "dup-pass-hub",
+        vec![
+            changed_section_source(&repo, "docs/alpha.md", "Alpha rule.")?,
+            changed_section_source(&repo, "docs/beta.md", "Beta rule.")?,
+            Source {
+                kind: SourceKind::Command,
+                location: "cargo test".to_owned(),
+                version: None,
+                file_sha256: None,
+                quotes: Vec::new(),
+                section: None,
+                command_claim: Some(CommandClaim {
+                    exit_code: 0,
+                    git_tree_hash: tree_hash.clone(),
+                }),
+            },
+        ],
+        checked_day,
+    )?;
+    let long_fail = make_cmd_claim_note(
+        "long-fail-hub",
+        vec![Source {
+            kind: SourceKind::Command,
+            location: format!("cargo test -- {}", "segment/".repeat(40)),
+            version: None,
+            file_sha256: None,
+            quotes: Vec::new(),
+            section: None,
+            command_claim: Some(CommandClaim {
+                exit_code: 101,
+                git_tree_hash: tree_hash,
+            }),
+        }],
+        checked_day,
+    )?;
+
+    let html = render_hub_html(&HubOptions {
+        repo: &repo_info,
+        notes: &[dup_and_pass, long_fail],
+        corrupt: &[],
+        events: &[],
+        event_summary: &EventSummary::default(),
+        today: checked_day,
+    });
+    let dup_reason = attention_row_reason(&html, "dup-pass-hub")?;
+    assert_eq!(
+        dup_reason.matches("file changed since").count(),
+        1,
+        "{dup_reason}"
+    );
+    assert!(
+        !dup_reason.contains("command succeeded (exit_code=0)"),
+        "{dup_reason}"
+    );
+    let card_start = html
+        .find("id=\"note-dup-pass-hub\"")
+        .ok_or("missing dup-pass-hub card")?;
+    let card_end = html[card_start..]
+        .find("</li>")
+        .map(|off| card_start + off)
+        .ok_or("unclosed card")?;
+    assert!(html[card_start..card_end].contains("command succeeded (exit_code=0)"));
+
+    let long_reason = attention_row_reason(&html, "long-fail-hub")?;
+    assert!(long_reason.ends_with("..."), "{long_reason}");
+    assert!(
+        long_reason.chars().count() <= 243,
+        "len={} reason={long_reason}",
+        long_reason.chars().count()
+    );
     Ok(())
 }

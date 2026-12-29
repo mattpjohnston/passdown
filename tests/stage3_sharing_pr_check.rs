@@ -966,6 +966,41 @@ fn share_blocks_expired_unless_allow_expired() -> Result<(), Box<dyn Error>> {
         String::from_utf8_lossy(&committed.stderr)
     );
     assert!(repo.join(".passdown/notes/share-expired.md").exists());
+    assert_share_cli_today_boundary(&repo, &data, &paths.notes_dir, &expired)
+}
+
+fn assert_share_cli_today_boundary(
+    repo: &Path,
+    data: &Path,
+    notes_dir: &Path,
+    template: &Note,
+) -> Result<(), Box<dyn Error>> {
+    let mut dated = template.clone();
+    dated.header.id = NoteId::parse("share-expired-dated")?;
+    dated.header.expires = Some("2027-01-15".parse()?);
+    write_note_file(notes_dir, &dated)?;
+
+    let ok_on_expiry = run_share_cmd(
+        repo,
+        data,
+        "share-expired-dated",
+        &["--today", "2027-01-15"],
+    )?;
+    assert!(
+        ok_on_expiry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_on_expiry.stderr)
+    );
+
+    let blocked_after = run_share_cmd(
+        repo,
+        data,
+        "share-expired-dated",
+        &["--today", "2027-01-16"],
+    )?;
+    assert_eq!(blocked_after.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&blocked_after.stderr).contains("--allow-expired"));
+    assert!(!repo.join(".passdown/notes/share-expired-dated.md").exists());
     Ok(())
 }
 
@@ -1071,6 +1106,12 @@ fn run_share_cmd(
         "--data-dir",
         path_str(data)?,
     ];
+    if !extra
+        .iter()
+        .any(|arg| *arg == "--today" || arg.starts_with("--today="))
+    {
+        args.extend(["--today", TODAY]);
+    }
     args.extend_from_slice(extra);
     run_cli(&args, b"")
 }
@@ -2666,16 +2707,10 @@ fn check_real_git_mnemonic_pr_check() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[test]
-fn review_and_share_surface_failed_command_claims() -> Result<(), Box<dyn Error>> {
-    use std::collections::BTreeSet;
-
-    use passdown::note::CommandClaim;
-    use passdown::share::build_review_report;
-    use passdown::truth_check::compute_repo_tree_hash;
-
-    let tmp = tempfile::tempdir()?;
-    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+fn setup_real_git_repo(
+    root: &Path,
+) -> Result<(PathBuf, PathBuf, ProjectPaths, String), Box<dyn Error>> {
+    let (repo, data) = (root.join("repo"), root.join("data"));
     write_file(&repo.join("src/app.rs"), "pub fn app() {}\n")?;
     for args in [
         vec!["init", "-b", "main"],
@@ -2688,7 +2723,19 @@ fn review_and_share_surface_failed_command_claims() -> Result<(), Box<dyn Error>
         assert!(status.success());
     }
     let paths = init_project(&repo, &data)?;
-    let tree_hash = compute_repo_tree_hash(&repo)?;
+    let tree_hash = passdown::truth_check::compute_repo_tree_hash(&repo)?;
+    Ok((repo, data, paths, tree_hash))
+}
+
+#[test]
+fn review_and_share_surface_failed_command_claims() -> Result<(), Box<dyn Error>> {
+    use std::collections::BTreeSet;
+
+    use passdown::note::CommandClaim;
+    use passdown::share::build_review_report;
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, data, paths, tree_hash) = setup_real_git_repo(tmp.path())?;
     let today = today_date()?;
 
     let mut fail_note = build_command_how_note("cmd-fail-share", "cargo test", "Repro failure.")?;
@@ -2810,5 +2857,190 @@ fn assert_share_preview_command_warning(
         stdout.contains("Warning: command claim recorded non-zero exit_code=101: cargo test"),
         "{stdout}"
     );
+    Ok(())
+}
+
+fn write_drifted_md_source(
+    repo: &Path,
+    rel: &str,
+    heading: &str,
+    quote: &str,
+) -> Result<Source, Box<dyn Error>> {
+    use passdown::note::SectionRef;
+    use passdown::section::{find_section, split_sections};
+
+    let before = format!("# {heading}\n\n{quote}\n\n# Notes\n\nbefore\n");
+    let after = format!("# {heading}\n\n{quote}\n\n# Notes\n\nafter\n");
+    write_file(&repo.join(rel), &after)?;
+    let sha = find_section(&split_sections(rel, &before), Some(heading))
+        .ok_or("missing section")?
+        .sha256
+        .clone();
+    Ok(Source {
+        kind: SourceKind::Code,
+        location: rel.to_owned(),
+        version: None,
+        file_sha256: Some(sha256_normalized(&before)),
+        quotes: vec![quote.to_owned()],
+        section: Some(SectionRef {
+            heading: Some(heading.to_owned()),
+            sha256: sha,
+        }),
+        command_claim: None,
+    })
+}
+
+#[test]
+fn review_report_deduplicates_omits_passing_cmd_and_keeps_dismissed_failed_cmd(
+) -> Result<(), Box<dyn Error>> {
+    use std::collections::BTreeSet;
+
+    use passdown::note::CommandClaim;
+    use passdown::share::build_review_report;
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, _, _, tree_hash) = setup_real_git_repo(tmp.path())?;
+    let today = today_date()?;
+
+    let mut dup_and_pass = build_code_note(
+        "dup-and-pass",
+        "docs/alpha.md",
+        "placeholder",
+        "Alpha rule.",
+        Sharing::Private,
+        Status::Active,
+        "Two changed sources plus passing command.",
+    )?;
+    dup_and_pass.header.sources = vec![
+        write_drifted_md_source(&repo, "docs/alpha.md", "Intro", "Alpha rule.")?,
+        write_drifted_md_source(&repo, "docs/beta.md", "Intro", "Beta rule.")?,
+        Source {
+            kind: SourceKind::Command,
+            location: "cargo test".to_owned(),
+            version: None,
+            file_sha256: None,
+            quotes: Vec::new(),
+            section: None,
+            command_claim: Some(CommandClaim {
+                exit_code: 0,
+                git_tree_hash: tree_hash.clone(),
+            }),
+        },
+    ];
+
+    let mut dismissed_fail = build_command_how_note("dismissed-cmd-fail", "cargo test", "Fails.")?;
+    dismissed_fail.header.sources[0].command_claim = Some(CommandClaim {
+        exit_code: 101,
+        git_tree_hash: tree_hash,
+    });
+
+    let report = build_review_report(
+        &[dup_and_pass, dismissed_fail],
+        &[],
+        &["dismissed-cmd-fail".to_owned()],
+        &BTreeSet::new(),
+        &repo,
+        today,
+    );
+    let attn_dup = report
+        .needs_attention
+        .iter()
+        .find(|i| i.id == "dup-and-pass")
+        .ok_or("missing dup-and-pass")?;
+    assert_eq!(
+        attn_dup
+            .reasons
+            .iter()
+            .filter(|r| r.as_str() == "file changed since")
+            .count(),
+        1,
+        "{:?}",
+        attn_dup.reasons
+    );
+    assert!(
+        attn_dup
+            .reasons
+            .iter()
+            .all(|r| !r.contains("command succeeded (exit_code=0)")),
+        "{:?}",
+        attn_dup.reasons
+    );
+    let attn_fail = report
+        .needs_attention
+        .iter()
+        .find(|i| i.id == "dismissed-cmd-fail")
+        .ok_or("dismissed failed-command note must remain in needs_attention")?;
+    assert!(
+        attn_fail
+            .reasons
+            .iter()
+            .any(|r| r.contains("command failed (exit_code=101)")),
+        "{:?}",
+        attn_fail.reasons
+    );
+    assert_eq!(report.dismissed_count, 0);
+    Ok(())
+}
+
+#[test]
+fn pr_check_external_with_failed_command_is_broken_while_passing_stays_ok(
+) -> Result<(), Box<dyn Error>> {
+    use passdown::note::CommandClaim;
+    use passdown::pr_check::evaluate_pr_check;
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, _, _, tree_hash) = setup_real_git_repo(tmp.path())?;
+    let today = today_date()?;
+
+    let make_ext_cmd = |id: &str, exit_code: i32| -> Result<Note, Box<dyn Error>> {
+        let mut note = build_external_note(
+            id,
+            "https://docs.example.test/ci",
+            "Check exit status.",
+            Sharing::Private,
+            Status::Active,
+            "External plus command claim.",
+        )?;
+        note.header.pinned_to = vec![PinTarget {
+            kind: PinKind::File,
+            value: "src/app.rs".to_owned(),
+        }];
+        note.header.sources.push(Source {
+            kind: SourceKind::Command,
+            location: "cargo test".to_owned(),
+            version: None,
+            file_sha256: None,
+            quotes: Vec::new(),
+            section: None,
+            command_claim: Some(CommandClaim {
+                exit_code,
+                git_tree_hash: tree_hash.clone(),
+            }),
+        });
+        Ok(note)
+    };
+
+    let failing = make_ext_cmd("ext-cmd-fail", 101)?;
+    let passing = make_ext_cmd("ext-cmd-pass", 0)?;
+    let changed = vec!["src/app.rs".to_owned()];
+
+    let fail_report = evaluate_pr_check(
+        std::slice::from_ref(&failing),
+        &[],
+        changed.clone(),
+        Some(&repo),
+        today,
+        false,
+    );
+    assert_eq!(fail_report.broken_count, 1);
+    assert!(fail_report.should_fail());
+
+    let warn_report = evaluate_pr_check(&[failing], &[], changed.clone(), Some(&repo), today, true);
+    assert_eq!(warn_report.broken_count, 1);
+    assert!(!warn_report.should_fail());
+
+    let pass_report = evaluate_pr_check(&[passing], &[], changed, Some(&repo), today, false);
+    assert_eq!(pass_report.broken_count, 0);
+    assert!(!pass_report.should_fail());
     Ok(())
 }

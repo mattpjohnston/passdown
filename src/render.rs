@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde::Serialize;
@@ -102,6 +103,21 @@ pub fn render_outcome(
 /// any verified command claims on the current git tree.
 #[must_use]
 pub fn collect_notices(outcome: &CheckOutcome) -> Vec<String> {
+    collect_notices_inner(outcome, true)
+}
+
+/// Collect deduplicated attention notices in first-seen order, omitting
+/// passing (`exit_code=0`) command claims.
+#[must_use]
+pub fn collect_attention_notices(outcome: &CheckOutcome) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    collect_notices_inner(outcome, false)
+        .into_iter()
+        .filter(|notice| seen.insert(notice.clone()))
+        .collect()
+}
+
+fn collect_notices_inner(outcome: &CheckOutcome, include_passing_commands: bool) -> Vec<String> {
     let mut notices = match &outcome.verdict {
         Verdict::Valid | Verdict::Withdrawn => Vec::new(),
         Verdict::FileChangedSince { warnings } => {
@@ -117,9 +133,11 @@ pub fn collect_notices(outcome: &CheckOutcome) -> Vec<String> {
         if let SourceState::VerifiedCommand { exit_code } = sc.state {
             let safe_loc = sanitize_single_line(&sc.location);
             if exit_code == 0 {
-                notices.push(format!(
-                    "command succeeded (exit_code=0) on current git tree: {safe_loc}"
-                ));
+                if include_passing_commands {
+                    notices.push(format!(
+                        "command succeeded (exit_code=0) on current git tree: {safe_loc}"
+                    ));
+                }
             } else {
                 notices.push(format!(
                     "command failed (exit_code={exit_code}) on current git tree: {safe_loc}"

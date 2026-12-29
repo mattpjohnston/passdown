@@ -615,6 +615,27 @@ fn mcp_unscanned_fields_and_ids_never_echo_or_log_secrets() -> Result<(), Box<dy
 }
 
 #[test]
+fn mcp_show_redacts_secret_shaped_valid_note_id() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let secret = synthetic_gh_token();
+    let mut client = spawn_mcp(&repo, &data)?;
+
+    let (show_text, show_err) =
+        call_tool(&mut client, 1, "passdown_show", &json!({ "id": secret }))?;
+    assert!(show_err);
+    assert!(
+        !show_text.contains(&secret) && show_text.contains("[redacted]"),
+        "unexpected reply: {show_text}"
+    );
+
+    let (status, stderr) = client.finish_eof()?;
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    Ok(())
+}
+
+#[test]
 fn mcp_json_replies_stay_valid_when_truncated_past_16kib() -> Result<(), Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let (repo, data) = setup_project(tmp.path(), "main")?;

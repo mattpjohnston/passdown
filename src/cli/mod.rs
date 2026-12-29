@@ -359,7 +359,7 @@ pub(crate) fn resolve_version_assignments(
             };
             return Err(usage_err(format!(
                 "{flag} location {:?} does not match any {target_desc}",
-                sanitize_single_line_capped(loc, 160)
+                sanitize_or_redact_secret("location", loc, 160, "[redacted]")
             )));
         };
         let ver = ver_raw.trim();
