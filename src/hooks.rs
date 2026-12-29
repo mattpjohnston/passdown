@@ -2999,14 +2999,25 @@ fn short_flag_value_char(flag: &str, value_chars: &[char]) -> Option<(char, bool
     None
 }
 
+const RG_VALUE_SHORT_FLAGS: &[char] = &[
+    'e', 'f', 'g', 't', 'T', 'm', 'A', 'B', 'C', 'j', 'r', 'E', 'M', 'd',
+];
+const GREP_VALUE_SHORT_FLAGS: &[char] = &['e', 'f', 'm', 'A', 'B', 'C', 'd', 'D'];
+
 fn flag_supplies_pattern(cmd_name: &str, flag: &str) -> bool {
     match cmd_name {
-        "rg" | "grep" | "egrep" | "fgrep" => {
-            matches!(flag, "--regexp" | "--file")
-                || (cmd_name == "rg" && flag == "--files")
+        "rg" => {
+            matches!(flag, "--regexp" | "--file" | "--files")
                 || flag.starts_with("--regexp=")
                 || flag.starts_with("--file=")
-                || short_flag_value_char(flag, &['e', 'f', 'g', 't', 'T', 'm', 'A', 'B', 'C', 'j'])
+                || short_flag_value_char(flag, RG_VALUE_SHORT_FLAGS)
+                    .is_some_and(|(ch, _)| matches!(ch, 'e' | 'f'))
+        }
+        "grep" | "egrep" | "fgrep" => {
+            matches!(flag, "--regexp" | "--file")
+                || flag.starts_with("--regexp=")
+                || flag.starts_with("--file=")
+                || short_flag_value_char(flag, GREP_VALUE_SHORT_FLAGS)
                     .is_some_and(|(ch, _)| matches!(ch, 'e' | 'f'))
         }
         "ag" => {
@@ -3038,7 +3049,7 @@ fn flag_supplies_pattern(cmd_name: &str, flag: &str) -> bool {
 
 fn flag_takes_separate_value(cmd_name: &str, flag: &str) -> bool {
     match cmd_name {
-        "rg" | "grep" | "egrep" | "fgrep" => {
+        "rg" => {
             matches!(
                 flag,
                 "--regexp"
@@ -3052,7 +3063,24 @@ fn flag_takes_separate_value(cmd_name: &str, flag: &str) -> bool {
                     | "--before-context"
                     | "--threads"
                     | "--max-depth"
-            ) || short_flag_value_char(flag, &['e', 'f', 'g', 't', 'T', 'm', 'A', 'B', 'C', 'j'])
+                    | "--replace"
+                    | "--encoding"
+                    | "--max-columns"
+            ) || short_flag_value_char(flag, RG_VALUE_SHORT_FLAGS)
+                .is_some_and(|(_, needs_next)| needs_next)
+        }
+        "grep" | "egrep" | "fgrep" => {
+            matches!(
+                flag,
+                "--regexp"
+                    | "--file"
+                    | "--max-count"
+                    | "--context"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--directories"
+                    | "--devices"
+            ) || short_flag_value_char(flag, GREP_VALUE_SHORT_FLAGS)
                 .is_some_and(|(_, needs_next)| needs_next)
         }
         "ag" | "ack" => matches!(
