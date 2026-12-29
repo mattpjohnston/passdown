@@ -293,6 +293,14 @@ pub enum GuardError {
     Store(#[from] StoreError),
 }
 
+impl GuardError {
+    /// Construct [`GuardError::NotFound`] with secret-shaped IDs redacted.
+    #[must_use]
+    pub fn not_found(id: &str) -> Self {
+        Self::NotFound(redact_if_secret("id", id))
+    }
+}
+
 /// Canonical private guards directory inside a project's data slot.
 #[must_use]
 pub fn private_guards_dir(project_root: &Path) -> PathBuf {
@@ -748,7 +756,10 @@ pub fn save_guard(dir: &Path, guard: &Guard, allow_overwrite: bool) -> Result<Pa
             Ok(_) => {
                 reject_symlink_or_non_file(&target, "guard file")?;
                 if !allow_overwrite {
-                    return Err(GuardError::AlreadyExists(guard.id.as_str().to_owned()));
+                    return Err(GuardError::AlreadyExists(redact_if_secret(
+                        "id",
+                        guard.id.as_str(),
+                    )));
                 }
                 if !fs::canonicalize(&target)?.starts_with(&canon_dir) {
                     return Err(GuardError::UnsafePath(
@@ -2855,8 +2866,8 @@ pub fn run_admission_gate(guard: &Guard, other_guards: &[Guard]) -> AdmissionRep
         Ok(list) => list,
         Err(err) => {
             return AdmissionReport {
-                guard_id: guard.id.as_str().to_owned(),
-                note_id: guard.note_id.as_str().to_owned(),
+                guard_id: redact_if_secret("id", guard.id.as_str()),
+                note_id: redact_if_secret("id", guard.note_id.as_str()),
                 passed: false,
                 checks: vec![AdmissionCheck {
                     name: "paths_language",
@@ -2885,8 +2896,8 @@ pub fn run_admission_gate(guard: &Guard, other_guards: &[Guard]) -> AdmissionRep
 
     let passed = checks.iter().all(|c| c.passed);
     AdmissionReport {
-        guard_id: guard.id.as_str().to_owned(),
-        note_id: guard.note_id.as_str().to_owned(),
+        guard_id: redact_if_secret("id", guard.id.as_str()),
+        note_id: redact_if_secret("id", guard.note_id.as_str()),
         passed,
         checks,
     }
@@ -2942,7 +2953,7 @@ fn run_admission_for_lang(
                     o.id != guard.id
                         && !evaluate_guard(o, &cf, &files, no_ctx, &mut cache).is_empty()
                 })
-                .map(|o| o.id.as_str().to_owned())
+                .map(|o| redact_if_secret("id", o.id.as_str()))
                 .collect()
         })
         .unwrap_or_default();

@@ -3692,3 +3692,112 @@ fn tsx_generic_arrows_and_js_keyword_quotes_stay_accurate() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+#[test]
+fn guard_test_and_promote_redact_secret_shaped_ids() -> Result<(), Box<dyn Error>> {
+    use passdown::guards::GuardError;
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    let guards_dir = tmp.path().join("guards");
+    fs::create_dir_all(&guards_dir)?;
+    common::make_git_repo(&repo, "main", None)?;
+    init_project(&repo, &data)?;
+
+    let secret = common::synthetic_gh_token();
+    let redacted = GuardError::not_found(&secret).to_string();
+    assert!(
+        !redacted.contains(&secret) && redacted.contains("[redacted]"),
+        "{redacted}"
+    );
+    assert_eq!(
+        GuardError::not_found("my-guard").to_string(),
+        "guard \"my-guard\" not found"
+    );
+
+    let r = common::path_str(&repo)?;
+    let d = common::path_str(&data)?;
+    let g = common::path_str(&guards_dir)?;
+    for args in [
+        vec!["guard", "test", &secret, "--repo", r, "--data-dir", d],
+        vec!["guard", "promote", &secret, "--guards-dir", g],
+    ] {
+        let out = Command::new(bin()).args(&args).output()?;
+        assert_eq!(out.status.code(), Some(1), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(&secret) && stderr.contains("[redacted]"),
+            "args={args:?} stderr={stderr}"
+        );
+    }
+
+    let mut failing = sample_rust_guard(&secret, &secret)?;
+    failing.safe_examples = vec!["let _ = fs::remove_dir_all(safe_path);".to_owned()];
+    let mut benign = failing.clone();
+    benign.id = NoteId::parse("placeholder-guard")?;
+    benign.note_id = NoteId::parse("placeholder-note")?;
+    let raw_toml = serialize_guard(&benign)?
+        .replace("placeholder-guard", &secret)
+        .replace("placeholder-note", &secret);
+    fs::write(guards_dir.join(format!("{secret}.toml")), raw_toml)?;
+    let dup_err = save_guard(&guards_dir, &failing, false)
+        .err()
+        .ok_or("expected AlreadyExists error")?
+        .to_string();
+    assert!(
+        !dup_err.contains(&secret) && dup_err.contains("[redacted]"),
+        "{dup_err}"
+    );
+    let overlap = sample_rust_guard("overlap-guard", "dont-rmdir")?;
+    fs::write(
+        guards_dir.join("overlap-guard.toml"),
+        serialize_guard(&overlap)?,
+    )?;
+
+    for (check_stderr, args) in [
+        (true, vec!["guard", "test", &secret, "--guards-dir", g]),
+        (
+            true,
+            vec![
+                "guard",
+                "test",
+                &secret,
+                "--guards-dir",
+                g,
+                "--format",
+                "json",
+            ],
+        ),
+        (true, vec!["guard", "promote", &secret, "--guards-dir", g]),
+        (
+            true,
+            vec![
+                "guard",
+                "promote",
+                &secret,
+                "--guards-dir",
+                g,
+                "--format",
+                "json",
+            ],
+        ),
+        (
+            false,
+            vec!["guard", "test", "overlap-guard", "--guards-dir", g],
+        ),
+    ] {
+        let out = Command::new(bin()).args(&args).output()?;
+        assert_eq!(out.status.code(), Some(1), "args={args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(&secret) && !stderr.contains(&secret),
+            "args={args:?} stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains("[redacted]") && (!check_stderr || stderr.contains("[redacted]")),
+            "args={args:?} stdout={stdout} stderr={stderr}"
+        );
+    }
+    Ok(())
+}

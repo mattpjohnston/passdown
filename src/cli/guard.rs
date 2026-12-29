@@ -557,7 +557,7 @@ fn run_guard_test(args: &[String]) -> CliResult<()> {
             .iter()
             .find(|g| g.id.as_str() == target)
             .cloned()
-            .ok_or_else(|| guard_err(GuardError::NotFound(target)))?;
+            .ok_or_else(|| guard_err(GuardError::not_found(&target)))?;
         (guard, guards)
     } else {
         let guard = load_guard_from_path(Path::new(&target)).map_err(guard_err)?;
@@ -910,7 +910,7 @@ fn run_guard_promote(args: &[String]) -> CliResult<()> {
         .iter()
         .find(|g| g.id == id)
         .cloned()
-        .ok_or_else(|| guard_err(GuardError::NotFound(id.as_str().to_owned())))?;
+        .ok_or_else(|| guard_err(GuardError::not_found(id.as_str())))?;
     let report = run_admission_gate(&guard, &guards);
     if !report.passed {
         emit_admission_report(&report, pos.format, None)?;
@@ -918,7 +918,7 @@ fn run_guard_promote(args: &[String]) -> CliResult<()> {
             ExitCode::from(1),
             format!(
                 "guard {:?} failed admission gate; remains {}",
-                id.as_str(),
+                redact_if_secret("id", id.as_str()),
                 guard.mode.as_str()
             ),
         ));
