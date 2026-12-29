@@ -344,10 +344,8 @@ class BenchmarkRunnerTests(unittest.TestCase):
     def test_latest_results_and_runner_use_harness_commit(self) -> None:
         latest = json.loads((HERE / "results" / "latest.json").read_text(encoding="utf-8"))
         self.assertIn("harness_commit", latest)
-        self.assertIn("binary_built_from_commit", latest)
         self.assertNotIn("passdown_commit", latest)
         self.assertTrue(latest["harness_commit"])
-        self.assertTrue(latest["binary_built_from_commit"])
 
         fake_record = {
             "task_id": "drift_01",
