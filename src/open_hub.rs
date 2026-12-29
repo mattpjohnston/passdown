@@ -928,6 +928,7 @@ fn write_gaps_section(
 
     write_hook_activity_table(out, events);
     write_count_summary_html(out, "Tool classes", &summary.by_tool_class);
+    write_count_summary_html(out, "Match sources", &summary.by_match_source);
     write_count_summary_html(out, "Hold-once skips", &summary.hold_skip_reasons);
 
     if summary.corrupt_lines > 0 {

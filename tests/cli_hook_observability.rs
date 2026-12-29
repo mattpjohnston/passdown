@@ -172,6 +172,10 @@ fn verify_plain_and_hub_counts(tmp: &Path, repo: &Path, data: &Path) -> Result<(
         html.contains("Tool classes: <code>file_read</code>=6"),
         "{html}"
     );
+    assert!(
+        html.contains("Match sources: <code>hold_once_map</code>=1, <code>tool_args</code>=2"),
+        "{html}"
+    );
     assert!(html.contains("Hold-once skips:"), "{html}");
     Ok(())
 }
@@ -563,5 +567,182 @@ fn status_skips_poisoned_unknown_enum_values_and_reads_legacy_lines() -> Result<
     for bad in ["not_a_real_class", "not_a_real_source", "not_a_real_reason"] {
         assert!(!status_text.contains(bad), "poisoned value leaked: {bad}");
     }
+    Ok(())
+}
+
+#[test]
+fn tool_output_vs_shell_output_distinguishes_non_shell_and_shell_sources(
+) -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "feat/obs-tool-output")?;
+    let cwd = path_str(&repo)?;
+    write_file(&repo.join("src/ref.rs"), "pub fn ref_fn() {}\n")?;
+    for spec in [
+        NoteSpec {
+            id: "web-note",
+            label: "why",
+            pin: "web_page=https://example.test/linked",
+            src: "src/ref.rs",
+            quote: "pub fn ref_fn() {}",
+            body: "Linked page note.",
+        },
+        NoteSpec {
+            id: "mcp-err-note",
+            label: "why",
+            pin: "command=ERR_MCP_BOOM",
+            src: "src/ref.rs",
+            quote: "pub fn ref_fn() {}",
+            body: "MCP error note.",
+        },
+        NoteSpec {
+            id: "bash-url-note",
+            label: "why",
+            pin: "web_page=https://example.test/bash-linked",
+            src: "src/ref.rs",
+            quote: "pub fn ref_fn() {}",
+            body: "Bash URL note.",
+        },
+    ] {
+        keep_note(&repo, &data, &spec)?;
+    }
+
+    let _ = run_hook(
+        "claude",
+        "PostToolUse",
+        &data,
+        &json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-out",
+            "cwd": cwd,
+            "tool_name": "WebFetch",
+            "tool_input": { "url": "https://example.test/root" },
+            "tool_response": "See https://example.test/linked for details."
+        }),
+    )?;
+    let _ = run_hook(
+        "claude",
+        "PostToolUseFailure",
+        &data,
+        &json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": "s-out",
+            "cwd": cwd,
+            "tool_name": "mcp__docs__fetch",
+            "tool_input": { "uri": "https://example.test/other" },
+            "error": "ERR_MCP_BOOM: upstream failed"
+        }),
+    )?;
+    let _ = run_hook(
+        "claude",
+        "PostToolUse",
+        &data,
+        &json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-out",
+            "cwd": cwd,
+            "tool_name": "Bash",
+            "tool_input": { "command": "echo check" },
+            "tool_response": "https://example.test/bash-linked\n"
+        }),
+    )?;
+
+    let entries = read_events(&repo, &data)?;
+    let by_note: Vec<(&str, Option<MatchSource>)> = entries
+        .iter()
+        .filter(|e| e.kind == EventKind::Shown)
+        .filter_map(|e| Some((e.note_id.as_deref()?, e.match_source)))
+        .collect();
+    assert_eq!(
+        by_note,
+        vec![
+            ("web-note", Some(MatchSource::ToolOutput)),
+            ("mcp-err-note", Some(MatchSource::ToolOutput)),
+            ("bash-url-note", Some(MatchSource::ShellOutput)),
+        ]
+    );
+    let status = read_status_json(&repo, &data)?;
+    assert_eq!(
+        status["events"]["by_match_source"],
+        json!({ "shell_output": 1, "tool_output": 2 })
+    );
+    Ok(())
+}
+
+#[test]
+fn agy_pre_invocation_before_read_file_suppresses_hold_once_as_already_shown(
+) -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "feat/obs-agy")?;
+    let cwd = path_str(&repo)?;
+    write_file(&repo.join("src/big.rs"), &make_large_source()?)?;
+    keep_note(
+        &repo,
+        &data,
+        &NoteSpec {
+            id: "big-map",
+            label: "map",
+            pin: "file=src/big.rs",
+            src: "src/big.rs",
+            quote: "pub const LINE_1: usize = 1;",
+            body: "Map for big.rs.",
+        },
+    )?;
+
+    let pre_inv = run_hook(
+        "agy",
+        "PreInvocation",
+        &data,
+        &json!({
+            "hookEventName": "PreInvocation",
+            "rootConversationId": "agy-s1",
+            "conversationId": "agy-s1",
+            "workspacePaths": [cwd],
+            "invocationNum": 0,
+            "lastUserInput": "please inspect src/big.rs"
+        }),
+    )?;
+    assert!(
+        pre_inv["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .is_some(),
+        "expected Agy PreInvocation delivery: {pre_inv}"
+    );
+
+    let read_out = run_hook(
+        "agy",
+        "PreToolUse",
+        &data,
+        &json!({
+            "hookEventName": "PreToolUse",
+            "rootConversationId": "agy-s1",
+            "conversationId": "agy-s1",
+            "workspacePaths": [cwd],
+            "toolCall": {
+                "name": "read_file",
+                "args": { "Path": "src/big.rs" }
+            }
+        }),
+    )?;
+    assert_eq!(read_out, json!({ "decision": "allow" }));
+
+    let entries = read_events(&repo, &data)?;
+    let pre_inv_shown: Vec<&EventEntry> = entries
+        .iter()
+        .filter(|e| e.kind == EventKind::Shown && e.event.as_deref() == Some("PreInvocation"))
+        .collect();
+    assert_eq!(pre_inv_shown.len(), 1);
+    assert_eq!(pre_inv_shown[0].tool_class, Some(ToolClass::Prompt));
+    assert_eq!(pre_inv_shown[0].match_source, Some(MatchSource::PromptPath));
+
+    let pre_read_seen: Vec<&EventEntry> = entries
+        .iter()
+        .filter(|e| e.kind == EventKind::HookSeen && e.event.as_deref() == Some("PreToolUse"))
+        .collect();
+    assert_eq!(pre_read_seen.len(), 1);
+    assert_eq!(pre_read_seen[0].tool_class, Some(ToolClass::FileRead));
+    assert_eq!(
+        pre_read_seen[0].hold_skip_reason,
+        Some(HoldSkipReason::AlreadyShown)
+    );
     Ok(())
 }

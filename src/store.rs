@@ -1319,7 +1319,7 @@ pub(crate) enum ExactMatchHit<'a> {
     PromptPath,
     PromptText,
     ShellCommand,
-    ShellError,
+    Error,
     BranchHandoff,
 }
 
@@ -1466,7 +1466,7 @@ fn visit_exact_match_hits_with_norm(
                 norm.errors.contains(&loc)
             }
         })
-        && record(ExactMatchHit::ShellError)
+        && record(ExactMatchHit::Error)
     {
         return true;
     }
@@ -1626,7 +1626,7 @@ fn visit_command_pin_hits<'a>(
     if pin_trimmed.is_empty() {
         return false;
     }
-    if error_matches_pin(norm_errors, pin_trimmed) && record(ExactMatchHit::ShellError) {
+    if error_matches_pin(norm_errors, pin_trimmed) && record(ExactMatchHit::Error) {
         return true;
     }
     let pin_tokens: Vec<&str> = pin_trimmed.split_whitespace().collect();
@@ -1649,7 +1649,7 @@ fn visit_workflow_pin_hits<'a>(
     if pin_trimmed.is_empty() {
         return false;
     }
-    if error_matches_pin(norm_errors, pin_trimmed) && record(ExactMatchHit::ShellError) {
+    if error_matches_pin(norm_errors, pin_trimmed) && record(ExactMatchHit::Error) {
         return true;
     }
     commands.iter().any(|cmd| cmd.trim() == pin_trimmed) && record(ExactMatchHit::ShellCommand)
@@ -2354,6 +2354,7 @@ impl ToolClass {
 #[serde(rename_all = "snake_case")]
 pub enum MatchSource {
     ToolArgs,
+    ToolOutput,
     ChangedFiles,
     ShellCommand,
     ShellOutput,
@@ -2369,6 +2370,7 @@ impl MatchSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ToolArgs => "tool_args",
+            Self::ToolOutput => "tool_output",
             Self::ChangedFiles => "changed_files",
             Self::ShellCommand => "shell_command",
             Self::ShellOutput => "shell_output",
@@ -2386,11 +2388,13 @@ impl MatchSource {
 #[serde(rename_all = "snake_case")]
 pub enum HoldSkipReason {
     NoSessionId,
+    /// File is below the hold-once threshold; also covers missing or unreadable files.
     NotLargeFile,
     NoMapNotes,
     AlreadyHeld,
     AlreadyShown,
     NoValidBody,
+    /// Delivery state save failed; recorded only when `events.jsonl` remains writable.
     SaveFailed,
 }
 
@@ -2824,6 +2828,7 @@ mod tests {
 
         for (variant, expected) in [
             (MatchSource::ToolArgs, "tool_args"),
+            (MatchSource::ToolOutput, "tool_output"),
             (MatchSource::ChangedFiles, "changed_files"),
             (MatchSource::ShellCommand, "shell_command"),
             (MatchSource::ShellOutput, "shell_output"),

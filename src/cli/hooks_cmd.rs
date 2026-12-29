@@ -592,7 +592,7 @@ fn deliver_general_hook_notes(
     else {
         return ctx.fallback();
     };
-    let match_sources: Vec<MatchSource> = matched_notes
+    let match_sources: Vec<Option<MatchSource>> = matched_notes
         .iter()
         .map(|note| classify_note_match_source(note, targets, &query))
         .collect();
@@ -796,7 +796,7 @@ fn record_hook_deliveries(
     ctx: &mut HookContext<'_>,
     outcomes: &[CheckOutcome],
     levels: &[DeliveryLevel],
-    match_sources: &[MatchSource],
+    match_sources: &[Option<MatchSource>],
 ) {
     if ctx.ev.has_session_id {
         for (outcome, &level) in outcomes.iter().zip(levels.iter()) {
@@ -826,7 +826,7 @@ fn record_hook_deliveries(
                 outcome.verdict.as_str(),
                 level.as_str()
             ),
-            Some(match_source),
+            match_source,
         );
     }
 }
