@@ -17,7 +17,7 @@ use crate::project::{
     discover_repo, load_project_config, normalize_lexically, save_project_config, ProjectPaths,
     RepoInfo,
 };
-use crate::render::collect_notices;
+use crate::render::collect_attention_notices;
 use crate::sanitize::sanitize_single_line_capped;
 use crate::secrets::{
     format_findings_summary, redact_if_secret, sanitize_or_redact_secret, scan_note, Finding,
@@ -162,8 +162,9 @@ pub enum ShareOutcome {
     Shared(SharePlan),
 }
 
-/// Classify notes into shareable private active notes and stale/wrong notes
-/// needing attention.
+/// Classify notes into shareable private active notes and stale,
+/// failed-command, or wrong notes needing attention. Attention items stay
+/// visible regardless of `dismissed_ids`.
 #[must_use]
 pub fn build_review_report(
     notes: &[Note],
@@ -230,7 +231,7 @@ pub fn build_review_report(
                     Verdict::PointersOnly { .. } | Verdict::FileChangedSince { .. }
                 ));
         if is_broken_or_stale {
-            let reasons = collect_notices(&outcome)
+            let reasons = collect_attention_notices(&outcome)
                 .into_iter()
                 .map(|r| sanitize_single_line_capped(&r, 240))
                 .collect();

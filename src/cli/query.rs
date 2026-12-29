@@ -16,7 +16,7 @@ use passdown::receipts::{
 };
 use passdown::render::{render_outcome, OutputFormat};
 use passdown::sanitize::sanitize_single_line_capped;
-use passdown::secrets::sanitize_or_redact_secret;
+use passdown::secrets::{redact_if_secret, sanitize_or_redact_secret};
 use passdown::store::{
     extra_notes_dirs, search_notes, EventEntry, EventKind, EventLog, NoteStore, StoreError,
 };
@@ -232,22 +232,23 @@ fn load_target_note(parsed: &ShowArgs) -> CliResult<LoadedTarget> {
                     None => {
                         if !target_path.is_file() {
                             return Err(usage_err(
-                                StoreError::NoteNotFound(id.as_str().to_owned()).to_string(),
+                                StoreError::note_not_found(id.as_str()).to_string(),
                             ));
                         }
                     }
                 }
             } else if !target_path.is_file() {
+                let safe_id = redact_if_secret("id", id.as_str());
                 if discover_repo(&repo_dir)
                     .map_err(|e| project_err(&e))?
                     .is_some()
                 {
                     return Err(usage_err(format!(
-                        "note {id} not found (Passdown is not turned on for this repository; run `passdown init` or pass a note file path)"
+                        "note {safe_id} not found (Passdown is not turned on for this repository; run `passdown init` or pass a note file path)"
                     )));
                 }
                 return Err(usage_err(format!(
-                    "note {id} not found (not inside a git repository; pass a note file path or run `passdown init` inside a repo)"
+                    "note {safe_id} not found (not inside a git repository; pass a note file path or run `passdown init` inside a repo)"
                 )));
             }
         }

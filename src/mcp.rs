@@ -24,7 +24,8 @@ use crate::project::{
 use crate::render::{render_outcome, OutputFormat};
 use crate::sanitize::{sanitize_single_line_capped, sanitize_text, starts_with_ascii_ci};
 use crate::secrets::{
-    format_findings_summary, sanitize_or_redact_secret, scan_note, scan_text, Finding, Severity,
+    format_findings_summary, redact_if_secret, sanitize_or_redact_secret, scan_note, scan_text,
+    Finding, Severity,
 };
 use crate::section::{normalize_line_endings, sha256_hex};
 use crate::store::{
@@ -925,7 +926,7 @@ fn call_show(args: &Map<String, Value>, config: &McpConfig) -> Result<ToolReply,
     let note = store
         .load_by_id_layered_for_audience(&id, &extra_dirs, audience == Audience::Team)
         .map_err(|err| err.to_string())?
-        .ok_or_else(|| format!("note {:?} not found", id.as_str()))?;
+        .ok_or_else(|| format!("note {:?} not found", redact_if_secret("id", id.as_str())))?;
 
     let opts = CheckOptions {
         repo_root: Some(&repo.worktree_root),

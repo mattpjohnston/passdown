@@ -61,7 +61,7 @@ pub(crate) fn run_review(args: &[String]) -> CliResult<()> {
             .is_some();
         if !exists {
             return Err(usage_err(
-                StoreError::NoteNotFound(dismiss_id.as_str().to_owned()).to_string(),
+                StoreError::note_not_found(dismiss_id.as_str()).to_string(),
             ));
         }
         let (already_dismissed, updated_ids) =
@@ -222,6 +222,7 @@ struct ShareArgs {
     data_dir: Option<PathBuf>,
     external_repo: Option<PathBuf>,
     confirm: Option<String>,
+    today: Option<CalendarDate>,
     dry_run: bool,
     allow_personal: bool,
     allow_expired: bool,
@@ -237,14 +238,17 @@ pub(crate) fn run_share(args: &[String]) -> CliResult<()> {
     let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
     let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
     let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
-    let today = current_utc_date()?;
+    let today = match parsed.today {
+        Some(date) => date,
+        None => current_utc_date()?,
+    };
 
     let store = NoteStore::new(paths.notes_dir.clone(), paths.state_dir.clone());
     let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
     let note = store
         .load_by_id_layered(&id, &extra_dirs)
         .map_err(|e| store_err(&e))?
-        .ok_or_else(|| usage_err(StoreError::NoteNotFound(id.as_str().to_owned()).to_string()))?;
+        .ok_or_else(|| usage_err(StoreError::note_not_found(id.as_str()).to_string()))?;
 
     let plan = prepare_share(&ShareRequest {
         note: &note,
@@ -267,7 +271,9 @@ pub(crate) fn run_share(args: &[String]) -> CliResult<()> {
     .map_err(|e| share_err(&e))?;
 
     match outcome {
-        ShareOutcome::Preview(plan) => write_stdout(&format_share_preview(&plan, today)),
+        ShareOutcome::Preview(plan) => {
+            write_stdout(&format_share_preview(&plan, today, parsed.today.is_some()))
+        }
         ShareOutcome::Shared(plan) => {
             let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
             log_event_best_effort(
@@ -298,7 +304,7 @@ pub(crate) fn run_share(args: &[String]) -> CliResult<()> {
     }
 }
 
-fn format_share_preview(plan: &SharePlan, today: CalendarDate) -> String {
+fn format_share_preview(plan: &SharePlan, today: CalendarDate, today_overridden: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Status: preview (nothing written)");
     let _ = writeln!(out, "ID: {}", plan.note.header.id);
@@ -310,6 +316,9 @@ fn format_share_preview(plan: &SharePlan, today: CalendarDate) -> String {
     let _ = writeln!(out, "Sharing: team");
     let _ = writeln!(out, "Target: {}", plan.target_kind.as_str());
     let _ = writeln!(out, "Destination: {}", plan.destination.display());
+    if today_overridden {
+        let _ = writeln!(out, "Date: {today} (overridden via --today)");
+    }
     if let Some(prev_sha) = &plan.replaced_content_sha256 {
         let _ = writeln!(
             out,
@@ -360,6 +369,7 @@ fn parse_share_args(args: &[String]) -> CliResult<Parsed<ShareArgs>> {
         data_dir: None,
         external_repo: None,
         confirm: None,
+        today: None,
         dry_run: false,
         allow_personal: false,
         allow_expired: false,
@@ -410,6 +420,11 @@ fn parse_share_args(args: &[String]) -> CliResult<Parsed<ShareArgs>> {
                 "--confirm" => {
                     parsed.confirm =
                         Some(next_arg_inline(args, &mut i, inline, "--confirm")?.to_owned());
+                }
+                "--today" => {
+                    parsed.today = Some(parse_date_arg(next_checked_arg_inline(
+                        args, &mut i, inline, "--today", false,
+                    )?)?);
                 }
                 "--dry-run" => {
                     reject_inline_value(flag, inline)?;

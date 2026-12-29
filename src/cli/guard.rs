@@ -467,7 +467,7 @@ fn run_guard_add(args: &[String]) -> CliResult<()> {
         .ok_or_else(|| {
             usage_err(format!(
                 "linked note {:?} not found",
-                guard.note_id.as_str()
+                redact_if_secret("id", guard.note_id.as_str())
             ))
         })?;
     if linked.header.label != Label::Dont || linked.header.status == Status::Withdrawn {
