@@ -3692,3 +3692,43 @@ fn tsx_generic_arrows_and_js_keyword_quotes_stay_accurate() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+#[test]
+fn guard_test_and_promote_redact_secret_shaped_ids() -> Result<(), Box<dyn Error>> {
+    use passdown::guards::GuardError;
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    let guards_dir = tmp.path().join("guards");
+    fs::create_dir_all(&guards_dir)?;
+    common::make_git_repo(&repo, "main", None)?;
+    init_project(&repo, &data)?;
+
+    let secret = common::synthetic_gh_token();
+    let redacted = GuardError::not_found(&secret).to_string();
+    assert!(
+        !redacted.contains(&secret) && redacted.contains("[redacted]"),
+        "{redacted}"
+    );
+    assert_eq!(
+        GuardError::not_found("my-guard").to_string(),
+        "guard \"my-guard\" not found"
+    );
+
+    let r = common::path_str(&repo)?;
+    let d = common::path_str(&data)?;
+    let g = common::path_str(&guards_dir)?;
+    for args in [
+        vec!["guard", "test", &secret, "--repo", r, "--data-dir", d],
+        vec!["guard", "promote", &secret, "--guards-dir", g],
+    ] {
+        let out = Command::new(bin()).args(&args).output()?;
+        assert_eq!(out.status.code(), Some(1), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(&secret) && stderr.contains("[redacted]"),
+            "args={args:?} stderr={stderr}"
+        );
+    }
+    Ok(())
+}

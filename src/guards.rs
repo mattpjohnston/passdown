@@ -293,6 +293,14 @@ pub enum GuardError {
     Store(#[from] StoreError),
 }
 
+impl GuardError {
+    /// Construct [`GuardError::NotFound`] with secret-shaped IDs redacted.
+    #[must_use]
+    pub fn not_found(id: &str) -> Self {
+        Self::NotFound(redact_if_secret("id", id))
+    }
+}
+
 /// Canonical private guards directory inside a project's data slot.
 #[must_use]
 pub fn private_guards_dir(project_root: &Path) -> PathBuf {
@@ -748,7 +756,10 @@ pub fn save_guard(dir: &Path, guard: &Guard, allow_overwrite: bool) -> Result<Pa
             Ok(_) => {
                 reject_symlink_or_non_file(&target, "guard file")?;
                 if !allow_overwrite {
-                    return Err(GuardError::AlreadyExists(guard.id.as_str().to_owned()));
+                    return Err(GuardError::AlreadyExists(redact_if_secret(
+                        "id",
+                        guard.id.as_str(),
+                    )));
                 }
                 if !fs::canonicalize(&target)?.starts_with(&canon_dir) {
                     return Err(GuardError::UnsafePath(
