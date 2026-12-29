@@ -2,8 +2,8 @@ use super::{
     current_unix_secs, current_utc_date, io_err, log_event_best_effort, next_arg_inline,
     next_checked_arg_inline, parse_date_arg, parse_plain_json_format, project_err,
     read_text_file_bounded, reject_inline_value, require_project, resolve_data_root,
-    resolve_repo_dir, split_flag_inline, store_err, usage_err, write_stdout, CliError, CliResult,
-    Parsed, StatusFormat,
+    resolve_repo_dir, split_flag_inline, store_err, unknown_arg_err, usage_err, write_stdout,
+    CliError, CliResult, Parsed, StatusFormat,
 };
 use crate::print_subcommand_help;
 use passdown::handover::{
@@ -208,9 +208,7 @@ fn parse_review_args(args: &[String]) -> CliResult<Parsed<ReviewArgs>> {
                 )?;
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown review`"
-                )));
+                return Err(unknown_arg_err("review", other));
             }
         }
         i += 1;
@@ -634,9 +632,7 @@ fn parse_pr_check_args(args: &[String]) -> CliResult<Parsed<PrCheckArgs>> {
                 )?;
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown pr-check`"
-                )));
+                return Err(unknown_arg_err("pr-check", other));
             }
         }
         i += 1;
@@ -858,9 +854,7 @@ fn parse_handover_args(args: &[String]) -> CliResult<Parsed<HandoverCliArgs>> {
                 )?;
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown handover`"
-                )));
+                return Err(unknown_arg_err("handover", other));
             }
         }
         i += 1;
@@ -987,9 +981,7 @@ fn parse_agents_index_args(args: &[String]) -> CliResult<Parsed<AgentsIndexCliAr
                 )?;
             }
             other => {
-                return Err(usage_err(format!(
-                    "unknown argument {other:?} for `passdown agents-index`"
-                )));
+                return Err(unknown_arg_err("agents-index", other));
             }
         }
         i += 1;

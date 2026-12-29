@@ -1932,6 +1932,16 @@ fn init_project_rejects_symlink_escapes_and_preserves_caller_path() -> Result<()
     let (_, _, loaded_paths) = load_project(&primary, &link_outside)?.ok_or("missing project")?;
     assert_eq!(init_paths, loaded_paths);
     assert!(init_paths.root_dir.starts_with(&link_outside));
+
+    let real_sub = real_outside.join("sub");
+    fs::create_dir_all(&real_sub)?;
+    let link_sub = tmp.path().join("link-sub");
+    std::os::unix::fs::symlink(&real_sub, &link_sub)?;
+    let sub_parent_store = link_sub.join("../store");
+    let sub_init = init_project(&primary, &sub_parent_store)?;
+    let (_, _, sub_loaded) = load_project(&primary, &sub_parent_store)?
+        .ok_or("missing project via link_sub/../store")?;
+    assert_eq!(sub_init, sub_loaded);
     Ok(())
 }
 
@@ -1972,6 +1982,15 @@ fn init_project_rejects_invalid_parent_traversal_for_load_parity() -> Result<(),
     let (_, _, loaded_paths) =
         load_project(&repo, &valid_via_parent)?.ok_or("expected project via existing/../store")?;
     assert_eq!(loaded_paths, init_paths);
+
+    // Repo-containment error still takes priority when an invalid parent resolves inside the repo.
+    let inside_via_missing = repo.join("missing/../sub/x");
+    assert!(matches!(
+        init_project(&repo, &inside_via_missing),
+        Err(ProjectError::DataDirInsideRepository { .. })
+    ));
+    assert!(!repo.join("missing").exists());
+    assert!(!repo.join("sub").exists());
     Ok(())
 }
 
