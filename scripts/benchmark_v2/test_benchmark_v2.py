@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -435,6 +436,26 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
         self.assertEqual(parsed_legacy["tool_calls"], {})
         self.assertEqual(parsed_legacy["tool_sequence"], [])
 
+        claude_no_result = "\n".join(
+            [
+                json.dumps({"type": "system", "subtype": "init"}),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]
+                    },
+                }),
+            ]
+        )
+        parsed_no_result = runner._parse_agent_json("claude", claude_no_result)
+        self.assertTrue(parsed_no_result["is_error"])
+        self.assertEqual(
+            parsed_no_result["error"],
+            "missing result event in claude stream-json output",
+        )
+        self.assertEqual(parsed_no_result["tool_calls"], {"Bash": 1})
+        self.assertEqual(parsed_no_result["tool_sequence"], ["Bash"])
+
         codex_stream = "\n".join(
             [
                 json.dumps({"type": "thread.started"}),
@@ -444,6 +465,8 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                 json.dumps({"type": "item.completed", "item": {"id": "item_1", "type": "tool_call", "tool": "exec"}}),
                 json.dumps({"type": "item.started", "item": {"id": "item_3", "type": "tool_call", "tool": "exec"}}),
                 json.dumps({"type": "item.completed", "item": {"id": "item_3", "type": "tool_call", "tool": "exec"}}),
+                json.dumps({"type": "item.started", "item": {"id": "item_4", "type": "command_execution"}}),
+                json.dumps({"type": "item.completed", "item": {"id": "item_4", "type": "command_execution"}}),
                 json.dumps({
                     "type": "turn.completed",
                     "usage": {"input_tokens": 100, "output_tokens": 15, "cached_input_tokens": 80},
@@ -451,8 +474,8 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             ]
         )
         parsed_codex = runner._parse_agent_json("codex", codex_stream)
-        self.assertEqual(parsed_codex["tool_calls"], {"exec": 2})
-        self.assertEqual(parsed_codex["tool_sequence"], ["exec", "exec"])
+        self.assertEqual(parsed_codex["tool_calls"], {"command_execution": 1, "exec": 2})
+        self.assertEqual(parsed_codex["tool_sequence"], ["exec", "exec", "command_execution"])
         self.assertEqual(parsed_codex["num_turns"], 1)
         self.assertEqual(parsed_codex["input_tokens"], 100)
         self.assertEqual(parsed_codex["output_tokens"], 15)
@@ -517,6 +540,134 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
         self.assertEqual(summary["passdown"]["tool_classes"], {"read": 3})
         self.assertEqual(summary["passdown"]["match_sources"], {"glob_pin": 1})
         self.assertEqual(summary["passdown"]["hold_skip_reasons"], {"already_shown": 3})
+
+    def test_run_single_with_stub_agents(self) -> None:
+        task = fixture.TASKS_BY_ID["inv_01"]
+        with tempfile.TemporaryDirectory(
+            prefix="passdown-bench2-stubs-",
+            dir=os.environ.get("TMPDIR") or "/var/tmp",
+        ) as td:
+            root = Path(td)
+            fake_codex_home = root / "fake-codex-home"
+            fake_codex_home.mkdir()
+            (fake_codex_home / "auth.json").write_text('{"synthetic": true}\n', encoding="utf-8")
+            (fake_codex_home / "AGENTS.md").write_text("do not copy\n", encoding="utf-8")
+            (fake_codex_home / "config.toml").write_text("do_not_copy = true\n", encoding="utf-8")
+
+            def make_stub(name: str, body: str) -> str:
+                stub = root / name
+                stub.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+                os.chmod(stub, 0o755)
+                return str(stub)
+
+            codex_stub = make_stub(
+                "stub_codex.py",
+                (
+                    "import json, os, sys\n"
+                    "from pathlib import Path\n"
+                    "ch = Path(os.environ['CODEX_HOME'])\n"
+                    "assert ch.name == 'codex-home', ch\n"
+                    "assert sorted(p.name for p in ch.iterdir()) == ['auth.json'], list(ch.iterdir())\n"
+                    "events = [\n"
+                    "    {'type': 'item.started', 'item': {'id': 't1', 'type': 'tool_call', 'tool': 'exec'}},\n"
+                    "    {'type': 'item.started', 'item': {'id': 'c1', 'type': 'command_execution'}},\n"
+                    "    {'type': 'item.completed', 'item': {'id': 'c1', 'type': 'command_execution'}},\n"
+                    "    {'type': 'item.completed', 'item': {'id': 't1', 'type': 'tool_call', 'tool': 'exec'}},\n"
+                    "    {'type': 'item.started', 'item': {'id': 'c2', 'type': 'command_execution'}},\n"
+                    "    {'type': 'item.completed', 'item': {'id': 'c2', 'type': 'command_execution'}},\n"
+                    "    {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 2}},\n"
+                    "]\n"
+                    "for e in events:\n"
+                    "    print(json.dumps(e))\n"
+                ),
+            )
+            claude_missing_result = make_stub(
+                "stub_claude_missing_result.py",
+                (
+                    "import json\n"
+                    "print(json.dumps({'type': 'system', 'subtype': 'init'}))\n"
+                    "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Bash'}]}}))\n"
+                ),
+            )
+            claude_fail_stdout = make_stub(
+                "stub_claude_fail.py",
+                (
+                    "import sys\n"
+                    "print('STARTUP_LINE_' + ('x' * 240))\n"
+                    "print('TAIL_ERROR_MARKER')\n"
+                    "sys.exit(2)\n"
+                ),
+            )
+            claude_timeout = make_stub(
+                "stub_claude_timeout.py",
+                (
+                    "import json, time\n"
+                    "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Read'}]}}), flush=True)\n"
+                    "time.sleep(5)\n"
+                ),
+            )
+
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}):
+                codex_rec = runner.run_single(
+                    task,
+                    "raw",
+                    agent="codex",
+                    trial=1,
+                    agent_bin=codex_stub,
+                    passdown_bin="/bin/false",
+                    model=None,
+                    timeout_s=10,
+                )
+            self.assertFalse(codex_rec["is_error"], codex_rec["error"])
+            self.assertEqual(codex_rec["tool_calls"], {"command_execution": 1, "exec": 1})
+            self.assertEqual(codex_rec["tool_sequence"], ["exec", "command_execution"])
+
+            missing_rec = runner.run_single(
+                task,
+                "raw",
+                agent="claude",
+                trial=1,
+                agent_bin=claude_missing_result,
+                passdown_bin="/bin/false",
+                model=None,
+                timeout_s=10,
+            )
+            self.assertTrue(missing_rec["is_error"])
+            self.assertEqual(
+                missing_rec["error"],
+                "missing result event in claude stream-json output",
+            )
+            self.assertEqual(missing_rec["tool_calls"], {"Bash": 1})
+            self.assertEqual(missing_rec["tool_sequence"], ["Bash"])
+
+            fail_rec = runner.run_single(
+                task,
+                "raw",
+                agent="claude",
+                trial=1,
+                agent_bin=claude_fail_stdout,
+                passdown_bin="/bin/false",
+                model=None,
+                timeout_s=10,
+            )
+            self.assertTrue(fail_rec["is_error"])
+            self.assertIn("TAIL_ERROR_MARKER", fail_rec["error"])
+            self.assertNotIn("STARTUP_LINE_", fail_rec["error"])
+
+            timeout_rec = runner.run_single(
+                task,
+                "raw",
+                agent="claude",
+                trial=1,
+                agent_bin=claude_timeout,
+                passdown_bin="/bin/false",
+                model=None,
+                timeout_s=1,
+            )
+            self.assertTrue(timeout_rec["timed_out"])
+            self.assertTrue(timeout_rec["is_error"])
+            self.assertEqual(timeout_rec["tool_calls"], {"Read": 1})
+            self.assertEqual(timeout_rec["tool_sequence"], ["Read"])
 
     def test_dry_run_pilot_and_sanitize_home_paths(self) -> None:
         buf = io.StringIO()

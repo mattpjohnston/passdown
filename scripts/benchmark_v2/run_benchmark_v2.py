@@ -237,6 +237,7 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
         if not events:
             out["error"] = "invalid claude json output"
             return out
+        saw_result = False
         for evt in events:
             evt_type = evt.get("type")
             if evt_type == "assistant":
@@ -250,7 +251,11 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
                                 tool_calls[name] = tool_calls.get(name, 0) + 1
                                 tool_sequence.append(name)
             elif evt_type == "result":
+                saw_result = True
                 _apply_claude_result(out, evt)
+        if not saw_result:
+            out["is_error"] = True
+            out["error"] = "missing result event in claude stream-json output"
         return out
 
     turns = 0
@@ -259,6 +264,9 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
     cached_tok = 0
     saw_usage = False
     seen_tool_item_ids: set[str] = set()
+    active_tool_item_ids: set[str] = set()
+    seen_cmd_exec_ids: set[str] = set()
+    nested_cmd_exec_ids: set[str] = set()
     for line in text.splitlines():
         try:
             evt = json.loads(line)
@@ -271,9 +279,16 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
         evt_type = evt.get("type")
         if evt_type in ("item.started", "item.completed"):
             item = evt.get("item")
-            if isinstance(item, dict) and item.get("type") == "tool_call":
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            item_id = item.get("id")
+            if item_type == "tool_call":
+                if evt_type == "item.started" and isinstance(item_id, str):
+                    active_tool_item_ids.add(item_id)
+                elif evt_type == "item.completed" and isinstance(item_id, str):
+                    active_tool_item_ids.discard(item_id)
                 tool_name = item.get("tool")
-                item_id = item.get("id")
                 if isinstance(tool_name, str) and tool_name:
                     if isinstance(item_id, str):
                         if item_id in seen_tool_item_ids:
@@ -283,6 +298,19 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
                         continue
                     tool_calls[tool_name] = tool_calls.get(tool_name, 0) + 1
                     tool_sequence.append(tool_name)
+            elif item_type == "command_execution":
+                if active_tool_item_ids:
+                    if isinstance(item_id, str):
+                        nested_cmd_exec_ids.add(item_id)
+                    continue
+                if isinstance(item_id, str):
+                    if item_id in nested_cmd_exec_ids or item_id in seen_cmd_exec_ids:
+                        continue
+                    seen_cmd_exec_ids.add(item_id)
+                elif evt_type == "item.completed":
+                    continue
+                tool_calls["command_execution"] = tool_calls.get("command_execution", 0) + 1
+                tool_sequence.append("command_execution")
         elif evt_type == "turn.completed":
             turns += 1
             usage = evt.get("usage")
@@ -573,15 +601,26 @@ def run_single(
                 record[field] = parsed[field]
             if parsed["model"]:
                 record["model"] = parsed["model"]
-            if parsed["error"]:
+            if parsed["error"] and (proc.returncode == 0 or parsed["is_error"]):
                 record["error"] = parsed["error"]
             elif proc.returncode != 0:
-                err_tail = (proc.stderr or proc.stdout).strip()[:200]
+                stderr_text = proc.stderr.strip()
+                err_tail = stderr_text[:200] if stderr_text else proc.stdout.strip()[-200:]
                 record["error"] = f"exit {proc.returncode}: {err_tail}"
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             record["timed_out"] = True
             record["is_error"] = True
             record["error"] = f"timeout after {timeout_s}s"
+            raw_stdout = exc.stdout
+            if raw_stdout:
+                partial_stdout = (
+                    raw_stdout.decode("utf-8", errors="replace")
+                    if isinstance(raw_stdout, (bytes, bytearray))
+                    else str(raw_stdout)
+                )
+                partial = _parse_agent_json(agent, partial_stdout)
+                record["tool_calls"] = partial["tool_calls"]
+                record["tool_sequence"] = partial["tool_sequence"]
         finally:
             record["agent_wall_ms"] = int((time.monotonic() - t_agent) * 1000)
 
