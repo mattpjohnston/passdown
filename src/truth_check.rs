@@ -684,7 +684,7 @@ fn read_bounded_utf8(path: &Path) -> Result<String, String> {
 
 /// Return `true` when `outcome` is `PointersOnly` solely because an external
 /// source cannot be fetched offline (no precondition failure, expiry, wrong
-/// status, or local source change).
+/// status, local source change, or failed command claim).
 pub(crate) fn is_only_offline_external(note: &Note, outcome: &CheckOutcome) -> bool {
     let has_external = note
         .header
@@ -703,8 +703,10 @@ pub(crate) fn is_only_offline_external(note: &Note, outcome: &CheckOutcome) -> b
         }
         SourceState::Unchanged
         | SourceState::UncheckedCommand
-        | SourceState::VerifiedCommand { .. } => true,
-        SourceState::FileChangedSectionIntact { .. } | SourceState::Changed { .. } => false,
+        | SourceState::VerifiedCommand { exit_code: 0 } => true,
+        SourceState::VerifiedCommand { .. }
+        | SourceState::FileChangedSectionIntact { .. }
+        | SourceState::Changed { .. } => false,
     })
 }
 

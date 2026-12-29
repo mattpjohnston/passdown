@@ -340,7 +340,7 @@ fn write_overview_section(
     );
     out.push_str("<h2 id=\"overview-heading\">Overview</h2>\n");
     out.push_str(
-        "<p class=\"section-note\">Note counts exclude corrupt files and guards. Needs attention below combines stale, changed, or secret-blocked notes, wrong notes, corrupt files, and guards needing review.</p>\n",
+        "<p class=\"section-note\">Note counts exclude corrupt files and guards. Needs attention below combines stale, changed, failed-command, or secret-blocked notes, wrong notes, corrupt files, and guards needing review.</p>\n",
     );
     out.push_str("<dl class=\"stats-grid overview-grid\">\n");
     write_stat_card(out, "Total notes", total, "neutral");
@@ -427,7 +427,7 @@ fn write_attention_section(
     );
     out.push_str("<h2 id=\"attention-heading\">Needs attention</h2>\n");
     out.push_str(
-        "<p class=\"section-note\">Stale, changed, secret-blocked, wrong, corrupt items, and guards overridden more often than accepted. Select a note to jump to its card below. Bodies are omitted when a claim is wrong or unverified.</p>\n",
+        "<p class=\"section-note\">Stale, changed, failed-command, secret-blocked, wrong, corrupt items, and guards overridden more often than accepted. Select a note to jump to its card below. Bodies are omitted when a claim is wrong or unverified.</p>\n",
     );
 
     if attention.is_empty() && corrupt.is_empty() && guards_review.is_empty() {
@@ -436,12 +436,12 @@ fn write_attention_section(
         if guards_review.is_empty() {
             let _ = writeln!(
                 out,
-                "<p class=\"queue-summary\">{active_attention} stale, changed, or secret-blocked &middot; {wrong_count} wrong &middot; {corrupt_count} corrupt file(s).</p>"
+                "<p class=\"queue-summary\">{active_attention} stale, changed, failed-command, or secret-blocked &middot; {wrong_count} wrong &middot; {corrupt_count} corrupt file(s).</p>"
             );
         } else {
             let _ = writeln!(
                 out,
-                "<p class=\"queue-summary\">{active_attention} stale, changed, or secret-blocked &middot; {wrong_count} wrong &middot; {corrupt_count} corrupt file(s) &middot; {} guard(s) needing review.</p>",
+                "<p class=\"queue-summary\">{active_attention} stale, changed, failed-command, or secret-blocked &middot; {wrong_count} wrong &middot; {corrupt_count} corrupt file(s) &middot; {} guard(s) needing review.</p>",
                 guards_review.len()
             );
         }
@@ -504,10 +504,10 @@ fn compact_attention_reason(item: &EvaluatedNote<'_>) -> String {
         return escape_html_single_line(reason);
     }
     let notices = collect_notices(&item.outcome);
-    if let Some(first) = notices.first() {
-        escape_html_single_line(first)
-    } else {
+    if notices.is_empty() {
         "Needs review".to_owned()
+    } else {
+        escape_html_single_line(&notices.join("; "))
     }
 }
 
@@ -818,7 +818,7 @@ fn write_note_card(
         if let Some(body) = &item.outcome.body {
             let preview = preview_text(body, MAX_BODY_PREVIEW_CHARS);
             if !preview.is_empty() {
-                let summary = preview_summary_label(&item.outcome.verdict);
+                let summary = preview_summary_label(&item.outcome);
                 let _ = writeln!(
                     out,
                     "<details class=\"note-preview\"><summary aria-label=\"{summary} for {id}\">{summary}</summary><pre>{}</pre></details>",
@@ -831,8 +831,9 @@ fn write_note_card(
     out.push_str("</li>\n");
 }
 
-fn preview_summary_label(verdict: &Verdict) -> &'static str {
-    match verdict {
+fn preview_summary_label(outcome: &CheckOutcome) -> &'static str {
+    match &outcome.verdict {
+        Verdict::Valid if outcome.has_failed_command_claim() => "Note text (command failed)",
         Verdict::Valid => "Verified note text",
         Verdict::FileChangedSince { .. } => "Note text (file changed since)",
         Verdict::UncheckedHow { .. } => "Unchecked note text",

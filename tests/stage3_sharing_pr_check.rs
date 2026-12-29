@@ -2665,3 +2665,150 @@ fn check_real_git_mnemonic_pr_check() -> Result<(), Box<dyn Error>> {
     assert_eq!(json["broken_count"], json!(1));
     Ok(())
 }
+
+#[test]
+fn review_and_share_surface_failed_command_claims() -> Result<(), Box<dyn Error>> {
+    use std::collections::BTreeSet;
+
+    use passdown::note::CommandClaim;
+    use passdown::share::build_review_report;
+    use passdown::truth_check::compute_repo_tree_hash;
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = (tmp.path().join("repo"), tmp.path().join("data"));
+    write_file(&repo.join("src/app.rs"), "pub fn app() {}\n")?;
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "Test"],
+        vec!["config", "user.email", "test@example.invalid"],
+        vec!["add", "src/app.rs"],
+        vec!["commit", "-m", "init"],
+    ] {
+        let status = Command::new("git").current_dir(&repo).args(args).status()?;
+        assert!(status.success());
+    }
+    let paths = init_project(&repo, &data)?;
+    let tree_hash = compute_repo_tree_hash(&repo)?;
+    let today = today_date()?;
+
+    let mut fail_note = build_command_how_note("cmd-fail-share", "cargo test", "Repro failure.")?;
+    fail_note.header.sources[0].command_claim = Some(CommandClaim {
+        exit_code: 101,
+        git_tree_hash: tree_hash.clone(),
+    });
+    let mut pass_note = build_command_how_note("cmd-pass-share", "cargo test", "Passes.")?;
+    pass_note.header.sources[0].command_claim = Some(CommandClaim {
+        exit_code: 0,
+        git_tree_hash: tree_hash,
+    });
+    let mut ext_fail_note = fail_note.clone();
+    ext_fail_note.header.id = NoteId::parse("ext-cmd-fail-share")?;
+    ext_fail_note.header.sources.insert(
+        0,
+        Source {
+            kind: SourceKind::External,
+            location: "https://docs.example.test/ci".to_owned(),
+            version: Some("v1".to_owned()),
+            file_sha256: None,
+            quotes: vec!["Check exit status.".to_owned()],
+            section: None,
+            command_claim: None,
+        },
+    );
+
+    let report = build_review_report(
+        &[fail_note.clone(), pass_note.clone(), ext_fail_note],
+        &[],
+        &[],
+        &BTreeSet::new(),
+        &repo,
+        today,
+    );
+    assert_eq!(
+        report
+            .shareable
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cmd-pass-share"]
+    );
+    let attn_fail = report
+        .needs_attention
+        .iter()
+        .find(|i| i.id == "cmd-fail-share")
+        .ok_or("missing cmd-fail-share in needs_attention")?;
+    assert!(
+        attn_fail
+            .reasons
+            .iter()
+            .any(|r| r.contains("command failed (exit_code=101)")),
+        "{:?}",
+        attn_fail.reasons
+    );
+    let attn_ext_fail = report
+        .needs_attention
+        .iter()
+        .find(|i| i.id == "ext-cmd-fail-share")
+        .ok_or("missing ext-cmd-fail-share in needs_attention")?;
+    assert!(
+        attn_ext_fail
+            .reasons
+            .iter()
+            .any(|r| r.contains("outside source cannot be checked offline"))
+            && attn_ext_fail
+                .reasons
+                .iter()
+                .any(|r| r.contains("command failed (exit_code=101)")),
+        "{:?}",
+        attn_ext_fail.reasons
+    );
+
+    assert_share_preview_command_warning(&repo, &data, &paths, &fail_note, &pass_note, today)
+}
+
+fn assert_share_preview_command_warning(
+    repo: &Path,
+    data: &Path,
+    paths: &ProjectPaths,
+    fail_note: &Note,
+    pass_note: &Note,
+    today: CalendarDate,
+) -> Result<(), Box<dyn Error>> {
+    let fail_plan = prepare_share(&ShareRequest {
+        note: fail_note,
+        repo_root: repo,
+        external_repo_arg: None,
+        configured_external_dir: None,
+        allow_personal: false,
+        today,
+        allow_expired: false,
+    })?;
+    assert_eq!(
+        fail_plan.failed_command_warnings,
+        vec!["command claim recorded non-zero exit_code=101: cargo test".to_owned()]
+    );
+    let pass_plan = prepare_share(&ShareRequest {
+        note: pass_note,
+        repo_root: repo,
+        external_repo_arg: None,
+        configured_external_dir: None,
+        allow_personal: false,
+        today,
+        allow_expired: false,
+    })?;
+    assert_eq!(pass_plan.failed_command_warnings, Vec::<String>::new());
+
+    write_note_file(&paths.notes_dir, fail_note)?;
+    let preview = run_share_cmd(repo, data, "cmd-fail-share", &[])?;
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let stdout = String::from_utf8(preview.stdout)?;
+    assert!(
+        stdout.contains("Warning: command claim recorded non-zero exit_code=101: cargo test"),
+        "{stdout}"
+    );
+    Ok(())
+}
