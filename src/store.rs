@@ -104,6 +104,7 @@ impl ProjectLock {
     /// Returns [`StoreError::LockTimeout`] if the lock remains held past
     /// `timeout`, or [`StoreError::Io`] on filesystem failure.
     pub fn acquire(state_dir: &Path, timeout: Duration) -> Result<Self, StoreError> {
+        ensure_not_symlink_dir(state_dir, "state directory")?;
         fs::create_dir_all(state_dir)?;
         let lock_path = state_dir.join(LOCK_FILE_NAME);
         let pre_meta = match fs::symlink_metadata(&lock_path) {
@@ -197,6 +198,20 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), StoreError> {
 /// [`StoreError::Io`] on filesystem failure.
 pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), StoreError> {
     write_atomic_inner(path, content, true)
+}
+
+fn ensure_not_symlink_dir(dir: &Path, label: &str) -> Result<(), StoreError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            Err(StoreError::InvalidPath(format!(
+                "refusing symlinked or non-directory {label} {}",
+                dir.display()
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::Io(err)),
+    }
 }
 
 fn write_atomic_inner(path: &Path, content: &[u8], private: bool) -> Result<(), StoreError> {
@@ -334,12 +349,39 @@ impl NoteStore {
         self.save_note_with_policy(note, true)
     }
 
+    pub(crate) fn save_note_locked(
+        &self,
+        lock: &ProjectLock,
+        note: &Note,
+    ) -> Result<PathBuf, StoreError> {
+        self.save_note_with_policy_locked(lock, note, false)
+    }
+
+    pub(crate) fn replace_note_locked(
+        &self,
+        lock: &ProjectLock,
+        note: &Note,
+    ) -> Result<PathBuf, StoreError> {
+        self.save_note_with_policy_locked(lock, note, true)
+    }
+
     fn save_note_with_policy(
         &self,
         note: &Note,
         allow_overwrite_wrong: bool,
     ) -> Result<PathBuf, StoreError> {
-        let _lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
+        let lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
+        self.save_note_with_policy_locked(&lock, note, allow_overwrite_wrong)
+    }
+
+    fn save_note_with_policy_locked(
+        &self,
+        lock: &ProjectLock,
+        note: &Note,
+        allow_overwrite_wrong: bool,
+    ) -> Result<PathBuf, StoreError> {
+        self.assert_lock_matches(lock)?;
+        ensure_not_symlink_dir(&self.notes_dir, "notes directory")?;
         let path = self.note_path(&note.header.id);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -685,7 +727,19 @@ impl NoteStore {
         reason: Option<String>,
         extra_notes_dirs: &[PathBuf],
     ) -> Result<Note, StoreError> {
-        let _lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
+        let lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
+        self.withdraw_note_layered_locked(&lock, id, reason, extra_notes_dirs)
+    }
+
+    pub(crate) fn withdraw_note_layered_locked(
+        &self,
+        lock: &ProjectLock,
+        id: &NoteId,
+        reason: Option<String>,
+        extra_notes_dirs: &[PathBuf],
+    ) -> Result<Note, StoreError> {
+        self.assert_lock_matches(lock)?;
+        ensure_not_symlink_dir(&self.notes_dir, "notes directory")?;
         let mut note = self
             .load_by_id_layered(id, extra_notes_dirs)?
             .ok_or_else(|| StoreError::note_not_found(id.as_str()))?;
@@ -701,6 +755,85 @@ impl NoteStore {
         let path = self.note_path(id);
         write_verified_note(&path, &note)?;
         Ok(note)
+    }
+
+    pub(crate) fn write_tombstone_locked(
+        &self,
+        lock: &ProjectLock,
+        tombstone: &Note,
+    ) -> Result<PathBuf, StoreError> {
+        self.assert_lock_matches(lock)?;
+        ensure_not_symlink_dir(&self.notes_dir, "notes directory")?;
+        if tombstone.header.status != Status::Withdrawn {
+            return Err(StoreError::InvalidPath(
+                "expected withdrawn tombstone note".to_owned(),
+            ));
+        }
+        let path = self.note_path(&tombstone.header.id);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(StoreError::InvalidPath(format!(
+                    "refusing non-regular or symlinked note file {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+        write_verified_note(&path, tombstone)?;
+        Ok(path)
+    }
+
+    pub(crate) fn shared_override_status(
+        id: &NoteId,
+        extra_notes_dirs: &[PathBuf],
+    ) -> Result<Option<Status>, StoreError> {
+        let mut highest: Option<Status> = None;
+        for dir in extra_notes_dirs {
+            let Ok(Some(_)) = validate_extra_layer_dir(dir) else {
+                continue;
+            };
+            let candidate = dir.join(format!("{}.md", id.as_str()));
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                    return Err(StoreError::InvalidPath(format!(
+                        "refusing non-regular or symlinked note file {}",
+                        candidate.display()
+                    )));
+                }
+                Ok(_) => {
+                    let note = load_note_from_path(&candidate)?;
+                    if note.header.id != *id {
+                        return Err(StoreError::Note(NoteError::IdMismatch {
+                            expected: redact_if_secret("id", id.as_str()),
+                            found: redact_if_secret("id", note.header.id.as_str()),
+                        }));
+                    }
+                    if matches!(note.header.status, Status::Wrong | Status::Withdrawn)
+                        && highest.is_none_or(|prev| {
+                            status_override_rank(note.header.status) > status_override_rank(prev)
+                        })
+                    {
+                        highest = Some(note.header.status);
+                    }
+                }
+                Err(err)
+                    if err.kind() == ErrorKind::NotFound
+                        || err.kind() == ErrorKind::NotADirectory => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        }
+        Ok(highest)
+    }
+
+    fn assert_lock_matches(&self, lock: &ProjectLock) -> Result<(), StoreError> {
+        if lock.path() != self.state_dir.join(LOCK_FILE_NAME) {
+            return Err(StoreError::InvalidPath(
+                "project lock does not match store state_dir".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Mark an existing note as [`Status::Wrong`] with an optional sanitized
@@ -1051,7 +1184,7 @@ fn write_verified_note(path: &Path, note: &Note) -> Result<(), StoreError> {
     write_atomic_private(path, serialized.as_bytes())
 }
 
-fn normalize_status_reason(reason: Option<String>) -> Option<String> {
+pub(crate) fn normalize_status_reason(reason: Option<String>) -> Option<String> {
     let raw = reason?;
     let cleaned = sanitize_single_line(&raw);
     let trimmed = cleaned.trim();

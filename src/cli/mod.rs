@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) mod draft;
 pub(crate) mod guard;
 pub(crate) mod hooks_cmd;
 pub(crate) mod init_keep;
