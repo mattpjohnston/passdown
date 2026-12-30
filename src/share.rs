@@ -705,20 +705,70 @@ fn populate_local_source_analysis(
         section_scope,
         &source.quotes,
     );
-    let (win_start, win_end, scan_end) = match (quote_match, sym_changed, sym_window) {
-        (_, true, Some(win)) | (QuoteMatch::None, _, Some(win)) => win,
-        _ => raw_window,
-    };
+    let (used_sym_window, (win_start, win_end, scan_end)) =
+        match (quote_match, sym_changed, sym_window) {
+            (_, true, Some(win)) | (QuoteMatch::None, _, Some(win)) => (true, win),
+            _ => (false, raw_window),
+        };
     analysis.quote_match = quote_match;
     analysis.snippet_range = Some((win_start, win_end));
 
-    let (snippet, notice, has_secret) =
+    let (snippet, notice, has_secret, trunc) =
         build_snippet_from_range(&lines, win_start, win_end, scan_end);
     analysis.detail.current_snippet = snippet;
-    analysis.detail.snippet_notice = notice;
+    analysis.detail.snippet_notice = if has_secret || notice.is_some() {
+        notice
+    } else if used_sym_window {
+        symbol_truncation_notice(
+            analysis.detail.current_snippet.as_ref(),
+            win_start,
+            scan_end,
+            trunc,
+        )
+    } else {
+        None
+    };
     if has_secret {
         analysis.local_status = LocalSourceStatus::SecretSnippet;
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SnippetTruncation {
+    first_line_truncated: bool,
+    stopped_by_bytes: bool,
+}
+
+fn symbol_truncation_notice(
+    snippet: Option<&CurrentSourceSnippet>,
+    win_start: usize,
+    scan_end: usize,
+    trunc: SnippetTruncation,
+) -> Option<String> {
+    let shown_end = snippet?.end_line;
+    if trunc.first_line_truncated {
+        return Some(if scan_end > win_start {
+            format!(
+                "showing truncated prefix of line {win_start} (byte cap {MAX_SNIPPET_BYTES} bytes) of symbol (lines {win_start}-{scan_end}); inspect full symbol for remaining text"
+            )
+        } else {
+            format!(
+                "showing truncated prefix of line {win_start} (byte cap {MAX_SNIPPET_BYTES} bytes) of symbol; inspect full symbol for remaining text"
+            )
+        });
+    }
+    let shown_lines = shown_end.saturating_sub(win_start).saturating_add(1);
+    let unit = if shown_lines == 1 { "line" } else { "lines" };
+    if trunc.stopped_by_bytes {
+        return Some(format!(
+            "showing first {shown_lines} {unit} of symbol (lines {win_start}-{scan_end}; byte cap {MAX_SNIPPET_BYTES} bytes); inspect full symbol if the edit is below line {shown_end}"
+        ));
+    }
+    (scan_end > shown_end).then(|| {
+        format!(
+            "showing first {shown_lines} {unit} of symbol (lines {win_start}-{scan_end}); inspect full symbol if the edit is below line {shown_end}"
+        )
+    })
 }
 
 fn locate_symbol_window(
@@ -910,7 +960,12 @@ fn build_snippet_from_range(
     start_line: usize,
     disp_end_line: usize,
     scan_end_line: usize,
-) -> (Option<CurrentSourceSnippet>, Option<String>, bool) {
+) -> (
+    Option<CurrentSourceSnippet>,
+    Option<String>,
+    bool,
+    SnippetTruncation,
+) {
     let scan_slice = lines
         .get(start_line.saturating_sub(1)..scan_end_line.min(lines.len()))
         .unwrap_or_default();
@@ -923,6 +978,7 @@ fn build_snippet_from_range(
             None,
             Some("current file snippet hidden (secret detected)".to_owned()),
             true,
+            SnippetTruncation::default(),
         );
     }
 
@@ -931,14 +987,18 @@ fn build_snippet_from_range(
         .unwrap_or_default();
     let mut kept = Vec::new();
     let mut used_bytes = 0usize;
+    let mut trunc = SnippetTruncation::default();
     for (idx, line) in disp_slice.iter().enumerate() {
         let sep = usize::from(idx > 0);
         let candidate_bytes = used_bytes.saturating_add(sep).saturating_add(line.len());
         if idx == 0 && candidate_bytes > MAX_SNIPPET_BYTES {
+            trunc.first_line_truncated = true;
+            trunc.stopped_by_bytes = true;
             kept.push(truncate_utf8_bytes(line, MAX_SNIPPET_BYTES));
             break;
         }
         if candidate_bytes > MAX_SNIPPET_BYTES {
+            trunc.stopped_by_bytes = true;
             break;
         }
         kept.push((*line).to_owned());
@@ -955,6 +1015,7 @@ fn build_snippet_from_range(
             None,
             Some("current file snippet hidden (secret detected)".to_owned()),
             true,
+            SnippetTruncation::default(),
         );
     }
 
@@ -967,6 +1028,7 @@ fn build_snippet_from_range(
         }),
         None,
         false,
+        trunc,
     )
 }
 

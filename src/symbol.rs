@@ -9,8 +9,11 @@
 //! team-shared notes containing `[sources.symbol]` require `v0.2.0+` because
 //! `v0.1.3` deserializes `Source` with `#[serde(deny_unknown_fields)]`.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::secrets::sanitize_or_redact_secret;
 use crate::section::{normalize_line_endings, sha256_normalized};
@@ -131,6 +134,12 @@ pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoDirectiveMode {
+    Current,
+    LegacyV020,
+}
+
 /// Normalize a symbol body for semantics-preserving, formatting-tolerant hashing.
 ///
 /// Never strips commas in any language:
@@ -139,16 +148,21 @@ pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
 ///   comments), string/char literals verbatim, and collapses other whitespace
 ///   runs to a single ASCII space.
 /// - **Go:** strips ordinary comments (replacing multiline block comments with
-///   `\n` for ASI semantics) while preserving `//go:` compiler directives and
-///   string/rune literals verbatim, drops blank/comment-only lines, trims
-///   leading/trailing horizontal whitespace per line, collapses internal
-///   horizontal whitespace, and preserves `\n` line boundaries.
+///   `\n` for ASI semantics), preserves declaration-bound leading `//go:`
+///   directives (excluding foreign targeted `//go:linkname` /
+///   `//go:linknamestd` directives when normalizing a specific symbol) and all
+///   in-body `//go:` directives, drops leading file/tool directives
+///   (`//go:build`, `//go:debug`, `//go:generate`, and file-level cgo linker
+///   directives), preserves string/rune literals verbatim, drops
+///   blank/comment-only lines, trims leading/trailing horizontal whitespace per
+///   line, collapses internal horizontal whitespace, and preserves `\n` line
+///   boundaries.
 #[must_use]
 pub fn normalize_symbol_body(lang: SymbolLang, raw: &str) -> String {
     let normalized = normalize_line_endings(raw);
     match lang {
         SymbolLang::Rust => normalize_rust(&normalized),
-        SymbolLang::Go => normalize_go(&normalized),
+        SymbolLang::Go => normalize_go_for_symbol(&normalized, None, GoDirectiveMode::Current),
     }
 }
 
@@ -186,10 +200,11 @@ fn normalize_rust(text: &str) -> String {
     out
 }
 
-fn normalize_go(text: &str) -> String {
+fn normalize_go_for_symbol(text: &str, symbol_name: Option<&str>, mode: GoDirectiveMode) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut state = LineNormState::default();
+    let mut saw_code = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let (kind, end) = lex_one(SymbolLang::Go, text, bytes, i, bytes[i]);
@@ -203,6 +218,16 @@ fn normalize_go(text: &str) -> String {
                     state.pending_hws = true;
                 }
             }
+            // Drop excluded directives and foreign targeted linknames before the
+            // declaration's first code token, while preserving in-body directives.
+            // LegacyV020 retains all directives verbatim to validate v0.2.0 anchors.
+            TokenKind::Directive
+                if mode == GoDirectiveMode::Current
+                    && !saw_code
+                    && (!is_go_declaration_directive(slice)
+                        || symbol_name.is_some_and(|sym| {
+                            go_linkname_target(slice).is_some_and(|target| target.as_ref() != sym)
+                        })) => {}
             TokenKind::Whitespace => {
                 for (seg_idx, seg) in slice.split('\n').enumerate() {
                     if seg_idx > 0 {
@@ -214,6 +239,9 @@ fn normalize_go(text: &str) -> String {
                 }
             }
             _ => {
+                if kind != TokenKind::Directive {
+                    saw_code = true;
+                }
                 if state.has_code && state.pending_hws {
                     state.buf.push(' ');
                 }
@@ -261,18 +289,45 @@ pub fn list_symbols(
 ) -> Result<Vec<SymbolExtraction>, SymbolError> {
     let lang = detect_language(path_or_ext)?;
     let normalized = normalize_line_endings(source_text);
-    let raw_items = scan_raw_symbols(lang, &normalized)?;
+    let raw_items = scan_raw_symbols_with_mode(lang, &normalized, GoDirectiveMode::Current)?;
     let mut total_bytes = 0usize;
     let mut out = Vec::with_capacity(raw_items.len());
+    let mut last_hashes: Option<((usize, usize), String, String)> = None;
     for item in raw_items {
-        let body_len = item.end_byte.saturating_sub(item.start_byte);
+        let body_len = raw_symbol_body_len(&item);
         total_bytes = total_bytes.saturating_add(body_len);
         if total_bytes > MAX_LIST_BODY_BYTES {
             return Err(SymbolError::ParseLimitExceeded(
                 "cumulative extracted symbol bodies exceed 32 MiB".to_owned(),
             ));
         }
-        out.push(finalize_extraction(lang, &normalized, item));
+        // attach_go_linknames sets linkname_leading = Some(...) on every symbol targeted by
+        // //go:linkname(std), so items sharing a span with None drop the same linknames.
+        let extraction = if item.shared_leading.is_none() && item.linkname_leading.is_none() {
+            let span = (item.start_byte, item.end_byte);
+            if let Some((_, prev_sha, prev_norm)) =
+                last_hashes.as_ref().filter(|(s, _, _)| *s == span)
+            {
+                let raw_body = build_raw_body(&normalized, &item);
+                SymbolExtraction {
+                    name: item.name,
+                    qualified_name: item.qualified_name,
+                    start_line: item.start_line,
+                    end_line: item.end_line,
+                    raw_body,
+                    sha256: prev_sha.clone(),
+                    normalized_sha256: prev_norm.clone(),
+                }
+            } else {
+                let ext = finalize_extraction(lang, &normalized, item, GoDirectiveMode::Current);
+                last_hashes = Some((span, ext.sha256.clone(), ext.normalized_sha256.clone()));
+                ext
+            }
+        } else {
+            last_hashes = None;
+            finalize_extraction(lang, &normalized, item, GoDirectiveMode::Current)
+        };
+        out.push(extraction);
     }
     Ok(out)
 }
@@ -292,7 +347,13 @@ pub fn extract_symbol(
     source_text: &str,
     query: &str,
 ) -> Result<SymbolExtraction, SymbolError> {
-    extract_symbol_impl(path_or_ext, source_text, query, true)
+    extract_symbol_impl(
+        path_or_ext,
+        source_text,
+        query,
+        true,
+        GoDirectiveMode::Current,
+    )
 }
 
 /// Extract a single symbol matching `qualified_name` exactly (no bare-name
@@ -310,7 +371,33 @@ pub fn extract_symbol_exact(
     source_text: &str,
     qualified_name: &str,
 ) -> Result<SymbolExtraction, SymbolError> {
-    extract_symbol_impl(path_or_ext, source_text, qualified_name, false)
+    extract_symbol_impl(
+        path_or_ext,
+        source_text,
+        qualified_name,
+        false,
+        GoDirectiveMode::Current,
+    )
+}
+
+/// Extract a Go symbol using `v0.2.0` directive-attachment and normalization
+/// semantics so unchanged files anchored by `v0.2.0` remain valid after the
+/// fail-safe denylist and file-wide `//go:linkname` change.
+pub(crate) fn extract_symbol_exact_legacy_go_v020(
+    path_or_ext: &str,
+    source_text: &str,
+    qualified_name: &str,
+) -> Result<SymbolExtraction, SymbolError> {
+    if detect_language(path_or_ext)? != SymbolLang::Go {
+        return Err(SymbolError::UnsupportedLanguage(redact_path(path_or_ext)));
+    }
+    extract_symbol_impl(
+        path_or_ext,
+        source_text,
+        qualified_name,
+        false,
+        GoDirectiveMode::LegacyV020,
+    )
 }
 
 fn extract_symbol_impl(
@@ -318,23 +405,24 @@ fn extract_symbol_impl(
     source_text: &str,
     query: &str,
     allow_bare_fallback: bool,
+    mode: GoDirectiveMode,
 ) -> Result<SymbolExtraction, SymbolError> {
     validate_symbol_name(query)?;
     let lang = detect_language(path_or_ext)?;
     let normalized = normalize_line_endings(source_text);
-    let raw_items = scan_raw_symbols(lang, &normalized)?;
+    let raw_items = scan_raw_symbols_with_mode(lang, &normalized, mode)?;
 
     let exact: Vec<&RawSymbol> = raw_items
         .iter()
         .filter(|sym| sym.qualified_name == query)
         .collect();
-    if let Some(res) = resolve_raw_matches(lang, &normalized, query, exact) {
+    if let Some(res) = resolve_raw_matches(lang, &normalized, query, exact, mode) {
         return res;
     }
 
     if allow_bare_fallback {
         let bare: Vec<&RawSymbol> = raw_items.iter().filter(|sym| sym.name == query).collect();
-        if let Some(res) = resolve_raw_matches(lang, &normalized, query, bare) {
+        if let Some(res) = resolve_raw_matches(lang, &normalized, query, bare, mode) {
             return res;
         }
     }
@@ -347,13 +435,14 @@ fn resolve_raw_matches(
     normalized: &str,
     query: &str,
     matches: Vec<&RawSymbol>,
+    mode: GoDirectiveMode,
 ) -> Option<Result<SymbolExtraction, SymbolError>> {
     match matches.len() {
         0 => None,
         1 => matches
             .into_iter()
             .next()
-            .map(|sym| Ok(finalize_extraction(lang, normalized, sym.clone()))),
+            .map(|sym| Ok(finalize_extraction(lang, normalized, sym.clone(), mode))),
         _ => {
             let mut candidates: Vec<String> = matches
                 .into_iter()
@@ -374,15 +463,52 @@ fn resolve_raw_matches(
     }
 }
 
-fn scan_raw_symbols(lang: SymbolLang, normalized: &str) -> Result<Vec<RawSymbol>, SymbolError> {
+fn scan_raw_symbols_with_mode(
+    lang: SymbolLang,
+    normalized: &str,
+    mode: GoDirectiveMode,
+) -> Result<Vec<RawSymbol>, SymbolError> {
     let lines = LineIndex::new(normalized);
     let all_tokens = lex(lang, normalized)?;
-    let toks = build_significant_tokens(lang, normalized, &all_tokens);
+    let toks = build_significant_tokens(lang, normalized, &all_tokens, mode);
     let delim_matches = compute_delim_matches(normalized, &toks)?;
     let mut budget = ScanBudget::new();
     match lang {
         SymbolLang::Rust => extract_rust(normalized, &lines, &toks, &delim_matches, &mut budget),
-        SymbolLang::Go => extract_go(normalized, &lines, &toks, &delim_matches, &mut budget),
+        SymbolLang::Go => {
+            let mut items =
+                extract_go(normalized, &lines, &toks, &delim_matches, mode, &mut budget)?;
+            if mode == GoDirectiveMode::Current {
+                attach_go_linknames(normalized, &lines, &all_tokens, &mut items);
+            }
+            Ok(items)
+        }
+    }
+}
+
+type ByteSpan = (usize, usize);
+
+#[derive(Clone)]
+struct SharedDirectives {
+    spans: Rc<[ByteSpan]>,
+    byte_len: usize,
+}
+
+impl SharedDirectives {
+    fn from_spans(spans: Vec<ByteSpan>) -> Option<Self> {
+        if spans.is_empty() {
+            return None;
+        }
+        let mut byte_len = 0usize;
+        for &(s, e) in &spans {
+            byte_len = byte_len
+                .saturating_add(e.saturating_sub(s))
+                .saturating_add(1);
+        }
+        Some(Self {
+            spans: Rc::from(spans),
+            byte_len,
+        })
     }
 }
 
@@ -394,15 +520,92 @@ struct RawSymbol {
     end_line: usize,
     start_byte: usize,
     end_byte: usize,
+    shared_leading: Option<SharedDirectives>,
+    linkname_leading: Option<SharedDirectives>,
 }
 
-fn finalize_extraction(lang: SymbolLang, text: &str, item: RawSymbol) -> SymbolExtraction {
-    let raw_body = text
-        .get(item.start_byte..item.end_byte)
-        .unwrap_or_default()
-        .to_owned();
+fn for_each_extra_leading_span(item: &RawSymbol, mut f: impl FnMut(ByteSpan)) {
+    let a = item.shared_leading.as_ref().map_or(&[][..], |d| &d.spans);
+    let b = item.linkname_leading.as_ref().map_or(&[][..], |d| &d.spans);
+    let mut last_span: Option<ByteSpan> = None;
+    let mut emit = |span: ByteSpan| {
+        if (span.0 >= item.start_byte && span.1 <= item.end_byte) || last_span == Some(span) {
+            return;
+        }
+        last_span = Some(span);
+        f(span);
+    };
+    let (mut ai, mut bi) = (0usize, 0usize);
+    while ai < a.len() && bi < b.len() {
+        if a[ai] <= b[bi] {
+            emit(a[ai]);
+            ai += 1;
+        } else {
+            emit(b[bi]);
+            bi += 1;
+        }
+    }
+    for &span in &a[ai..] {
+        emit(span);
+    }
+    for &span in &b[bi..] {
+        emit(span);
+    }
+}
+
+fn raw_symbol_body_len(item: &RawSymbol) -> usize {
+    let base = item.end_byte.saturating_sub(item.start_byte);
+    match (&item.shared_leading, &item.linkname_leading) {
+        (None, None) => base,
+        (Some(shared), None) => base.saturating_add(shared.byte_len),
+        (None, Some(linkname))
+            if linkname
+                .spans
+                .last()
+                .is_none_or(|&(_, e)| e <= item.start_byte)
+                || linkname
+                    .spans
+                    .first()
+                    .is_none_or(|&(s, _)| s >= item.end_byte) =>
+        {
+            base.saturating_add(linkname.byte_len)
+        }
+        _ => {
+            let mut len = base;
+            for_each_extra_leading_span(item, |(s, e)| {
+                len = len.saturating_add(e.saturating_sub(s)).saturating_add(1);
+            });
+            len
+        }
+    }
+}
+
+fn build_raw_body(text: &str, item: &RawSymbol) -> String {
+    let body = text.get(item.start_byte..item.end_byte).unwrap_or_default();
+    if item.shared_leading.is_none() && item.linkname_leading.is_none() {
+        return body.to_owned();
+    }
+    let mut raw_body = String::with_capacity(raw_symbol_body_len(item));
+    for_each_extra_leading_span(item, |(s, e)| {
+        raw_body.push_str(text.get(s..e).unwrap_or_default());
+        raw_body.push('\n');
+    });
+    raw_body.push_str(body);
+    raw_body
+}
+
+fn finalize_extraction(
+    lang: SymbolLang,
+    text: &str,
+    item: RawSymbol,
+    mode: GoDirectiveMode,
+) -> SymbolExtraction {
+    let raw_body = build_raw_body(text, &item);
     let sha256 = sha256_normalized(&raw_body);
-    let norm_body = normalize_symbol_body(lang, &raw_body);
+    let norm_body = match lang {
+        SymbolLang::Rust => normalize_rust(&raw_body),
+        SymbolLang::Go => normalize_go_for_symbol(&raw_body, Some(&item.qualified_name), mode),
+    };
     let normalized_sha256 = sha256_normalized(&norm_body);
     SymbolExtraction {
         name: item.name,
@@ -501,10 +704,28 @@ fn push_bounded_symbol(
     end_byte: usize,
     out: &mut Vec<RawSymbol>,
 ) {
+    push_bounded_symbol_with_leading(lines, prefix, sep, name, (start_byte, end_byte), None, out);
+}
+
+fn push_bounded_symbol_with_leading(
+    lines: &LineIndex,
+    prefix: Option<&str>,
+    sep: &str,
+    name: &str,
+    span: ByteSpan,
+    shared_leading: Option<SharedDirectives>,
+    out: &mut Vec<RawSymbol>,
+) {
     let Some(qualified_name) = join_path_bounded(prefix, sep, name) else {
         return;
     };
-    let (start_line, end_line) = lines.span_lines(start_byte, end_byte);
+    let (start_byte, end_byte) = span;
+    let line_start = shared_leading
+        .as_ref()
+        .and_then(|d| d.spans.first())
+        .map_or(start_byte, |&(s, _)| s.min(start_byte));
+    let start_line = lines.line_of(line_start);
+    let end_line = lines.span_lines(start_byte, end_byte).1;
     out.push(RawSymbol {
         name: name.to_owned(),
         qualified_name,
@@ -512,6 +733,8 @@ fn push_bounded_symbol(
         end_line,
         start_byte,
         end_byte,
+        shared_leading,
+        linkname_leading: None,
     });
 }
 
@@ -588,8 +811,37 @@ fn lex(lang: SymbolLang, text: &str) -> Result<Vec<Token>, SymbolError> {
     Ok(tokens)
 }
 
+fn is_rust_pattern_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\x0B'
+            | '\x0C'
+            | '\r'
+            | ' '
+            | '\u{0085}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
 fn lex_one(lang: SymbolLang, text: &str, bytes: &[u8], i: usize, b: u8) -> (TokenKind, usize) {
-    if b.is_ascii_whitespace() {
+    if lang == SymbolLang::Rust {
+        if let Some(rest) = text.get(i..) {
+            let mut end = 0usize;
+            for ch in rest.chars() {
+                if !is_rust_pattern_whitespace(ch) {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            if end > 0 {
+                return (TokenKind::Whitespace, i + end);
+            }
+        }
+    } else if b.is_ascii_whitespace() {
         let mut j = i + 1;
         while j < bytes.len() && bytes[j].is_ascii_whitespace() {
             j += 1;
@@ -863,9 +1115,15 @@ fn scan_escaped_quote(bytes: &[u8], mut i: usize, quote: u8) -> usize {
     bytes.len()
 }
 
-/// Filter tokens to code tokens in one linear pass while attaching contiguous
-/// leading Rust outer doc comments (`///`, `/** */`) or Go `//go:` directives.
-fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> Vec<SigTok> {
+/// Filter tokens to code tokens in one linear pass while attaching leading
+/// Rust outer doc comments (`///`, `/** */`) or Go declaration-bound `//go:`
+/// directives across intervening blank lines and ordinary comments.
+fn build_significant_tokens(
+    lang: SymbolLang,
+    text: &str,
+    tokens: &[Token],
+    mode: GoDirectiveMode,
+) -> Vec<SigTok> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut pending_start: Option<usize> = None;
 
@@ -877,7 +1135,12 @@ fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> V
                     pending_start = Some(tok.start);
                 }
             }
-            TokenKind::Directive if lang == SymbolLang::Go => {
+            TokenKind::Directive
+                if lang == SymbolLang::Go
+                    && (mode == GoDirectiveMode::LegacyV020
+                        || (is_go_declaration_directive(tok.slice(text))
+                            && go_linkname_target(tok.slice(text)).is_none())) =>
+            {
                 if pending_start.is_none() {
                     pending_start = Some(tok.start);
                 }
@@ -896,6 +1159,28 @@ fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> V
         }
     }
     out
+}
+
+fn is_go_file_or_tool_directive(s: &str) -> bool {
+    const EXCLUDED: &[&str] = &[
+        "//go:build",
+        "//go:debug",
+        "//go:generate",
+        "//go:cgo_export_static",
+        "//go:cgo_export_dynamic",
+        "//go:cgo_import_static",
+        "//go:cgo_import_dynamic",
+        "//go:cgo_dynamic_linker",
+        "//go:cgo_ldflag",
+    ];
+    EXCLUDED.iter().any(|prefix| {
+        s.strip_prefix(prefix)
+            .is_some_and(|rest| rest.bytes().next().is_none_or(|b| b.is_ascii_whitespace()))
+    })
+}
+
+fn is_go_declaration_directive(s: &str) -> bool {
+    s.starts_with("//go:") && !is_go_file_or_tool_directive(s)
 }
 
 /// Precompute matching indices for `(`, `[`, `{` in a single linear stack pass,
@@ -1023,6 +1308,13 @@ fn extract_rust(
             frame.cursor = lookup_match(delim_matches, i + 1).map_or(frame.end, |close| close + 1);
             continue;
         }
+        if toks[i].slice(text) == "macro_rules"
+            && toks.get(i + 1).map(|t| t.slice(text)) == Some("!")
+        {
+            frame.attr_start_byte = None;
+            frame.cursor = skip_rust_macro_rules(text, toks, delim_matches, i, frame.end);
+            continue;
+        }
         let (kw_idx, kw) =
             match parse_rust_item_prefix(text, toks, delim_matches, i, frame.end, budget)? {
                 Ok(found) => found,
@@ -1094,6 +1386,86 @@ fn extract_rust(
         )?;
     }
     Ok(out)
+}
+
+fn is_ident_like_fragment(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            c == '_'
+                || c.is_ascii_alphanumeric()
+                || (!c.is_ascii() && !c.is_whitespace() && !is_rust_pattern_whitespace(c))
+        })
+}
+
+fn starts_ident_like(s: &str) -> bool {
+    s.chars().next().is_some_and(|c| {
+        c == '_'
+            || c.is_ascii_alphabetic()
+            || (!c.is_ascii() && !c.is_whitespace() && !is_rust_pattern_whitespace(c))
+    })
+}
+
+fn skip_rust_macro_name(text: &str, toks: &[SigTok], start: usize, end: usize) -> usize {
+    if start >= end {
+        return start;
+    }
+    let first = toks[start].slice(text);
+    let mut k = if first == "r"
+        && start + 2 < end
+        && toks[start + 1].slice(text) == "#"
+        && toks[start + 1].start() == toks[start].end()
+        && toks[start + 2].start() == toks[start + 1].end()
+        && is_ident_like_fragment(toks[start + 2].slice(text))
+        && starts_ident_like(toks[start + 2].slice(text))
+    {
+        start + 3
+    } else if toks[start].kind() == TokenKind::Ident
+        || (toks[start].kind() == TokenKind::Other
+            && is_ident_like_fragment(first)
+            && starts_ident_like(first))
+    {
+        start + 1
+    } else {
+        return start;
+    };
+    while k < end
+        && toks[k].start() == toks[k - 1].end()
+        && matches!(toks[k].kind(), TokenKind::Ident | TokenKind::Other)
+        && is_ident_like_fragment(toks[k].slice(text))
+    {
+        k += 1;
+    }
+    k
+}
+
+fn skip_rust_macro_rules(
+    text: &str,
+    toks: &[SigTok],
+    delim_matches: &[usize],
+    i: usize,
+    end: usize,
+) -> usize {
+    let body_start = i + 2;
+    let cand = skip_rust_macro_name(text, toks, body_start, end);
+    // Require a macro delimiter immediately after the candidate name so malformed
+    // inputs like `macro_rules! fn after() {}` do not swallow `fn`.
+    let j = if cand < end && matches!(toks[cand].slice(text), "(" | "[" | "{") {
+        cand
+    } else {
+        return body_start.max(i + 1).min(end);
+    };
+    let next = match lookup_match(delim_matches, j) {
+        Some(close) => {
+            let after = close + 1;
+            if toks[j].slice(text) != "{" && after < end && toks[after].slice(text) == ";" {
+                after + 1
+            } else {
+                after
+            }
+        }
+        None => end,
+    };
+    next.max(i + 1).min(end)
 }
 
 fn parse_rust_item_prefix<'a>(
@@ -1454,8 +1826,15 @@ fn extract_go(
     lines: &LineIndex,
     toks: &[SigTok],
     delim_matches: &[usize],
+    mode: GoDirectiveMode,
     budget: &mut ScanBudget,
 ) -> Result<Vec<RawSymbol>, SymbolError> {
+    let ctx = GoScanCtx {
+        text,
+        lines,
+        toks,
+        mode,
+    };
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
@@ -1465,9 +1844,7 @@ fn extract_go(
             "func" => i = handle_go_func(text, lines, toks, delim_matches, i, budget, &mut out)?,
             "type" => {
                 i = handle_go_group_or_single(
-                    text,
-                    lines,
-                    toks,
+                    &ctx,
                     delim_matches,
                     i,
                     GoDecl::Type,
@@ -1477,9 +1854,7 @@ fn extract_go(
             }
             "const" => {
                 i = handle_go_group_or_single(
-                    text,
-                    lines,
-                    toks,
+                    &ctx,
                     delim_matches,
                     i,
                     GoDecl::Const,
@@ -1489,9 +1864,7 @@ fn extract_go(
             }
             "var" => {
                 i = handle_go_group_or_single(
-                    text,
-                    lines,
-                    toks,
+                    &ctx,
                     delim_matches,
                     i,
                     GoDecl::Var,
@@ -1655,17 +2028,136 @@ fn parse_go_receiver_type<'a>(
     Ok(last_ident)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_go_group_or_single(
+fn go_linkname_target(directive: &str) -> Option<Cow<'_, str>> {
+    for prefix in ["//go:linknamestd", "//go:linkname"] {
+        if let Some(rest) = directive.strip_prefix(prefix) {
+            if rest.chars().next().is_some_and(char::is_whitespace) {
+                let local = rest.split_whitespace().next()?;
+                if let Some(inner) = local.strip_prefix("(*") {
+                    if let Some((recv, method)) = inner.split_once(").") {
+                        if !recv.is_empty() && !method.is_empty() {
+                            return Some(Cow::Owned(format!("{recv}.{method}")));
+                        }
+                    }
+                }
+                return Some(Cow::Borrowed(local));
+            }
+        }
+    }
+    None
+}
+
+fn attach_go_linknames(
     text: &str,
     lines: &LineIndex,
-    toks: &[SigTok],
+    all_tokens: &[Token],
+    items: &mut [RawSymbol],
+) {
+    let mut map: HashMap<String, Vec<ByteSpan>> = HashMap::new();
+    for &tok in all_tokens {
+        if tok.kind != TokenKind::Directive {
+            continue;
+        }
+        let slice = tok.slice(text);
+        if !is_go_declaration_directive(slice) {
+            continue;
+        }
+        if let Some(target) = go_linkname_target(slice) {
+            map.entry(target.into_owned())
+                .or_default()
+                .push((tok.start, tok.end));
+        }
+    }
+    if map.is_empty() {
+        return;
+    }
+    let shared_map: HashMap<String, SharedDirectives> = map
+        .into_iter()
+        .filter_map(|(k, spans)| SharedDirectives::from_spans(spans).map(|dirs| (k, dirs)))
+        .collect();
+    for sym in items {
+        if let Some(dirs) = shared_map.get(&sym.qualified_name) {
+            sym.linkname_leading = Some(dirs.clone());
+            if let Some(&(first_s, _)) = dirs.spans.first() {
+                if first_s < sym.start_byte {
+                    sym.start_line = sym.start_line.min(lines.line_of(first_s));
+                }
+            }
+            if let Some(&(last_s, last_e)) = dirs.spans.last() {
+                if last_e > sym.end_byte {
+                    sym.end_line = sym.end_line.max(lines.span_lines(last_s, last_e).1);
+                }
+            }
+        }
+    }
+}
+
+struct GoScanCtx<'a> {
+    text: &'a str,
+    lines: &'a LineIndex,
+    toks: &'a [SigTok],
+    mode: GoDirectiveMode,
+}
+
+fn collect_go_group_shared_directives(
+    text: &str,
+    block_start: usize,
+    kw_start: usize,
+) -> Result<Option<SharedDirectives>, SymbolError> {
+    let mut spans = Vec::new();
+    let prefix = text.get(block_start..kw_start).unwrap_or_default();
+    for tok in lex(SymbolLang::Go, prefix)? {
+        if tok.kind != TokenKind::Directive {
+            continue;
+        }
+        let slice = prefix.get(tok.start..tok.end).unwrap_or_default();
+        if is_go_declaration_directive(slice) && go_linkname_target(slice).is_none() {
+            spans.push((block_start + tok.start, block_start + tok.end));
+        }
+    }
+    Ok(SharedDirectives::from_spans(spans))
+}
+
+fn emit_go_group_specs(
+    ctx: &GoScanCtx<'_>,
+    specs: &[(usize, usize, bool)],
+    block_span: ByteSpan,
+    anchor_whole_block: bool,
+    shared: Option<&SharedDirectives>,
+    out: &mut Vec<RawSymbol>,
+) {
+    for &(spec_idx, spec_end, _) in specs {
+        let name = ctx.toks[spec_idx].slice(ctx.text);
+        if name == "_" {
+            continue;
+        }
+        if anchor_whole_block {
+            push_bounded_symbol(ctx.lines, None, "", name, block_span.0, block_span.1, out);
+        } else {
+            push_bounded_symbol_with_leading(
+                ctx.lines,
+                None,
+                "",
+                name,
+                (ctx.toks[spec_idx].attached_start, ctx.toks[spec_end].end()),
+                shared.cloned(),
+                out,
+            );
+        }
+    }
+}
+
+fn handle_go_group_or_single(
+    ctx: &GoScanCtx<'_>,
     delim_matches: &[usize],
     kw_idx: usize,
     decl: GoDecl,
     budget: &mut ScanBudget,
     out: &mut Vec<RawSymbol>,
 ) -> Result<usize, SymbolError> {
+    let text = ctx.text;
+    let lines = ctx.lines;
+    let toks = ctx.toks;
     let is_type = decl == GoDecl::Type;
     let block_start = toks[kw_idx].attached_start;
     if toks.get(kw_idx + 1).map(|t| t.slice(text)) == Some("(") {
@@ -1702,18 +2194,22 @@ fn handle_go_group_or_single(
                 .iter()
                 .any(|t| t.kind() == TokenKind::Ident && t.slice(text) == "iota")
                 || specs.iter().any(|(_, _, has_eq)| !has_eq));
-        for (spec_idx, spec_end, _) in specs {
-            let name = toks[spec_idx].slice(text);
-            if name == "_" {
-                continue;
-            }
-            let (start_byte, end_byte) = if anchor_whole_block {
-                (block_start, toks[close_idx].end())
-            } else {
-                (toks[spec_idx].attached_start, toks[spec_end].end())
-            };
-            push_bounded_symbol(lines, None, "", name, start_byte, end_byte, out);
-        }
+        let shared = if ctx.mode == GoDirectiveMode::Current
+            && !anchor_whole_block
+            && block_start < toks[kw_idx].start()
+        {
+            collect_go_group_shared_directives(text, block_start, toks[kw_idx].start())?
+        } else {
+            None
+        };
+        emit_go_group_specs(
+            ctx,
+            &specs,
+            (block_start, toks[close_idx].end()),
+            anchor_whole_block,
+            shared.as_ref(),
+            out,
+        );
         return Ok(close_idx + 1);
     }
     let Some(name_tok) = toks
@@ -1780,4 +2276,44 @@ fn find_go_decl_end(
         prev_line = lines.line_of(tok.end().saturating_sub(1).max(tok.start()));
     }
     Ok(toks.len().saturating_sub(1).max(start.saturating_sub(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_symbol_body_len_matches_build_raw_body_exact() -> Result<(), SymbolError> {
+        let cases = [
+            (
+                "embedded_linkname",
+                "package p\n//go:noinline\n//go:linkname F q.Old\nfunc F() {}\n",
+            ),
+            (
+                "shared_and_linkname",
+                "package p\n//go:notinheap\n//go:linkname F q.Old\nvar (\n    //go:embed a.txt\n    F string\n)\n",
+            ),
+            (
+                "trailing_linkname",
+                "package p\nfunc F() int { return 1 }\n//go:linkname F q.Old\n",
+            ),
+            (
+                "iota_with_foreign_linkname",
+                "package p\n//go:noinline\n//go:linkname B q.Old\nconst (\n    A = iota\n    B\n)\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let items = scan_raw_symbols_with_mode(SymbolLang::Go, src, GoDirectiveMode::Current)?;
+            assert!(!items.is_empty(), "{label}");
+            for item in items {
+                assert_eq!(
+                    raw_symbol_body_len(&item),
+                    build_raw_body(src, &item).len(),
+                    "{label}:{}",
+                    item.qualified_name
+                );
+            }
+        }
+        Ok(())
+    }
 }

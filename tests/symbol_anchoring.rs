@@ -565,6 +565,967 @@ fn go_directives_and_asi_preserved_while_ordinary_comments_ignored() -> TestResu
 }
 
 #[test]
+fn go_declaration_directives_are_narrowed_while_body_directives_stay_preserved() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // Leading Go //go: directives attach across blank lines except file/tool directives
+    // (//go:build, //go:debug, //go:generate, file-level cgo linker directives); directives
+    // inside symbol bodies remain preserved.
+    assert_symbol_drift(
+        dir.path(),
+        "go_noinline.go",
+        "package p\n//go:noinline\n\nfunc F() int { return 1 }\n",
+        "package p\nfunc F() int { return 1 }\n",
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_linkname.go",
+        "package p\n//go:linkname F pkg.old\n\nfunc F() int { return 1 }\n",
+        "package p\n//go:linkname F pkg.new\n\nfunc F() int { return 1 }\n",
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_generate.go",
+        "package p\nfunc F() int { return 1 }\n",
+        "package p\n//go:generate go run gen.go\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_cgo.go",
+        "package p\n//go:cgo_import_dynamic libc_open open \"libc.so\"\nfunc F() int { return 1 }\n",
+        "package p\n//go:cgo_import_dynamic libc_open open2 \"libc.so\"\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    // Fail-safe boundary check: unknown/custom/non-denylisted directives attach and invalidate,
+    // while exact file/tool directives do not attach.
+    assert_symbol_drift(
+        dir.path(),
+        "go_denylist_boundary.go",
+        "package p\n//go:generatefoo\nfunc F() int { return 1 }\n",
+        "package p\n//go:generatebar\nfunc F() int { return 1 }\n",
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_debug.go",
+        "package p\n//go:debug httpmuxgo121=0\nfunc F() int { return 1 }\n",
+        "package p\n//go:debug httpmuxgo121=1\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_body_dir.go",
+        "package p\nfunc F() int {\n\t//go:generate a\n\treturn 1\n}\n",
+        "package p\nfunc F() int {\n\t//go:generate b\n\treturn 1\n}\n",
+        "F",
+        false,
+    )?;
+    assert_eq!(
+        normalize_symbol_body(SymbolLang::Go, "func F() {\n\t//go:generate a\n}"),
+        "func F() {\n//go:generate a\n}"
+    );
+    Ok(())
+}
+
+#[test]
+fn go_mixed_directives_and_added_compiler_pragmas() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // Mixed leading directives in both orderings ignore excluded directives.
+    assert_symbol_drift(
+        dir.path(),
+        "go_mix_allow_first.go",
+        "package p\n//go:noinline\n//go:generate go run old.go\nfunc F() int { return 1 }\n",
+        "package p\n//go:noinline\n//go:generate go run new.go\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_mix_excl_first.go",
+        "package p\n//go:generate go run old.go\n//go:noinline\nfunc F() int { return 1 }\n",
+        "package p\n//go:generate go run new.go\n//go:noinline\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    // Fail-safe compiler pragmas, //go:build/debug exclusion, mixed orderings, tab args, CRLF.
+    for (name, directive) in [
+        ("go_nocheckptr.go", "//go:nocheckptr"),
+        ("go_uintptrkeepalive.go", "//go:uintptrkeepalive"),
+        ("go_registerparams.go", "//go:registerparams"),
+        ("go_nointerface.go", "//go:nointerface"),
+        ("go_linknamestd.go", "//go:linknamestd F pkg.f"),
+        ("go_cgo_unsafe_args.go", "//go:cgo_unsafe_args"),
+    ] {
+        assert_symbol_drift(
+            dir.path(),
+            name,
+            &format!("package p\n{directive}\nfunc F() int {{ return 1 }}\n"),
+            "package p\nfunc F() int { return 1 }\n",
+            "F",
+            false,
+        )?;
+    }
+    assert_symbol_drift(
+        dir.path(),
+        "go_mix_debug.go",
+        "package p\n//go:noinline\n//go:debug gctrace=0\nfunc F() int { return 1 }\n",
+        "package p\n//go:noinline\n//go:debug gctrace=1\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_build.go",
+        "package p\n//go:build linux\nfunc F() int { return 1 }\n",
+        "package p\n//go:build darwin\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_tab_crlf.go",
+        "package p\r\n//go:embed\ta.txt\r\n\r\nvar data string\r\n",
+        "package p\r\n//go:embed\tb.txt\r\n\r\nvar data string\r\n",
+        "data",
+        false,
+    )?;
+    // Grouped var (...) block preserves leading declaration directives and ignores file/tool ones.
+    assert_symbol_drift(
+        dir.path(),
+        "go_group_linkname.go",
+        "package p\n//go:linkname F example.com/q.Old\nvar (\n    F int\n)\n",
+        "package p\n//go:linkname F example.com/q.New\nvar (\n    F int\n)\n",
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_group_generate.go",
+        "package p\n//go:generate go run old.go\nvar (\n    F int\n)\n",
+        "package p\n//go:generate go run new.go\nvar (\n    F int\n)\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_group_mixed.go",
+        "package p\n//go:linkname F example.com/q.Old\n//go:generate go run old.go\nvar (\n    F int\n)\n",
+        "package p\n//go:linkname F example.com/q.Old\n//go:generate go run new.go\nvar (\n    F int\n)\n",
+        "F",
+        true,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn go_large_directive_group_scales_linearly_and_isolates_linkname_targets() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut members = String::new();
+    for i in 0..2000 {
+        let _ = writeln!(members, "    V{i} int");
+    }
+    let targeted_before = format!(
+        "package p\n//go:linkname V0 example.com/q.Old\n//go:linkname V1999 example.com/q.Other\nvar (\n{members})\n"
+    );
+    assert!(targeted_before.len() > 20_000);
+    assert_eq!(list_symbols("big_link.go", &targeted_before)?.len(), 2000);
+
+    let link_changed = targeted_before.replace("q.Old", "q.New");
+    assert_symbol_drift(
+        dir.path(),
+        "big_link_v0.go",
+        &targeted_before,
+        &link_changed,
+        "V0",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "big_link_v1.go",
+        &targeted_before,
+        &link_changed,
+        "V1",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "big_link_v1999.go",
+        &targeted_before,
+        &link_changed,
+        "V1999",
+        true,
+    )?;
+    let v1_changed = targeted_before.replace("    V1 int", "    V1 string");
+    assert_symbol_drift(
+        dir.path(),
+        "big_link_v0_iso.go",
+        &targeted_before,
+        &v1_changed,
+        "V0",
+        true,
+    )?;
+
+    let shared_before = format!("package p\n//go:notinheap\nvar (\n{members})\n");
+    let shared_after = format!("package p\n//go:notinheap updated\nvar (\n{members})\n");
+    assert_eq!(list_symbols("big_shared.go", &shared_before)?.len(), 2000);
+    assert_symbol_drift(
+        dir.path(),
+        "big_shared_v0.go",
+        &shared_before,
+        &shared_after,
+        "V0",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "big_shared_v1999.go",
+        &shared_before,
+        &shared_after,
+        "V1999",
+        false,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn go_file_wide_linkname_and_shared_directive_flood() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // File-wide //go:linkname targeting: sibling inside var (, Unicode NBSP, pointer receiver,
+    // and combined group + linkname + member directives.
+    let sib_before =
+        "package p\n//go:linkname A q.A\nvar (\n    //go:linkname B q.Old\n    A int\n    B int\n)\n";
+    let edited_second_link = sib_before.replace("q.Old", "q.New");
+    let edited_first_link = sib_before.replace("q.A", "q.A2");
+    assert_symbol_drift(
+        dir.path(),
+        "sib_b.go",
+        sib_before,
+        &edited_second_link,
+        "B",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "sib_a_ok.go",
+        sib_before,
+        &edited_second_link,
+        "A",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "sib_a.go",
+        sib_before,
+        &edited_first_link,
+        "A",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "sib_b_ok.go",
+        sib_before,
+        &edited_first_link,
+        "B",
+        true,
+    )?;
+
+    let nbsp_before = "package p\n//go:linkname B\u{00A0}q.Old\nvar (\n    A int\n    B int\n)\n";
+    let nbsp_after = nbsp_before.replace("q.Old", "q.New");
+    assert_symbol_drift(
+        dir.path(),
+        "nbsp_b.go",
+        nbsp_before,
+        &nbsp_after,
+        "B",
+        false,
+    )?;
+    assert_symbol_drift(dir.path(), "nbsp_a.go", nbsp_before, &nbsp_after, "A", true)?;
+
+    let recv_before = "package p\ntype Srv struct{}\n//go:linkname (*Srv).Handle q.Old\nfunc (s *Srv) Handle() int { return 1 }\n";
+    assert_symbol_drift(
+        dir.path(),
+        "recv_link.go",
+        recv_before,
+        &recv_before.replace("q.Old", "q.New"),
+        "Srv.Handle",
+        false,
+    )?;
+
+    let combo_before = "package p\n//go:notinheap\n//go:linkname F q.Old\nvar (\n    //go:embed a.txt\n    F string\n)\n";
+    assert_symbol_drift(
+        dir.path(),
+        "combo_shared.go",
+        combo_before,
+        &combo_before.replace("notinheap", "notinheap2"),
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "combo_link.go",
+        combo_before,
+        &combo_before.replace("q.Old", "q.New"),
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "combo_embed.go",
+        combo_before,
+        &combo_before.replace("a.txt", "b.txt"),
+        "F",
+        false,
+    )?;
+
+    // 2,000 shared directives x 2,000 var specs must stay linear (zero ParseLimitExceeded).
+    let mut members = String::new();
+    for i in 0..2000 {
+        let _ = writeln!(members, "    V{i} int");
+    }
+    let shared_flood = format!("package p\n{}var (\n{members})\n", "//go:x\n".repeat(2000));
+    assert_eq!(extract_symbol("flood.go", &shared_flood, "V0")?.name, "V0");
+    assert_eq!(list_symbols("flood.go", &shared_flood)?.len(), 2000);
+    Ok(())
+}
+
+#[test]
+fn go_foreign_linkname_embedded_dedup_and_trailing_linkname_reverify() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // Sibling linkname inside pending_start does not invalidate A when edited.
+    let pending_before =
+        "package p\n//go:noinline\n//go:linkname B q.Old\nfunc A() {}\nvar B int\n";
+    let pending_link_edited = pending_before.replace("q.Old", "q.New");
+    assert_symbol_drift(
+        dir.path(),
+        "pend_a_ok.go",
+        pending_before,
+        &pending_link_edited,
+        "A",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "pend_b_drift.go",
+        pending_before,
+        &pending_link_edited,
+        "B",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "pend_a_noinline.go",
+        pending_before,
+        &pending_before.replace("//go:noinline\n", ""),
+        "A",
+        false,
+    )?;
+
+    // Embedded linkname inside raw_body is not duplicated.
+    let embedded = "package p\n//go:noinline\n//go:linkname F q.Old\nfunc F() {}\n";
+    let emb_sym = extract_symbol("emb.go", embedded, "F")?;
+    assert_eq!(emb_sym.raw_body.matches("//go:linkname F q.Old").count(), 1);
+
+    // iota const block with foreign leading linkname targeting C lets consecutive eligible
+    // members A and B reuse last_hashes while C keeps its distinct normalized_sha256.
+    let iota_src =
+        "package p\n//go:noinline\n//go:linkname C q.Old\nconst (\n    A = iota\n    B\n    C\n)\n";
+    let iota_syms = list_symbols("iota_link.go", iota_src)?;
+    assert_eq!(iota_syms.len(), 3);
+    assert_eq!(
+        iota_syms[0].normalized_sha256, iota_syms[1].normalized_sha256,
+        "iota A and B should share normalized hash when linkname targets only C"
+    );
+    assert_ne!(
+        iota_syms[0].normalized_sha256, iota_syms[2].normalized_sha256,
+        "iota A and C must not share normalized hash when linkname targets C"
+    );
+    Ok(())
+}
+
+#[test]
+fn v020_go_anchor_with_leading_generate_stays_valid_when_file_unchanged() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let before = "package p\n//go:generate go run gen.go\nfunc F() {}\n";
+    let legacy_sha = "217f2662c5c39dfe5b161c04a156e75777278490d90eaeb8e7219e90adb34ccc";
+    let file_hash = sha256_normalized(before);
+    let file_path = dir.path().join("gen.go");
+    fs::write(&file_path, before)?;
+
+    let valid_note = build_sample_note(
+        SourceKind::Code,
+        "gen.go",
+        &file_hash,
+        Vec::new(),
+        Some(SymbolRef {
+            name: "F".to_owned(),
+            sha256: legacy_sha.to_owned(),
+            normalized_sha256: legacy_sha.to_owned(),
+        }),
+        Label::Why,
+    )?;
+    assert_eq!(check_at(dir.path(), &valid_note)?, Verdict::Valid);
+
+    // Tampered hashes (both, raw-only, or normalized-only) on an unchanged file fail closed.
+    let zero = "0".repeat(64);
+    for (raw, norm) in [
+        (zero.as_str(), zero.as_str()),
+        (zero.as_str(), legacy_sha),
+        (legacy_sha, zero.as_str()),
+    ] {
+        let tampered_note = build_sample_note(
+            SourceKind::Code,
+            "gen.go",
+            &file_hash,
+            Vec::new(),
+            Some(SymbolRef {
+                name: "F".to_owned(),
+                sha256: raw.to_owned(),
+                normalized_sha256: norm.to_owned(),
+            }),
+            Label::Why,
+        )?;
+        assert!(
+            matches!(
+                check_at(dir.path(), &tampered_note)?,
+                Verdict::PointersOnly { .. }
+            ),
+            "expected PointersOnly for raw={raw} norm={norm}"
+        );
+    }
+
+    // An unrelated edit changes file_sha256 so the legacy fallback does not trigger.
+    fs::write(&file_path, format!("{before}\nfunc Other() {{}}\n"))?;
+    assert!(matches!(
+        check_at(dir.path(), &valid_note)?,
+        Verdict::PointersOnly { .. }
+    ));
+
+    // Editing the function invalidates the v0.2.0 anchor.
+    fs::write(
+        &file_path,
+        "package p\n//go:generate go run gen.go\nfunc F() { _ = 1 }\n",
+    )?;
+    assert!(matches!(
+        check_at(dir.path(), &valid_note)?,
+        Verdict::PointersOnly { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn go_trailing_linkname_reverify_visibility() -> TestResult {
+    // Nearby and distant trailing //go:linkname directives stay visible via reverify.
+    let repo = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    init_git_repo(repo.path())?;
+    let go_file = repo.path().join("src/f.go");
+    fs::create_dir_all(repo.path().join("src"))?;
+    run_ok(&["init"], data.path(), repo.path())?;
+
+    let near_before = "package p\nfunc F() int { return 1 }\n//go:linkname F q.Old\n";
+    let near_after = near_before.replace("q.Old", "q.New");
+    fs::write(&go_file, near_before)?;
+    let near_id = extract_saved_id(&run_ok(
+        &[
+            "keep",
+            "--label",
+            "why",
+            "--source",
+            "code:src/f.go",
+            "--symbol",
+            "F",
+            "--body",
+            "nearby trailing linkname",
+            "--today",
+            "2026-12-30",
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+    fs::write(&go_file, near_after)?;
+    let near_rev: serde_json::Value = serde_json::from_str(&run_ok(
+        &[
+            "reverify",
+            "--format",
+            "json",
+            "--today",
+            "2026-12-30",
+            &near_id,
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+    assert_eq!(near_rev["command_ready"], true, "near_rev={near_rev}");
+    assert!(
+        near_rev["sources"][0]["current_snippet"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("//go:linkname F q.New"),
+        "near_rev={near_rev}"
+    );
+
+    let gap = "\n".repeat(26);
+    let far_before =
+        format!("package p\nfunc F() int {{ return 1 }}{gap}\n//go:linkname F q.Old\n");
+    let far_after = far_before.replace("q.Old", "q.New");
+    fs::write(&go_file, &far_before)?;
+    let far_id = extract_saved_id(&run_ok(
+        &[
+            "keep",
+            "--label",
+            "why",
+            "--source",
+            "code:src/f.go",
+            "--symbol",
+            "F",
+            "--body",
+            "distant trailing linkname",
+            "--today",
+            "2026-12-30",
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+    fs::write(&go_file, &far_after)?;
+    let far_rev: serde_json::Value = serde_json::from_str(&run_ok(
+        &[
+            "reverify",
+            "--format",
+            "json",
+            "--today",
+            "2026-12-30",
+            &far_id,
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+    assert_eq!(far_rev["command_ready"], true, "far_rev={far_rev}");
+    assert_eq!(
+        far_rev["sources"][0]["snippet_notice"],
+        "showing first 20 lines of symbol (lines 2-29); inspect full symbol if the edit is below line 21"
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_macro_rules_bodies_are_skipped_without_leaking_attrs_or_swallowing_items() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let src = r"#[macro_export]
+macro_rules! make_impl {
+    ($($desc:tt)+) => {
+        impl <$($desc)+ {
+            fn inside_macro() {}
+        }
+    };
+}
+macro_rules! paren_m ( () => { fn hidden_paren() {} } );
+macro_rules! bracket_m [ () => { fn hidden_bracket() {} } ];
+macro_rules! { fn hidden_anon() {} }
+pub fn after_macro() -> u32 { 7 }
+";
+    let after = extract_symbol("m.rs", src, "after_macro")?;
+    assert_eq!(after.qualified_name, "after_macro");
+    assert_eq!(after.raw_body, "pub fn after_macro() -> u32 { 7 }");
+    assert!(!after.raw_body.contains("macro_export"));
+    for hidden in [
+        "inside_macro",
+        "hidden_paren",
+        "hidden_bracket",
+        "hidden_anon",
+    ] {
+        assert!(matches!(
+            extract_symbol("m.rs", src, hidden),
+            Err(SymbolError::NotFound(_))
+        ));
+    }
+    let edited = src.replace("inside_macro()", "changed_macro()");
+    assert_symbol_drift(
+        dir.path(),
+        "macro_drift.rs",
+        src,
+        &edited,
+        "after_macro",
+        true,
+    )?;
+    for edge in [
+        "macro_rules!",
+        "macro_rules! name_only",
+        "macro_rules! unclosed {",
+        "mod inner { macro_rules! }",
+    ] {
+        assert!(matches!(
+            extract_symbol("edge.rs", edge, "after_macro"),
+            Err(SymbolError::NotFound(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_macro_rules_unicode_raw_and_nested_scopes() -> TestResult {
+    // Unicode and raw macro names skip cleanly without leaking ghosts or swallowing items.
+    for (file, src) in [
+        (
+            "uni.rs",
+            "macro_rules! café { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw.rs",
+            "macro_rules! r#match { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw_uni.rs",
+            "macro_rules! r#café { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw_uni_start.rs",
+            "macro_rules! r#α { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "mid_dot.rs",
+            "macro_rules! a·b { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "combining.rs",
+            "macro_rules! e\u{0301} { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw_mid_dot.rs",
+            "macro_rules! r#a·b { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw_combining.rs",
+            "macro_rules! r#e\u{0301} { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "pat_ws_ls.rs",
+            "macro_rules! m\u{2028}{ () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "pat_ws_lrm.rs",
+            "macro_rules!\u{200E} m { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        ("malformed.rs", "macro_rules! fn after() {}\n"),
+    ] {
+        assert_eq!(
+            extract_symbol(file, src, "after")?.qualified_name,
+            "after",
+            "file={file}"
+        );
+        assert!(
+            matches!(
+                extract_symbol(file, src, "ghost"),
+                Err(SymbolError::NotFound(_))
+            ),
+            "file={file}"
+        );
+    }
+
+    // Nested mod/impl macro_rules!, leading doc comment, and ordinary macro_rules identifiers.
+    let nested = "/// macro doc\nmacro_rules! top { () => { fn ghost() {} }; }\nmod m {\n    macro_rules! in_mod { () => { fn ghost_mod() {} }; }\n    pub struct S;\n    impl S {\n        macro_rules! in_impl { () => { fn ghost_impl() {} }; }\n        pub fn method(&self) -> u32 { 1 }\n    }\n}\npub fn macro_rules() -> u32 {\n    let macro_rules = 1;\n    macro_rules\n}\n";
+    let mr_sym = extract_symbol("nested.rs", nested, "macro_rules")?;
+    assert_eq!(mr_sym.qualified_name, "macro_rules");
+    assert!(!mr_sym.raw_body.contains("macro doc"));
+    assert_eq!(
+        extract_symbol("nested.rs", nested, "m::S::method")?.qualified_name,
+        "m::S::method"
+    );
+    for hidden in ["ghost", "ghost_mod", "ghost_impl"] {
+        assert!(matches!(
+            extract_symbol("nested.rs", nested, hidden),
+            Err(SymbolError::NotFound(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn reverify_long_symbol_emits_truncation_notice_and_preserves_secret_priority() -> TestResult {
+    let repo = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    init_git_repo(repo.path())?;
+    let lib_rs = repo.path().join("src/lib.rs");
+    fs::create_dir_all(repo.path().join("src"))?;
+
+    let mut body_lines = Vec::new();
+    for i in 0..26 {
+        body_lines.push(format!("    let _v{i} = {i};"));
+    }
+    let render_file = |last_line: &str| {
+        format!(
+            "pub fn pad_a() {{}}\npub fn pad_b() {{}}\npub fn long_fn() -> i32 {{\n{}\n{last_line}\n}}\n",
+            body_lines.join("\n")
+        )
+    };
+    fs::write(&lib_rs, render_file("    0"))?;
+    run_ok(&["init"], data.path(), repo.path())?;
+    let id = extract_saved_id(&run_ok(
+        &[
+            "keep",
+            "--label",
+            "why",
+            "--source",
+            "code:src/lib.rs",
+            "--symbol",
+            "long_fn",
+            "--body",
+            "long function returns 0",
+            "--today",
+            "2026-12-30",
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+
+    // Edit below line 22 (the 20th line of long_fn on lines 3-31).
+    fs::write(&lib_rs, render_file("    1"))?;
+    let rev_json: serde_json::Value = serde_json::from_str(&run_ok(
+        &["reverify", "--format", "json", "--today", "2026-12-30", &id],
+        data.path(),
+        repo.path(),
+    )?)?;
+    assert_eq!(rev_json["command_ready"], true, "rev={rev_json}");
+    assert_eq!(rev_json["sources"][0]["current_snippet"]["start_line"], 3);
+    assert_eq!(rev_json["sources"][0]["current_snippet"]["end_line"], 22);
+    let expected_notice =
+        "showing first 20 lines of symbol (lines 3-31); inspect full symbol if the edit is below line 22";
+    assert_eq!(rev_json["sources"][0]["snippet_notice"], expected_notice);
+    let plain = run_ok(
+        &["reverify", "--today", "2026-12-30", &id],
+        data.path(),
+        repo.path(),
+    )?;
+    assert!(
+        plain.contains(&format!("Snippet notice: {expected_notice}")),
+        "plain={plain}"
+    );
+
+    // Secret below the 20-line window keeps the secret notice and hides the snippet.
+    let secret = ["gh", "p_", "a1b2c3d4e5f6g7h8i9j0k1l2"].concat();
+    let secret_line = format!("    let _tok = \"{secret}\"; 1");
+    fs::write(&lib_rs, render_file(&secret_line))?;
+    let out = run_cli(
+        &["reverify", "--format", "json", "--today", "2026-12-30", &id],
+        data.path(),
+        repo.path(),
+    )?;
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout)?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(!stdout.contains(&secret) && !stderr.contains(&secret));
+    let secret_json: serde_json::Value = serde_json::from_str(&stdout)?;
+    assert_eq!(secret_json["command_ready"], false, "secret={secret_json}");
+    assert!(secret_json["sources"][0]["current_snippet"].is_null());
+    let notice = secret_json["sources"][0]["snippet_notice"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(notice.contains("secret detected"), "notice={notice}");
+    assert!(
+        !notice.contains("showing first 20 lines"),
+        "notice={notice}"
+    );
+    Ok(())
+}
+
+fn keep_and_reverify_symbol(
+    data: &Path,
+    repo: &Path,
+    file: &Path,
+    symbol: &str,
+    before: &str,
+    after: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    fs::write(file, before)?;
+    let id = extract_saved_id(&run_ok(
+        &[
+            "keep",
+            "--label",
+            "why",
+            "--source",
+            "code:src/lib.rs",
+            "--symbol",
+            symbol,
+            "--body",
+            "byte-cap truncation check",
+            "--today",
+            "2026-12-30",
+        ],
+        data,
+        repo,
+    )?)?;
+    fs::write(file, after)?;
+    Ok(serde_json::from_str(&run_ok(
+        &["reverify", "--format", "json", "--today", "2026-12-30", &id],
+        data,
+        repo,
+    )?)?)
+}
+
+#[test]
+fn reverify_byte_capped_symbol_snippets_emit_accurate_truncation_notices() -> TestResult {
+    let repo = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    init_git_repo(repo.path())?;
+    let lib_rs = repo.path().join("src/lib.rs");
+    fs::create_dir_all(repo.path().join("src"))?;
+    run_ok(&["init"], data.path(), repo.path())?;
+
+    // Case A: 15-line symbol exceeding 1,600 bytes stops cleanly on a line boundary.
+    let wide = "x".repeat(140);
+    let render_15 = |ret: &str| {
+        let mut lines = vec!["pub fn wide_15() -> i32 {".to_owned()];
+        for i in 0..12 {
+            lines.push(format!("    let _w{i} = \"{wide}\";"));
+        }
+        lines.push(format!("    {ret}\n}}"));
+        format!("{}\n", lines.join("\n"))
+    };
+    let rev_15 = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "wide_15",
+        &render_15("0"),
+        &render_15("1"),
+    )?;
+    assert_eq!(rev_15["command_ready"], true, "rev_15={rev_15}");
+    assert_eq!(rev_15["sources"][0]["current_snippet"]["end_line"], 10);
+    assert_eq!(
+        rev_15["sources"][0]["snippet_notice"]
+            .as_str()
+            .unwrap_or_default(),
+        "showing first 10 lines of symbol (lines 1-15; byte cap 1600 bytes); inspect full symbol if the edit is below line 10"
+    );
+
+    // Case B: >20-line symbol whose first line alone exceeds 1,600 bytes reports partial-line truncation.
+    let huge_first = "y".repeat(1700);
+    let render_huge_line = |ret: &str| {
+        let mut lines = vec![format!("pub fn huge_first() -> i32 {{ // {huge_first}")];
+        for i in 0..21 {
+            lines.push(format!("    let _h{i} = {i};"));
+        }
+        lines.push(format!("    {ret}\n}}"));
+        format!("{}\n", lines.join("\n"))
+    };
+    let rev_huge = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "huge_first",
+        &render_huge_line("0"),
+        &render_huge_line("1"),
+    )?;
+    assert_eq!(rev_huge["command_ready"], true, "rev_huge={rev_huge}");
+    let notice_huge = rev_huge["sources"][0]["snippet_notice"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(
+        notice_huge,
+        "showing truncated prefix of line 1 (byte cap 1600 bytes) of symbol (lines 1-24); inspect full symbol for remaining text"
+    );
+    assert!(
+        !notice_huge.contains("first 1 line"),
+        "notice={notice_huge}"
+    );
+    Ok(())
+}
+
+#[test]
+fn reverify_byte_cap_exact_single_line_and_utf8_boundaries() -> TestResult {
+    let repo = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    init_git_repo(repo.path())?;
+    let lib_rs = repo.path().join("src/lib.rs");
+    fs::create_dir_all(repo.path().join("src"))?;
+    run_ok(&["init"], data.path(), repo.path())?;
+
+    // Exact 1,600-byte single-line symbol emits no truncation notice.
+    let exact_prefix = "pub fn exact_1600() -> i32 { 0 } // ";
+    let exact_pad = "z".repeat(1600 - exact_prefix.len());
+    let exact_before = format!("{exact_prefix}{exact_pad}\n");
+    let exact_after = exact_before.replace("0 }", "1 }");
+    assert_eq!(exact_before.trim_end().len(), 1600);
+    let rev_exact = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "exact_1600",
+        &exact_before,
+        &exact_after,
+    )?;
+    assert_eq!(rev_exact["command_ready"], true, "rev_exact={rev_exact}");
+    assert_eq!(
+        rev_exact["sources"][0]["current_snippet"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .len(),
+        1600
+    );
+    assert!(
+        rev_exact["sources"][0]["snippet_notice"].is_null(),
+        "rev_exact={rev_exact}"
+    );
+
+    // Single-line >1,600-byte symbol omits "(lines ...)" from the prefix notice.
+    let one_before = format!(
+        "pub fn one_line_long() -> i32 {{ 0 }} // {}\n",
+        "w".repeat(1620)
+    );
+    let one_after = one_before.replace("0 }", "1 }");
+    let rev_one = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "one_line_long",
+        &one_before,
+        &one_after,
+    )?;
+    assert_eq!(rev_one["command_ready"], true, "rev_one={rev_one}");
+    assert_eq!(
+        rev_one["sources"][0]["current_snippet"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .len(),
+        1600
+    );
+    assert_eq!(
+        rev_one["sources"][0]["snippet_notice"],
+        "showing truncated prefix of line 1 (byte cap 1600 bytes) of symbol; inspect full symbol for remaining text"
+    );
+
+    // Multibyte UTF-8 line >1,600 bytes (odd prefix places byte 1,600 mid-codepoint).
+    let utf8_before = format!("pub fn utf8_long() -> i32 {{ 0 }} // {}\n", "é".repeat(820));
+    let utf8_after = utf8_before.replace("0 }", "1 }");
+    let rev_utf8 = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "utf8_long",
+        &utf8_before,
+        &utf8_after,
+    )?;
+    assert_eq!(rev_utf8["command_ready"], true, "rev_utf8={rev_utf8}");
+    let utf8_text = rev_utf8["sources"][0]["current_snippet"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(utf8_text.len(), 1599);
+    assert!(utf8_text.ends_with('é'));
+    assert_eq!(
+        rev_utf8["sources"][0]["snippet_notice"],
+        "showing truncated prefix of line 1 (byte cap 1600 bytes) of symbol; inspect full symbol for remaining text"
+    );
+    Ok(())
+}
+
+#[test]
 fn exact_matching_script_warning_and_sha256_fast_path() -> TestResult {
     let exact_src = "pub fn f() {}\npub struct Unrelated;\nimpl Unrelated { pub fn f() {} }\n";
     assert!(matches!(
