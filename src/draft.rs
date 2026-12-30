@@ -13,12 +13,13 @@ use crate::hook_input::{parse_hook_json, read_bounded, HookInputError};
 use crate::note::{
     is_safe_repo_relative_path, validate_keep_inputs, validate_quotes_for_source, CalendarDate,
     Evidence, Label, Note, NoteError, NoteHeader, NoteId, PinKind, PinTarget, Sharing, Source,
-    SourceKind, Status, MAX_NOTE_BYTES,
+    SourceKind, Status, SymbolRef, MAX_NOTE_BYTES,
 };
 use crate::sanitize::sanitize_single_line_capped;
 use crate::secrets::{format_findings_summary, scan_note, scan_text, Finding};
 use crate::section::{is_valid_sha256_hex, normalize_line_endings, sha256_hex};
 use crate::store::{write_atomic_private, NoteStore, ProjectLock, StoreError};
+use crate::symbol::{extract_symbol, extract_symbol_exact, SymbolError};
 use crate::truth_check::{
     check_note, resolve_repo_file_checked, Audience, CheckOptions, Verdict, MAX_SOURCE_BYTES,
 };
@@ -526,16 +527,18 @@ pub fn stage_draft(
 
     let grounding = match staged.proposal_kind {
         ProposalKind::NewNote => {
-            let note = build_note_from_spec(repo_root, &staged.note, today)?;
+            let note = build_note_from_spec(repo_root, &staged.note, &staged.anchor, today, false)?;
             scan_constructed_note_fail_closed(&note)?;
             ensure_unused_destination(store, extra_dirs, &note.header.id)?;
+            sync_staged_symbol_anchor(&mut staged.anchor, &note);
             verify_note_valid(&note, repo_root, today, false)?
         }
         ProposalKind::RefreshNote => {
-            let note = build_note_from_spec(repo_root, &staged.note, today)?;
+            let note = build_note_from_spec(repo_root, &staged.note, &staged.anchor, today, false)?;
             scan_constructed_note_fail_closed(&note)?;
             let target_id = resolve_target_note_id(&staged.note)?;
             verify_refresh_target(store, extra_dirs, &target_id, &note.header.id)?;
+            sync_staged_symbol_anchor(&mut staged.anchor, &note);
             verify_note_valid(&note, repo_root, today, false)?
         }
         ProposalKind::RetireNote => {
@@ -789,7 +792,7 @@ fn prepare_approve_plan(
 ) -> Result<ApprovePlan, DraftError> {
     match draft.proposal_kind {
         ProposalKind::NewNote => {
-            let note = build_note_from_spec(repo_root, &draft.note, today)?;
+            let note = build_note_from_spec(repo_root, &draft.note, &draft.anchor, today, true)?;
             scan_constructed_note_fail_closed(&note)?;
             let grounding = verify_note_valid(&note, repo_root, today, true)?;
             verify_source_hash_matches_staged(draft, &grounding)?;
@@ -802,7 +805,7 @@ fn prepare_approve_plan(
             })
         }
         ProposalKind::RefreshNote => {
-            let note = build_note_from_spec(repo_root, &draft.note, today)?;
+            let note = build_note_from_spec(repo_root, &draft.note, &draft.anchor, today, true)?;
             scan_constructed_note_fail_closed(&note)?;
             let grounding = verify_note_valid(&note, repo_root, today, true)?;
             verify_source_hash_matches_staged(draft, &grounding)?;
@@ -978,6 +981,11 @@ fn validate_envelope_static(env: &ProposalEnvelope) -> Result<(), DraftError> {
         validate_single_line_field(symbol, "anchor.symbol")?;
     }
     if let Some(hash) = &env.anchor.symbol_hash_normalized {
+        if env.anchor.symbol.is_none() {
+            return Err(DraftError::Validation(
+                "anchor.symbol_hash_normalized requires anchor.symbol".to_owned(),
+            ));
+        }
         if !is_valid_sha256_hex(hash) {
             return Err(DraftError::Validation(
                 "anchor.symbol_hash_normalized must be 64 lowercase hex characters".to_owned(),
@@ -1042,6 +1050,11 @@ fn validate_note_spec_static(
     }
 
     let (src_kind, src_loc) = parse_source_spec(&spec.source)?;
+    if anchor.symbol.is_some() && !matches!(src_kind, SourceKind::Code | SourceKind::Script) {
+        return Err(DraftError::Validation(
+            "anchor.symbol is only valid for local code or script sources (.rs and .go only in M1); use quote anchoring for other sources".to_owned(),
+        ));
+    }
     if matches!(src_kind, SourceKind::Code | SourceKind::Script) {
         if !is_safe_repo_relative_path(&src_loc) {
             return Err(DraftError::UnsafePath(safe_error_text(&src_loc)));
@@ -1161,10 +1174,73 @@ fn scan_envelope_fail_closed(env: &ProposalEnvelope) -> Result<(), DraftError> {
     Ok(())
 }
 
+fn sync_staged_symbol_anchor(anchor: &mut DraftAnchor, note: &Note) {
+    if let Some(sym) = note.header.sources.first().and_then(|s| s.symbol.as_ref()) {
+        anchor.symbol = Some(sym.name.clone());
+        anchor.symbol_hash_normalized = Some(sym.normalized_sha256.clone());
+    }
+}
+
+fn resolve_note_symbol(
+    src_loc: &str,
+    normalized: &str,
+    anchor: &DraftAnchor,
+    is_approve: bool,
+) -> Result<Option<SymbolRef>, DraftError> {
+    let Some(sym_query) = anchor.symbol.as_deref() else {
+        return Ok(None);
+    };
+    let extracted = if is_approve {
+        extract_symbol_exact(src_loc, normalized, sym_query).map_err(|err| {
+            DraftError::DriftDetected(safe_error_text(&format!("symbol anchor failed: {err}")))
+        })?
+    } else {
+        extract_symbol(src_loc, normalized, sym_query).map_err(|err| match err {
+            SymbolError::UnsupportedLanguage(_) => DraftError::Validation(format!(
+                "anchor.symbol only supports .rs and .go sources in M1; use quote/lines anchoring for other languages ({})",
+                safe_error_text(src_loc)
+            )),
+            other => DraftError::GroundingFailed(safe_error_text(&other.to_string())),
+        })?
+    };
+
+    if is_approve {
+        let expected = anchor
+            .symbol_hash_normalized
+            .as_deref()
+            .filter(|h| is_valid_sha256_hex(h))
+            .ok_or_else(|| {
+                DraftError::DriftDetected(
+                    "missing or invalid staged anchor.symbol_hash_normalized; re-stage draft before approving"
+                        .to_owned(),
+                )
+            })?;
+        if extracted.normalized_sha256 != expected {
+            return Err(DraftError::DriftDetected(
+                "symbol normalized hash changed since draft was staged".to_owned(),
+            ));
+        }
+    } else if let Some(supplied) = anchor.symbol_hash_normalized.as_deref() {
+        if extracted.normalized_sha256 != supplied {
+            return Err(DraftError::GroundingFailed(
+                "anchor.symbol_hash_normalized does not match live symbol".to_owned(),
+            ));
+        }
+    }
+
+    Ok(Some(SymbolRef {
+        name: extracted.qualified_name,
+        sha256: extracted.sha256,
+        normalized_sha256: extracted.normalized_sha256,
+    }))
+}
+
 fn build_note_from_spec(
     repo_root: &Path,
     spec: &DraftNoteSpec,
+    anchor: &DraftAnchor,
     today: CalendarDate,
+    is_approve: bool,
 ) -> Result<Note, DraftError> {
     let id = parse_note_id_redacted("note.id", &spec.id)?;
     let (src_kind, src_loc) = parse_source_spec(&spec.source)?;
@@ -1177,17 +1253,18 @@ fn build_note_from_spec(
         .to_owned();
     let quotes = vec![quote];
 
-    let file_sha256 = match src_kind {
+    let (file_sha256, symbol) = match src_kind {
         SourceKind::Code | SourceKind::Script => {
             let resolved = resolve_repo_file_checked(repo_root, &src_loc)
                 .map_err(|msg| DraftError::GroundingFailed(safe_error_text(&msg)))?;
             let text = read_source_bounded_utf8(&resolved)?;
             let normalized = normalize_line_endings(&text);
             let hash = sha256_hex(normalized.as_bytes());
+            let sym = resolve_note_symbol(&src_loc, &normalized, anchor, is_approve)?;
             let _ = validate_quotes_for_source(&src_loc, &normalized, None, &quotes)?;
-            Some(hash)
+            (Some(hash), sym)
         }
-        SourceKind::External | SourceKind::Command => None,
+        SourceKind::External | SourceKind::Command => (None, None),
     };
 
     let trigger_phrases = spec
@@ -1226,7 +1303,7 @@ fn build_note_from_spec(
                 quotes,
                 section: None,
                 command_claim: None,
-                symbol: None,
+                symbol,
             }],
         },
         body: clean_body,

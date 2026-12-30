@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) mod draft;
 pub(crate) mod guard;
 pub(crate) mod hooks_cmd;
+pub(crate) mod inbox;
 pub(crate) mod init_keep;
 pub(crate) mod query;
 pub(crate) mod status_open;

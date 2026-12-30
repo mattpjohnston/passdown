@@ -84,7 +84,7 @@ fn print_draft_subcommand_help(sub: &str) -> CliResult<()> {
     write_stdout(text)
 }
 
-fn draft_err(err: &DraftError) -> CliError {
+pub(super) fn draft_err(err: &DraftError) -> CliError {
     match err {
         DraftError::Io(_)
         | DraftError::Store(
@@ -101,7 +101,7 @@ fn unknown_draft_arg_err(subcmd: &str, arg: &str) -> CliError {
     ))
 }
 
-fn parse_draft_format(raw: &str, cmd_name: &str) -> CliResult<StatusFormat> {
+pub(super) fn parse_draft_format(raw: &str, cmd_name: &str) -> CliResult<StatusFormat> {
     match raw {
         "plain" => Ok(StatusFormat::Plain),
         "json" => Ok(StatusFormat::Json),
@@ -112,7 +112,7 @@ fn parse_draft_format(raw: &str, cmd_name: &str) -> CliResult<StatusFormat> {
     }
 }
 
-fn take_draft_arg<'a>(
+pub(super) fn take_draft_arg<'a>(
     args: &'a [String],
     index: &mut usize,
     inline: Option<&'a str>,
@@ -135,7 +135,7 @@ fn take_draft_arg<'a>(
     Ok(val)
 }
 
-fn parse_draft_date(raw: &str) -> CliResult<CalendarDate> {
+pub(super) fn parse_draft_date(raw: &str) -> CliResult<CalendarDate> {
     raw.parse().map_err(|_| {
         usage_err(format!(
             "invalid date {:?}; expected YYYY-MM-DD",
@@ -420,7 +420,7 @@ fn parse_draft_list_args(args: &[String]) -> CliResult<Parsed<DraftListArgs>> {
     Ok(Parsed::Value(parsed))
 }
 
-fn parse_status_filter(raw: &str) -> CliResult<Option<DraftStatus>> {
+pub(super) fn parse_status_filter(raw: &str) -> CliResult<Option<DraftStatus>> {
     match raw {
         "pending" => Ok(Some(DraftStatus::Pending)),
         "approved" => Ok(Some(DraftStatus::Approved)),
@@ -464,30 +464,7 @@ fn run_draft_show(args: &[String]) -> CliResult<()> {
     }
 }
 
-fn run_draft_approve(args: &[String]) -> CliResult<()> {
-    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft approve", true)? else {
-        return write_stdout(DRAFT_USAGE_APPROVE);
-    };
-    let raw_id = parsed
-        .draft_id
-        .as_deref()
-        .ok_or_else(|| usage_err(DRAFT_USAGE_APPROVE.trim()))?;
-    let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
-    let today = match parsed.today {
-        Some(date) => date,
-        None => current_utc_date()?,
-    };
-    let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
-    let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
-    let store = NoteStore::new(paths.notes_dir, paths.state_dir);
-
-    let outcome: ApproveOutcome =
-        approve_draft(&repo.worktree_root, &store, &extra_dirs, raw_id, today)
-            .map_err(|e| draft_err(&e))?;
-
+pub(super) fn log_approved_draft_event(event_log: &EventLog, outcome: &ApproveOutcome) {
     let (ev_kind, msg) = match outcome.action {
         ApproveAction::Saved => (
             EventKind::Saved,
@@ -515,7 +492,7 @@ fn run_draft_approve(args: &[String]) -> CliResult<()> {
         ),
     };
     log_event_best_effort(
-        &event_log,
+        event_log,
         EventEntry::new(
             current_unix_secs(),
             ev_kind,
@@ -525,6 +502,33 @@ fn run_draft_approve(args: &[String]) -> CliResult<()> {
             msg,
         ),
     );
+}
+
+fn run_draft_approve(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft approve", true)? else {
+        return write_stdout(DRAFT_USAGE_APPROVE);
+    };
+    let raw_id = parsed
+        .draft_id
+        .as_deref()
+        .ok_or_else(|| usage_err(DRAFT_USAGE_APPROVE.trim()))?;
+    let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
+    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
+    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
+    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let today = match parsed.today {
+        Some(date) => date,
+        None => current_utc_date()?,
+    };
+    let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
+    let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
+    let store = NoteStore::new(paths.notes_dir, paths.state_dir);
+
+    let outcome: ApproveOutcome =
+        approve_draft(&repo.worktree_root, &store, &extra_dirs, raw_id, today)
+            .map_err(|e| draft_err(&e))?;
+
+    log_approved_draft_event(&event_log, &outcome);
 
     match parsed.format {
         StatusFormat::Json => {
@@ -655,7 +659,7 @@ fn set_positional_draft_id(slot: &mut Option<String>, raw: &str, cmd_name: &str)
     Ok(())
 }
 
-fn safe_line(raw: &str, max_chars: usize) -> String {
+pub(super) fn safe_line(raw: &str, max_chars: usize) -> String {
     escape_wrapper_tags(&sanitize_single_line_capped(raw, max_chars))
 }
 
@@ -757,7 +761,7 @@ fn render_draft_plain(draft: &ProposalEnvelope) -> String {
     out
 }
 
-fn write_json_line<T: serde::Serialize>(value: &T) -> CliResult<()> {
+pub(super) fn write_json_line<T: serde::Serialize>(value: &T) -> CliResult<()> {
     let text = serde_json::to_string(value)
         .map_err(|err| (ExitCode::from(1), format!("json error: {err}")))?;
     write_stdout(&format!("{text}\n"))
