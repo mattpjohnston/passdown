@@ -705,17 +705,32 @@ fn populate_local_source_analysis(
         section_scope,
         &source.quotes,
     );
-    let (win_start, win_end, scan_end) = match (quote_match, sym_changed, sym_window) {
-        (_, true, Some(win)) | (QuoteMatch::None, _, Some(win)) => win,
-        _ => raw_window,
-    };
+    let (used_sym_window, (win_start, win_end, scan_end)) =
+        match (quote_match, sym_changed, sym_window) {
+            (_, true, Some(win)) | (QuoteMatch::None, _, Some(win)) => (true, win),
+            _ => (false, raw_window),
+        };
     analysis.quote_match = quote_match;
     analysis.snippet_range = Some((win_start, win_end));
 
     let (snippet, notice, has_secret) =
         build_snippet_from_range(&lines, win_start, win_end, scan_end);
     analysis.detail.current_snippet = snippet;
-    analysis.detail.snippet_notice = notice;
+    analysis.detail.snippet_notice = if has_secret || notice.is_some() {
+        notice
+    } else if used_sym_window && scan_end > win_end {
+        let shown_end = analysis
+            .detail
+            .current_snippet
+            .as_ref()
+            .map_or(win_end, |s| s.end_line);
+        let shown_lines = shown_end.saturating_sub(win_start).saturating_add(1);
+        Some(format!(
+            "showing first {shown_lines} lines of symbol (lines {win_start}-{scan_end}); inspect full symbol if the edit is below line {shown_end}"
+        ))
+    } else {
+        None
+    };
     if has_secret {
         analysis.local_status = LocalSourceStatus::SecretSnippet;
     }

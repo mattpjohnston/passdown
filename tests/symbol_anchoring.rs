@@ -565,6 +565,208 @@ fn go_directives_and_asi_preserved_while_ordinary_comments_ignored() -> TestResu
 }
 
 #[test]
+fn go_declaration_directives_are_narrowed_while_body_directives_stay_preserved() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // Declaration-bound directives attach across blank lines; tool/file directives and
+    // prefix collisions do not attach, while directives inside bodies remain preserved.
+    assert_symbol_drift(
+        dir.path(),
+        "go_noinline.go",
+        "package p\n//go:noinline\n\nfunc F() int { return 1 }\n",
+        "package p\nfunc F() int { return 1 }\n",
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_linkname.go",
+        "package p\n//go:linkname F pkg.old\n\nfunc F() int { return 1 }\n",
+        "package p\n//go:linkname F pkg.new\n\nfunc F() int { return 1 }\n",
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_generate.go",
+        "package p\nfunc F() int { return 1 }\n",
+        "package p\n//go:generate go run gen.go\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_cgo.go",
+        "package p\n//go:cgo_import_dynamic libc_open open \"libc.so\"\nfunc F() int { return 1 }\n",
+        "package p\n//go:cgo_import_dynamic libc_open open2 \"libc.so\"\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_prefix.go",
+        "package p\n//go:noinlinefoo\n//go:embedded a.txt\nfunc F() int { return 1 }\n",
+        "package p\n//go:noinlinebar\n//go:embedded b.txt\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_body_dir.go",
+        "package p\nfunc F() int {\n\t//go:generate a\n\treturn 1\n}\n",
+        "package p\nfunc F() int {\n\t//go:generate b\n\treturn 1\n}\n",
+        "F",
+        false,
+    )?;
+    assert_eq!(
+        normalize_symbol_body(SymbolLang::Go, "func F() {\n\t//go:generate a\n}"),
+        "func F() {\n//go:generate a\n}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_macro_rules_bodies_are_skipped_without_leaking_attrs_or_swallowing_items() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let src = r"#[macro_export]
+macro_rules! make_impl {
+    ($($desc:tt)+) => {
+        impl <$($desc)+ {
+            fn inside_macro() {}
+        }
+    };
+}
+macro_rules! paren_m ( () => { fn hidden_paren() {} } );
+macro_rules! bracket_m [ () => { fn hidden_bracket() {} } ];
+macro_rules! { fn hidden_anon() {} }
+pub fn after_macro() -> u32 { 7 }
+";
+    let after = extract_symbol("m.rs", src, "after_macro")?;
+    assert_eq!(after.qualified_name, "after_macro");
+    assert_eq!(after.raw_body, "pub fn after_macro() -> u32 { 7 }");
+    assert!(!after.raw_body.contains("macro_export"));
+    for hidden in [
+        "inside_macro",
+        "hidden_paren",
+        "hidden_bracket",
+        "hidden_anon",
+    ] {
+        assert!(matches!(
+            extract_symbol("m.rs", src, hidden),
+            Err(SymbolError::NotFound(_))
+        ));
+    }
+    let edited = src.replace("inside_macro()", "changed_macro()");
+    assert_symbol_drift(
+        dir.path(),
+        "macro_drift.rs",
+        src,
+        &edited,
+        "after_macro",
+        true,
+    )?;
+    for edge in [
+        "macro_rules!",
+        "macro_rules! name_only",
+        "macro_rules! unclosed {",
+        "mod inner { macro_rules! }",
+    ] {
+        assert!(matches!(
+            extract_symbol("edge.rs", edge, "after_macro"),
+            Err(SymbolError::NotFound(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn reverify_long_symbol_emits_truncation_notice_and_preserves_secret_priority() -> TestResult {
+    let repo = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    init_git_repo(repo.path())?;
+    let lib_rs = repo.path().join("src/lib.rs");
+    fs::create_dir_all(repo.path().join("src"))?;
+
+    let mut body_lines = Vec::new();
+    for i in 0..26 {
+        body_lines.push(format!("    let _v{i} = {i};"));
+    }
+    let render_file = |last_line: &str| {
+        format!(
+            "pub fn pad_a() {{}}\npub fn pad_b() {{}}\npub fn long_fn() -> i32 {{\n{}\n{last_line}\n}}\n",
+            body_lines.join("\n")
+        )
+    };
+    fs::write(&lib_rs, render_file("    0"))?;
+    run_ok(&["init"], data.path(), repo.path())?;
+    let id = extract_saved_id(&run_ok(
+        &[
+            "keep",
+            "--label",
+            "why",
+            "--source",
+            "code:src/lib.rs",
+            "--symbol",
+            "long_fn",
+            "--body",
+            "long function returns 0",
+            "--today",
+            "2026-12-30",
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+
+    // Edit below line 22 (the 20th line of long_fn on lines 3-31).
+    fs::write(&lib_rs, render_file("    1"))?;
+    let rev_json: serde_json::Value = serde_json::from_str(&run_ok(
+        &["reverify", "--format", "json", "--today", "2026-12-30", &id],
+        data.path(),
+        repo.path(),
+    )?)?;
+    assert_eq!(rev_json["command_ready"], true, "rev={rev_json}");
+    assert_eq!(rev_json["sources"][0]["current_snippet"]["start_line"], 3);
+    assert_eq!(rev_json["sources"][0]["current_snippet"]["end_line"], 22);
+    let expected_notice =
+        "showing first 20 lines of symbol (lines 3-31); inspect full symbol if the edit is below line 22";
+    assert_eq!(rev_json["sources"][0]["snippet_notice"], expected_notice);
+    let plain = run_ok(
+        &["reverify", "--today", "2026-12-30", &id],
+        data.path(),
+        repo.path(),
+    )?;
+    assert!(
+        plain.contains(&format!("Snippet notice: {expected_notice}")),
+        "plain={plain}"
+    );
+
+    // Secret below the 20-line window keeps the secret notice and hides the snippet.
+    let secret = ["gh", "p_", "a1b2c3d4e5f6g7h8i9j0k1l2"].concat();
+    let secret_line = format!("    let _tok = \"{secret}\"; 1");
+    fs::write(&lib_rs, render_file(&secret_line))?;
+    let out = run_cli(
+        &["reverify", "--format", "json", "--today", "2026-12-30", &id],
+        data.path(),
+        repo.path(),
+    )?;
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout)?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(!stdout.contains(&secret) && !stderr.contains(&secret));
+    let secret_json: serde_json::Value = serde_json::from_str(&stdout)?;
+    assert_eq!(secret_json["command_ready"], false, "secret={secret_json}");
+    assert!(secret_json["sources"][0]["current_snippet"].is_null());
+    let notice = secret_json["sources"][0]["snippet_notice"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(notice.contains("secret detected"), "notice={notice}");
+    assert!(
+        !notice.contains("showing first 20 lines"),
+        "notice={notice}"
+    );
+    Ok(())
+}
+
+#[test]
 fn exact_matching_script_warning_and_sha256_fast_path() -> TestResult {
     let exact_src = "pub fn f() {}\npub struct Unrelated;\nimpl Unrelated { pub fn f() {} }\n";
     assert!(matches!(

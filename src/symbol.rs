@@ -863,8 +863,9 @@ fn scan_escaped_quote(bytes: &[u8], mut i: usize, quote: u8) -> usize {
     bytes.len()
 }
 
-/// Filter tokens to code tokens in one linear pass while attaching contiguous
-/// leading Rust outer doc comments (`///`, `/** */`) or Go `//go:` directives.
+/// Filter tokens to code tokens in one linear pass while attaching leading
+/// Rust outer doc comments (`///`, `/** */`) or Go declaration-bound `//go:`
+/// directives across intervening blank lines and ordinary comments.
 fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> Vec<SigTok> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut pending_start: Option<usize> = None;
@@ -877,7 +878,9 @@ fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> V
                     pending_start = Some(tok.start);
                 }
             }
-            TokenKind::Directive if lang == SymbolLang::Go => {
+            TokenKind::Directive
+                if lang == SymbolLang::Go && is_go_declaration_directive(tok.slice(text)) =>
+            {
                 if pending_start.is_none() {
                     pending_start = Some(tok.start);
                 }
@@ -896,6 +899,28 @@ fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> V
         }
     }
     out
+}
+
+fn is_go_declaration_directive(s: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "//go:embed",
+        "//go:linkname",
+        "//go:noinline",
+        "//go:nosplit",
+        "//go:noescape",
+        "//go:norace",
+        "//go:uintptrescapes",
+        "//go:nowritebarrier",
+        "//go:nowritebarrierrec",
+        "//go:yeswritebarrierrec",
+        "//go:systemstack",
+        "//go:wasmimport",
+        "//go:wasmexport",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        s.strip_prefix(prefix)
+            .is_some_and(|rest| rest.bytes().next().is_none_or(|b| b.is_ascii_whitespace()))
+    })
 }
 
 /// Precompute matching indices for `(`, `[`, `{` in a single linear stack pass,
@@ -1023,6 +1048,13 @@ fn extract_rust(
             frame.cursor = lookup_match(delim_matches, i + 1).map_or(frame.end, |close| close + 1);
             continue;
         }
+        if toks[i].slice(text) == "macro_rules"
+            && toks.get(i + 1).map(|t| t.slice(text)) == Some("!")
+        {
+            frame.attr_start_byte = None;
+            frame.cursor = skip_rust_macro_rules(text, toks, delim_matches, i, frame.end);
+            continue;
+        }
         let (kw_idx, kw) =
             match parse_rust_item_prefix(text, toks, delim_matches, i, frame.end, budget)? {
                 Ok(found) => found,
@@ -1094,6 +1126,35 @@ fn extract_rust(
         )?;
     }
     Ok(out)
+}
+
+fn skip_rust_macro_rules(
+    text: &str,
+    toks: &[SigTok],
+    delim_matches: &[usize],
+    i: usize,
+    end: usize,
+) -> usize {
+    let mut j = i + 2;
+    if j < end && toks[j].kind() == TokenKind::Ident {
+        j += 1;
+    }
+    let next = if j < end && matches!(toks[j].slice(text), "(" | "[" | "{") {
+        match lookup_match(delim_matches, j) {
+            Some(close) => {
+                let after = close + 1;
+                if toks[j].slice(text) != "{" && after < end && toks[after].slice(text) == ";" {
+                    after + 1
+                } else {
+                    after
+                }
+            }
+            None => end,
+        }
+    } else {
+        j
+    };
+    next.max(i + 1).min(end)
 }
 
 fn parse_rust_item_prefix<'a>(
