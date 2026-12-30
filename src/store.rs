@@ -750,6 +750,7 @@ impl NoteStore {
         for source in &mut note.header.sources {
             source.quotes.clear();
             source.section = None;
+            source.symbol = None;
         }
         note.header.status_reason = normalize_status_reason(reason);
         let path = self.note_path(id);
@@ -878,6 +879,7 @@ impl NoteStore {
         for source in &mut note.header.sources {
             source.quotes.clear();
             source.section = None;
+            source.symbol = None;
         }
         note.header.status_reason = normalize_status_reason(reason);
         let path = self.note_path(id);

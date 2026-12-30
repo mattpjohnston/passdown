@@ -433,6 +433,9 @@ fn render_plain_reverify(report: &ReverifyReport) -> String {
             if let Some(section) = &src.recorded_section {
                 let _ = writeln!(out, "  Recorded section: {section}");
             }
+            if let Some(symbol) = &src.recorded_symbol {
+                let _ = writeln!(out, "  Recorded symbol: {symbol}");
+            }
             for quote in &src.recorded_quotes {
                 let _ = writeln!(out, "  Recorded quote: {quote}");
             }

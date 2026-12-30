@@ -13,6 +13,7 @@ use crate::section::{
     find_section, is_markdown_path, is_valid_sha256_hex, normalize_heading_query,
     normalize_line_endings, split_sections,
 };
+use crate::symbol::validate_symbol_name;
 
 /// Maximum `PinKind::Glob` entries permitted on a single note.
 pub const MAX_GLOB_PINS_PER_NOTE: usize = 16;
@@ -371,6 +372,15 @@ pub struct CommandClaim {
     pub git_tree_hash: String,
 }
 
+/// Lexer-aware symbol anchor recorded when the note was created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolRef {
+    pub name: String,
+    pub sha256: String,
+    pub normalized_sha256: String,
+}
+
 /// Source entry cited as evidence for a note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -388,6 +398,8 @@ pub struct Source {
     pub section: Option<SectionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_claim: Option<CommandClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolRef>,
 }
 
 /// Structured TOML frontmatter header for a note record.
@@ -481,6 +493,15 @@ pub enum NoteError {
 
     #[error("command_claim is only valid on command sources")]
     CommandClaimNotCommand,
+
+    #[error("symbol anchor is only valid on code or script sources")]
+    SymbolNotLocal,
+
+    #[error("cannot combine symbol anchor and section heading on the same source")]
+    SymbolWithSection,
+
+    #[error("invalid symbol name {0:?}")]
+    InvalidSymbolName(String),
 
     #[error("how note with only command sources must set expires")]
     ExpiryRequiredForUnquotedHow,
@@ -1148,6 +1169,10 @@ fn validate_source(header: &NoteHeader, source: &Source) -> Result<(), NoteError
         }
     }
 
+    if let Some(sym) = &source.symbol {
+        validate_symbol_ref(source, sym)?;
+    }
+
     let allow_empty_quotes = header.status == Status::Withdrawn;
     match source.kind {
         SourceKind::Code | SourceKind::Script => {
@@ -1167,7 +1192,11 @@ fn validate_source(header: &NoteHeader, source: &Source) -> Result<(), NoteError
                     "[redacted]",
                 )));
             }
-            validate_quotes(&source.location, &source.quotes, allow_empty_quotes)
+            validate_quotes(
+                &source.location,
+                &source.quotes,
+                allow_empty_quotes || source.symbol.is_some(),
+            )
         }
         SourceKind::External => {
             validate_quotes(&source.location, &source.quotes, allow_empty_quotes)
@@ -1186,6 +1215,36 @@ fn validate_source(header: &NoteHeader, source: &Source) -> Result<(), NoteError
             Ok(())
         }
     }
+}
+
+fn validate_symbol_ref(source: &Source, sym: &SymbolRef) -> Result<(), NoteError> {
+    if !matches!(source.kind, SourceKind::Code | SourceKind::Script) {
+        return Err(NoteError::SymbolNotLocal);
+    }
+    if source.section.is_some() {
+        return Err(NoteError::SymbolWithSection);
+    }
+    if validate_symbol_name(&sym.name).is_err() {
+        let safe = sanitize_or_redact_secret("sources.symbol.name", &sym.name, 160, "[redacted]");
+        return Err(NoteError::InvalidSymbolName(safe));
+    }
+    if !is_valid_sha256_hex(&sym.sha256) {
+        return Err(NoteError::InvalidSha256(sanitize_or_redact_secret(
+            "sources.symbol.sha256",
+            &sym.sha256,
+            160,
+            "[redacted]",
+        )));
+    }
+    if !is_valid_sha256_hex(&sym.normalized_sha256) {
+        return Err(NoteError::InvalidSha256(sanitize_or_redact_secret(
+            "sources.symbol.normalized_sha256",
+            &sym.normalized_sha256,
+            160,
+            "[redacted]",
+        )));
+    }
+    Ok(())
 }
 
 fn validate_single_line(value: &str, field: &'static str) -> Result<(), NoteError> {

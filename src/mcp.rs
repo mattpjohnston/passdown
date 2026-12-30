@@ -2229,6 +2229,7 @@ fn build_mcp_sources(
                     quotes: raw.quotes.clone(),
                     section,
                     command_claim: None,
+                    symbol: None,
                 });
             }
             SourceKind::External => {
@@ -2250,6 +2251,7 @@ fn build_mcp_sources(
                     quotes: raw.quotes.clone(),
                     section: None,
                     command_claim: None,
+                    symbol: None,
                 });
             }
             SourceKind::Command => {
@@ -2275,6 +2277,7 @@ fn build_mcp_sources(
                     quotes: raw.quotes.clone(),
                     section: None,
                     command_claim: command_claim.clone(),
+                    symbol: None,
                 });
             }
         }

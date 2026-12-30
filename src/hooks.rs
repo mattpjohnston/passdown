@@ -4701,6 +4701,7 @@ mod tests {
                     quotes: vec!["pub fn a() {}".to_owned()],
                     section: None,
                     command_claim: None,
+                    symbol: None,
                 }],
             },
             body: body.to_owned(),

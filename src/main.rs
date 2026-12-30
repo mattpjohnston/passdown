@@ -58,6 +58,7 @@ Options for `keep`:
   --quote <text>                  Verbatim quote from source (repeatable)
   --lines <line>|<start>-<end>    Read verbatim quote lines (1-indexed) from local source
   --section <heading>             Markdown section heading containing the quote (.md/.markdown)
+  --symbol <name>                 Anchor to a code symbol (.rs or .go; other files use --quote/--lines/--section)
   --evidence <level>              measured (default), reported, or inferred
   --owner <name>                  Note owner (default: self)
   --author <name>                 Note author (default: agent)
@@ -173,7 +174,7 @@ fn run_help(args: &[String]) -> CliResult<()> {
 pub(crate) fn print_subcommand_help(cmd: &str) -> CliResult<()> {
     let text = match cmd {
         "init" => "Usage: passdown init [--repo <dir>] [--data-dir <dir>]\n",
-        "keep" => "Usage: passdown keep --label <why|dont|how|map|handoff> --source <kind>:<loc> (--body <text> | --body-file <path>) [--pin <kind>=<value>]... [--id <id>] [--quote <text>... | --lines <line>|<start>-<end>] [--section <heading>] [--source-version <loc>=<ver>]... [--evidence measured|reported|inferred] [--owner <name>] [--author <name>] [--expires <YYYY-MM-DD>] [--last-worked-on <YYYY-MM-DD>] [--trigger-phrase <phrase>]... [--not-read <entry>]... [--replace-wrong] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n",
+        "keep" => "Usage: passdown keep --label <why|dont|how|map|handoff> --source <kind>:<loc> (--body <text> | --body-file <path>) [--pin <kind>=<value>]... [--id <id>] [--quote <text>... | --lines <line>|<start>-<end>] [--section <heading>] [--symbol <name>] [--source-version <loc>=<ver>]... [--evidence measured|reported|inferred] [--owner <name>] [--author <name>] [--expires <YYYY-MM-DD>] [--last-worked-on <YYYY-MM-DD>] [--trigger-phrase <phrase>]... [--not-read <entry>]... [--replace-wrong] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n",
         "show" => "Usage: passdown show [--repo <dir> | --no-repo] [--notes-dir <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--now-unix <secs>] [--format framed|plain|json] [--audience self|team] [--blind-review] [--external-text <loc>=<path>]... [--external-version <loc>=<ver>]... [--] <note-path-or-id>\n",
         "search" => "Usage: passdown search [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--] \"<query>\"\n",
         "wrong" => "Usage: passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",

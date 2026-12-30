@@ -9,7 +9,7 @@ use crate::print_subcommand_help;
 use passdown::note::{
     contains_self_output, validate_keep_inputs, validate_quotes_for_source, CalendarDate,
     CommandClaim, Evidence, Label, Note, NoteError, NoteHeader, NoteId, PinKind, PinTarget,
-    Sharing, Source, SourceKind, Status, MAX_NOTE_BYTES,
+    Sharing, Source, SourceKind, Status, SymbolRef, MAX_NOTE_BYTES,
 };
 use passdown::project::{discover_repo, init_project};
 use passdown::sanitize::sanitize_single_line_capped;
@@ -18,6 +18,7 @@ use passdown::secrets::{
 };
 use passdown::section::{normalize_line_endings, sha256_hex};
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore, StoreError};
+use passdown::symbol::extract_symbol;
 use passdown::truth_check::{resolve_command_claim, MAX_SOURCE_BYTES};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -106,6 +107,7 @@ struct KeepArgs {
     quotes: Vec<String>,
     lines: Option<(usize, usize)>,
     section: Option<String>,
+    symbol: Option<String>,
     evidence: Evidence,
     owner: String,
     author: String,
@@ -136,6 +138,9 @@ pub(crate) fn run_keep(args: &[String]) -> CliResult<()> {
     }
     if parsed.lines.is_some() && !parsed.quotes.is_empty() {
         return Err(usage_err("cannot combine --lines and --quote"));
+    }
+    if parsed.symbol.is_some() && parsed.section.is_some() {
+        return Err(usage_err("cannot combine --symbol and --section"));
     }
     let pins = if parsed.pins.is_empty() {
         infer_pins_from_sources(&parsed.sources)
@@ -282,6 +287,9 @@ fn scan_keep_raw_inputs(parsed: &KeepArgs, body: &str) -> Vec<Finding> {
     }
     if let Some(heading) = &parsed.section {
         findings.extend(scan_text("section", heading));
+    }
+    if let Some(sym) = &parsed.symbol {
+        findings.extend(scan_text("symbol", sym));
     }
     for (idx, quote) in parsed.quotes.iter().enumerate() {
         findings.extend(scan_text(&format!("quotes[{idx}]"), quote));
@@ -503,6 +511,7 @@ fn build_keep_sources(
         .iter()
         .filter(|(kind, _)| matches!(kind, SourceKind::Code | SourceKind::Script))
         .count();
+    validate_symbol_source_count(parsed.symbol.is_some(), local_count)?;
     let has_non_command = has_local || has_external;
     let resolved_versions = resolve_source_versions(&parsed.sources, &parsed.source_versions)?;
     let mut built = Vec::with_capacity(parsed.sources.len());
@@ -519,6 +528,7 @@ fn build_keep_sources(
                     location,
                     source_version,
                     parsed.section.as_deref(),
+                    parsed.symbol.as_deref(),
                     quotes,
                     cached,
                     local_count > 1,
@@ -564,6 +574,7 @@ fn build_keep_sources(
                     quotes: cmd_quotes,
                     section: None,
                     command_claim: command_claim.cloned(),
+                    symbol: None,
                 });
             }
         }
@@ -582,6 +593,17 @@ fn build_keep_sources(
     }
 
     Ok(built)
+}
+
+fn validate_symbol_source_count(has_symbol: bool, local_count: usize) -> CliResult<()> {
+    if has_symbol && local_count != 1 {
+        return Err(usage_err(if local_count == 0 {
+            "--symbol requires a local code: or script: --source"
+        } else {
+            "--symbol cannot be used with multiple local code:/script: sources"
+        }));
+    }
+    Ok(())
 }
 
 fn resolve_source_versions(
@@ -603,6 +625,7 @@ fn build_local_source(
     location: &str,
     version: Option<String>,
     section_heading: Option<&str>,
+    symbol_query: Option<&str>,
     all_quotes: &[String],
     preloaded: Option<&PreloadedLocalSource>,
     multi_local: bool,
@@ -614,6 +637,19 @@ fn build_local_source(
     } else {
         owned_loaded = read_local_source_checked(repo_root, location)?;
         (owned_loaded.0.as_str(), owned_loaded.1)
+    };
+
+    let symbol = match symbol_query {
+        Some(query) => {
+            let extracted = extract_symbol(location, normalized, query)
+                .map_err(|err| usage_err(err.to_string()))?;
+            Some(SymbolRef {
+                name: extracted.qualified_name,
+                sha256: extracted.sha256,
+                normalized_sha256: extracted.normalized_sha256,
+            })
+        }
+        None => None,
     };
 
     let mut selected_indices = Vec::new();
@@ -637,15 +673,20 @@ fn build_local_source(
         all_quotes.to_vec()
     };
 
-    let section = validate_quotes_for_source(location, normalized, section_heading, &source_quotes)
-        .map_err(|err| {
-            let mapped = if multi_local {
-                remap_quote_not_found_index(err, &selected_indices)
-            } else {
-                err
-            };
-            usage_err(mapped.to_string())
-        })?;
+    let section = if symbol.is_some() && source_quotes.is_empty() {
+        None
+    } else {
+        validate_quotes_for_source(location, normalized, section_heading, &source_quotes).map_err(
+            |err| {
+                let mapped = if multi_local {
+                    remap_quote_not_found_index(err, &selected_indices)
+                } else {
+                    err
+                };
+                usage_err(mapped.to_string())
+            },
+        )?
+    };
 
     Ok(Source {
         kind,
@@ -655,6 +696,7 @@ fn build_local_source(
         quotes: source_quotes,
         section,
         command_claim: None,
+        symbol,
     })
 }
 
@@ -698,6 +740,7 @@ fn build_external_source(
         quotes: quotes.to_vec(),
         section: None,
         command_claim: None,
+        symbol: None,
     })
 }
 
@@ -714,6 +757,10 @@ fn generate_note_id(
     for source in sources {
         seed.push('\0');
         let _ = write!(seed, "{:?}:{}", source.kind, source.location);
+        if let Some(sym) = &source.symbol {
+            seed.push('#');
+            seed.push_str(&sym.name);
+        }
         for quote in &source.quotes {
             seed.push('\x1f');
             seed.push_str(&normalize_line_endings(quote));
@@ -802,6 +849,7 @@ fn parse_keep_args(args: &[String]) -> CliResult<Parsed<KeepArgs>> {
         quotes: Vec::new(),
         lines: None,
         section: None,
+        symbol: None,
         evidence: Evidence::Measured,
         owner: "self".to_owned(),
         author: "agent".to_owned(),
@@ -872,6 +920,13 @@ fn apply_keep_arg(
         }
         "--section" => {
             parsed.section = Some(next_arg_inline(args, index, inline, "--section")?.to_owned());
+        }
+        "--symbol" => {
+            if parsed.symbol.is_some() {
+                return Err(usage_err("cannot pass --symbol more than once"));
+            }
+            parsed.symbol =
+                Some(next_checked_arg_inline(args, index, inline, "--symbol", false)?.to_owned());
         }
         "--evidence" => {
             parsed.evidence = parse_evidence_arg(next_checked_arg_inline(
