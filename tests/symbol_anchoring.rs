@@ -601,11 +601,21 @@ fn go_declaration_directives_are_narrowed_while_body_directives_stay_preserved()
         "F",
         true,
     )?;
+    // Fail-safe boundary check: unknown/custom/non-denylisted directives attach and invalidate,
+    // while exact file/tool directives do not attach.
     assert_symbol_drift(
         dir.path(),
-        "go_prefix.go",
-        "package p\n//go:noinlinefoo\n//go:embedded a.txt\nfunc F() int { return 1 }\n",
-        "package p\n//go:noinlinebar\n//go:embedded b.txt\nfunc F() int { return 1 }\n",
+        "go_denylist_boundary.go",
+        "package p\n//go:generatefoo\nfunc F() int { return 1 }\n",
+        "package p\n//go:generatebar\nfunc F() int { return 1 }\n",
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_debug.go",
+        "package p\n//go:debug httpmuxgo121=0\nfunc F() int { return 1 }\n",
+        "package p\n//go:debug httpmuxgo121=1\nfunc F() int { return 1 }\n",
         "F",
         true,
     )?;
@@ -644,12 +654,14 @@ fn go_mixed_directives_and_added_compiler_pragmas() -> TestResult {
         "F",
         true,
     )?;
-    // Newly added compiler pragmas, //go:build exclusion, tab arguments, and CRLF.
+    // Fail-safe compiler pragmas, //go:build/debug exclusion, mixed orderings, tab args, CRLF.
     for (name, directive) in [
         ("go_nocheckptr.go", "//go:nocheckptr"),
         ("go_uintptrkeepalive.go", "//go:uintptrkeepalive"),
         ("go_registerparams.go", "//go:registerparams"),
         ("go_nointerface.go", "//go:nointerface"),
+        ("go_linknamestd.go", "//go:linknamestd F pkg.f"),
+        ("go_cgo_unsafe_args.go", "//go:cgo_unsafe_args"),
     ] {
         assert_symbol_drift(
             dir.path(),
@@ -660,6 +672,14 @@ fn go_mixed_directives_and_added_compiler_pragmas() -> TestResult {
             false,
         )?;
     }
+    assert_symbol_drift(
+        dir.path(),
+        "go_mix_debug.go",
+        "package p\n//go:noinline\n//go:debug gctrace=0\nfunc F() int { return 1 }\n",
+        "package p\n//go:noinline\n//go:debug gctrace=1\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
     assert_symbol_drift(
         dir.path(),
         "go_build.go",
@@ -730,7 +750,11 @@ pub fn after_macro() -> u32 { 7 }
             Err(SymbolError::NotFound(_))
         ));
     }
+    Ok(())
+}
 
+#[test]
+fn rust_macro_rules_unicode_raw_and_nested_scopes() -> TestResult {
     // Unicode and raw macro names skip cleanly without leaking ghosts or swallowing items.
     for (file, src) in [
         (
@@ -748,6 +772,22 @@ pub fn after_macro() -> u32 { 7 }
         (
             "raw_uni_start.rs",
             "macro_rules! r#α { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "mid_dot.rs",
+            "macro_rules! a·b { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "combining.rs",
+            "macro_rules! e\u{0301} { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw_mid_dot.rs",
+            "macro_rules! r#a·b { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw_combining.rs",
+            "macro_rules! r#e\u{0301} { () => { fn ghost() {} }; }\npub fn after() {}\n",
         ),
         ("malformed.rs", "macro_rules! fn after() {}\n"),
     ] {
@@ -933,15 +973,12 @@ fn reverify_byte_capped_symbol_snippets_emit_accurate_truncation_notices() -> Te
         &render_15("1"),
     )?;
     assert_eq!(rev_15["command_ready"], true, "rev_15={rev_15}");
-    let end_15 = rev_15["sources"][0]["current_snippet"]["end_line"]
-        .as_u64()
-        .unwrap_or(0);
-    assert!((1..15).contains(&end_15), "end_15={end_15}");
+    assert_eq!(rev_15["sources"][0]["current_snippet"]["end_line"], 10);
     assert_eq!(
-        rev_15["sources"][0]["snippet_notice"].as_str().unwrap_or_default(),
-        format!(
-            "showing first {end_15} lines of symbol (lines 1-15; byte cap 1600 bytes); inspect full symbol if the edit is below line {end_15}"
-        )
+        rev_15["sources"][0]["snippet_notice"]
+            .as_str()
+            .unwrap_or_default(),
+        "showing first 10 lines of symbol (lines 1-15; byte cap 1600 bytes); inspect full symbol if the edit is below line 10"
     );
 
     // Case B: >20-line symbol whose first line alone exceeds 1,600 bytes reports partial-line truncation.
@@ -973,6 +1010,78 @@ fn reverify_byte_capped_symbol_snippets_emit_accurate_truncation_notices() -> Te
     assert!(
         !notice_huge.contains("first 1 line"),
         "notice={notice_huge}"
+    );
+    Ok(())
+}
+
+#[test]
+fn reverify_byte_cap_exact_single_line_and_utf8_boundaries() -> TestResult {
+    let repo = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    init_git_repo(repo.path())?;
+    let lib_rs = repo.path().join("src/lib.rs");
+    fs::create_dir_all(repo.path().join("src"))?;
+    run_ok(&["init"], data.path(), repo.path())?;
+
+    // Exact 1,600-byte single-line symbol emits no truncation notice.
+    let exact_prefix = "pub fn exact_1600() -> i32 { 0 } // ";
+    let exact_pad = "z".repeat(1600 - exact_prefix.len());
+    let exact_before = format!("{exact_prefix}{exact_pad}\n");
+    let exact_after = exact_before.replace("0 }", "1 }");
+    assert_eq!(exact_before.trim_end().len(), 1600);
+    let rev_exact = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "exact_1600",
+        &exact_before,
+        &exact_after,
+    )?;
+    assert_eq!(rev_exact["command_ready"], true, "rev_exact={rev_exact}");
+    assert!(
+        rev_exact["sources"][0]["snippet_notice"].is_null(),
+        "rev_exact={rev_exact}"
+    );
+
+    // Single-line >1,600-byte symbol omits "(lines ...)" from the prefix notice.
+    let one_before = format!(
+        "pub fn one_line_long() -> i32 {{ 0 }} // {}\n",
+        "w".repeat(1620)
+    );
+    let one_after = one_before.replace("0 }", "1 }");
+    let rev_one = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "one_line_long",
+        &one_before,
+        &one_after,
+    )?;
+    assert_eq!(rev_one["command_ready"], true, "rev_one={rev_one}");
+    assert_eq!(
+        rev_one["sources"][0]["snippet_notice"],
+        "showing truncated prefix of line 1 (byte cap 1600 bytes) of symbol; inspect full symbol for remaining text"
+    );
+
+    // Multibyte UTF-8 line >1,600 bytes (odd prefix places byte 1,600 mid-codepoint).
+    let utf8_before = format!("pub fn utf8_long() -> i32 {{ 0 }} // {}\n", "é".repeat(820));
+    let utf8_after = utf8_before.replace("0 }", "1 }");
+    let rev_utf8 = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "utf8_long",
+        &utf8_before,
+        &utf8_after,
+    )?;
+    assert_eq!(rev_utf8["command_ready"], true, "rev_utf8={rev_utf8}");
+    let utf8_text = rev_utf8["sources"][0]["current_snippet"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(utf8_text.len() <= 1600 && utf8_text.ends_with('é'));
+    assert_eq!(
+        rev_utf8["sources"][0]["snippet_notice"],
+        "showing truncated prefix of line 1 (byte cap 1600 bytes) of symbol; inspect full symbol for remaining text"
     );
     Ok(())
 }

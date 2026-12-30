@@ -909,30 +909,26 @@ fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> V
     out
 }
 
-fn is_go_declaration_directive(s: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "//go:embed",
-        "//go:linkname",
-        "//go:noinline",
-        "//go:nosplit",
-        "//go:noescape",
-        "//go:norace",
-        "//go:nocheckptr",
-        "//go:nointerface",
-        "//go:registerparams",
-        "//go:uintptrkeepalive",
-        "//go:uintptrescapes",
-        "//go:nowritebarrier",
-        "//go:nowritebarrierrec",
-        "//go:yeswritebarrierrec",
-        "//go:systemstack",
-        "//go:wasmimport",
-        "//go:wasmexport",
+fn is_go_file_or_tool_directive(s: &str) -> bool {
+    const EXCLUDED: &[&str] = &[
+        "//go:build",
+        "//go:debug",
+        "//go:generate",
+        "//go:cgo_export_static",
+        "//go:cgo_export_dynamic",
+        "//go:cgo_import_static",
+        "//go:cgo_import_dynamic",
+        "//go:cgo_dynamic_linker",
+        "//go:cgo_ldflag",
     ];
-    PREFIXES.iter().any(|prefix| {
+    EXCLUDED.iter().any(|prefix| {
         s.strip_prefix(prefix)
             .is_some_and(|rest| rest.bytes().next().is_none_or(|b| b.is_ascii_whitespace()))
     })
+}
+
+fn is_go_declaration_directive(s: &str) -> bool {
+    s.starts_with("//go:") && !is_go_file_or_tool_directive(s)
 }
 
 /// Precompute matching indices for `(`, `[`, `{` in a single linear stack pass,
@@ -1141,13 +1137,15 @@ fn extract_rust(
 }
 
 fn is_ident_like_fragment(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c == '_' || c.is_alphanumeric())
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c == '_' || c.is_ascii_alphanumeric() || (!c.is_ascii() && !c.is_whitespace()))
 }
 
 fn starts_ident_like(s: &str) -> bool {
-    s.chars()
-        .next()
-        .is_some_and(|c| c == '_' || c.is_alphabetic())
+    s.chars().next().is_some_and(|c| {
+        c == '_' || c.is_ascii_alphabetic() || (!c.is_ascii() && !c.is_whitespace())
+    })
 }
 
 fn skip_rust_macro_name(text: &str, toks: &[SigTok], start: usize, end: usize) -> usize {
