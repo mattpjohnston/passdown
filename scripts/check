@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 bash -n scripts/check
+bash -n scripts/test-fast
+bash -n scripts/project-check
 bash -n scripts/check_no_network.sh
 bash -n packaging/install.sh
 bash -n scripts/check-arch

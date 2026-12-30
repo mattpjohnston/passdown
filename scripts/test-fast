@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [[ $# -ne 0 ]]; then
+  echo "usage: $0" >&2
+  exit 2
+fi
+
+bash -n scripts/test-fast
+bash -n scripts/check
+bash -n scripts/project-check
+bash -n scripts/check_no_network.sh
+bash -n packaging/install.sh
+bash -n scripts/check-arch
+bash -n scripts/test-check-arch
+
+cargo fmt --check
+bash scripts/check_no_network.sh --static-only src
+cargo test --locked \
+  --lib \
+  --bins \
+  --test hook_boundary \
+  --test note_truth_check \
+  --test project_and_secrets \
+  --test hooks_engine \
+  --test stage4_guards

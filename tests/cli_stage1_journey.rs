@@ -1061,12 +1061,14 @@ fn test_10_codex_pointer_and_agy_post_tool_use_and_search_web() -> Result<(), Bo
     assert_codex_pre_silent_post_pointer(
         &data,
         path_str(&repo)?,
-        "s-cdx",
-        "Read",
-        &json!({ "file_path": "src/app.rs" }),
-        json!("pub fn serve() {}\n"),
-        "codex-why",
-        "RAW_CODEX_BODY",
+        &CodexHookCase {
+            session_id: "s-cdx",
+            tool_name: "Read",
+            tool_input: &json!({ "file_path": "src/app.rs" }),
+            tool_response: json!("pub fn serve() {}\n"),
+            expected_id: "codex-why",
+            forbidden_body: "RAW_CODEX_BODY",
+        },
     )?;
 
     let app_path = repo.join("src/app.rs");
@@ -2420,49 +2422,56 @@ fn test_24_codex_pre_silent_and_post_webrun_apply_patch() -> Result<(), Box<dyn 
     assert_codex_pre_silent_post_pointer(
         &data,
         cwd,
-        "s-bash",
-        "Bash",
-        &json!({ "command": "cat src/app.rs" }),
-        json!("pub fn serve() {}\n"),
-        "cdx-app",
-        "RAW_APP_BODY",
+        &CodexHookCase {
+            session_id: "s-bash",
+            tool_name: "Bash",
+            tool_input: &json!({ "command": "cat src/app.rs" }),
+            tool_response: json!("pub fn serve() {}\n"),
+            expected_id: "cdx-app",
+            forbidden_body: "RAW_APP_BODY",
+        },
     )?;
     let patch = "*** Begin Patch\n*** Update File: src/limits.rs\n@@\n-pub const MAX_CONN: usize = 10;\n+pub const MAX_CONN: usize = 20;\n*** End Patch\n";
     assert_codex_pre_silent_post_pointer(
         &data,
         cwd,
-        "s-patch",
-        "apply_patch",
-        &json!({ "command": patch }),
-        json!("Success. Updated src/limits.rs"),
-        "cdx-limits",
-        "RAW_LIMITS_BODY",
+        &CodexHookCase {
+            session_id: "s-patch",
+            tool_name: "apply_patch",
+            tool_input: &json!({ "command": patch }),
+            tool_response: json!("Success. Updated src/limits.rs"),
+            expected_id: "cdx-limits",
+            forbidden_body: "RAW_LIMITS_BODY",
+        },
     )?;
     verify_codex_webrun_verdicts(&data, cwd, doc_url)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CodexHookCase<'a> {
+    session_id: &'a str,
+    tool_name: &'a str,
+    tool_input: &'a Value,
+    tool_response: Value,
+    expected_id: &'a str,
+    forbidden_body: &'a str,
+}
+
 fn assert_codex_pre_silent_post_pointer(
     data: &Path,
     cwd: &str,
-    session_id: &str,
-    tool_name: &str,
-    tool_input: &Value,
-    tool_response: Value,
-    expected_id: &str,
-    forbidden_body: &str,
+    case: &CodexHookCase<'_>,
 ) -> Result<(), Box<dyn Error>> {
     let pre = json!({
-        "hook_event_name": "PreToolUse", "session_id": session_id,
-        "cwd": cwd, "tool_name": tool_name, "tool_input": tool_input
+        "hook_event_name": "PreToolUse", "session_id": case.session_id,
+        "cwd": cwd, "tool_name": case.tool_name, "tool_input": case.tool_input
     });
     assert_eq!(run_hook("codex", "PreToolUse", data, &pre, &[])?, json!({}));
     let mut post = pre;
     post["hook_event_name"] = json!("PostToolUse");
-    post["tool_response"] = tool_response;
+    post["tool_response"] = case.tool_response.clone();
     let ctx = claude_ctx(&run_hook("codex", "PostToolUse", data, &post, &[])?)?.to_owned();
-    assert!(ctx.contains(&format!("passdown show {expected_id}")));
-    assert!(!ctx.contains(forbidden_body));
+    assert!(ctx.contains(&format!("passdown show {}", case.expected_id)));
+    assert!(!ctx.contains(case.forbidden_body));
     Ok(())
 }
 

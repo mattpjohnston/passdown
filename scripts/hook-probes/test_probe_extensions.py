@@ -132,8 +132,11 @@ class WorkspaceAndIsolationTests(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"TMPDIR": td}, clear=False):
                 kept = probe_extensions.run_probe("pi", "/usr/bin/pi", dry_run=True, keep_tmp=True)
-                kept_root = Path(kept["workspace_root"])
+                kept_dirs = list(Path(td).glob("passdown-probe-pi-*"))
+                self.assertEqual(len(kept_dirs), 1)
+                kept_root = kept_dirs[0]
                 self.assertTrue(kept_root.is_dir())
+                self.assertEqual(kept["workspace_root"], probe_extensions.sanitize_text(str(kept_root)))
                 self.assertIn(".pi/extensions/probe.ts", kept["generated_files"])
                 self.assertEqual(kept["status"], "not_run")
                 self.assertEqual(
