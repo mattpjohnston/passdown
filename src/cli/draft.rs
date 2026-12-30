@@ -10,20 +10,18 @@ use passdown::draft::{
     ProposalEnvelope, StageOutcome, MAX_DISMISS_REASON_CHARS, MAX_DRAFT_BYTES,
 };
 use passdown::note::CalendarDate;
-use passdown::project::{
-    discover_repo, load_project, resolve_data_dir, ProjectConfig, ProjectError, ProjectPaths,
-    RepoInfo,
-};
+use passdown::project::{ProjectConfig, ProjectPaths, RepoInfo};
 use passdown::read_bounded;
 use passdown::sanitize::{escape_wrapper_tags, sanitize_single_line_capped, sanitize_text};
+use passdown::secrets::scan_text;
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore};
 use passdown::HookInputError;
 use serde_json::json;
 
 use super::{
     current_unix_secs, current_utc_date, io_err, log_event_best_effort, reject_inline_value,
-    resolve_repo_dir, split_flag_inline, usage_err, write_stdout, CliError, CliResult, Parsed,
-    StatusFormat,
+    require_project_redacted, split_flag_inline, usage_err, write_stdout, CliError, CliResult,
+    Parsed, StatusFormat,
 };
 use crate::print_subcommand_help;
 
@@ -152,45 +150,11 @@ pub(super) fn take_draft_path_arg(
     Ok(PathBuf::from(val))
 }
 
-fn safe_project_err(err: &ProjectError) -> CliError {
-    // Emit path-free diagnostics so user-supplied `--repo`, `--data-dir`, or `cwd` bytes
-    // (including partial emails, dot-prefixed values, or long paths) never reach stderr.
-    match err {
-        ProjectError::DataDirUnavailable => usage_err(err.to_string()),
-        ProjectError::NotARepository(_) => {
-            usage_err("not inside a git repository; run `passdown init` inside a git repository")
-        }
-        ProjectError::NetworkFilesystem { fs_type, .. } => usage_err(format!(
-            "refusing to store Passdown data on network filesystem ({})",
-            redact_if_sensitive("fs_type", fs_type, 40)
-        )),
-        ProjectError::DataDirInsideRepository { .. } => {
-            usage_err("refusing to store Passdown data inside the repository")
-        }
-        ProjectError::InvalidGitMetadata { .. } => usage_err("invalid git metadata in repository"),
-        ProjectError::InvalidProjectConfig { .. } => usage_err("invalid project configuration"),
-        ProjectError::Io(_) => io_err("failed to access repository or data directory"),
-    }
-}
-
 pub(super) fn resolve_draft_project(
     repo: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> CliResult<(RepoInfo, ProjectConfig, ProjectPaths)> {
-    let repo_dir =
-        resolve_repo_dir(repo).map_err(|(code, _)| (code, "cannot determine cwd".to_owned()))?;
-    let data_root = resolve_data_dir(data_dir).map_err(|err| safe_project_err(&err))?;
-    match load_project(&repo_dir, &data_root).map_err(|err| safe_project_err(&err))? {
-        Some(found) => Ok(found),
-        None => match discover_repo(&repo_dir).map_err(|err| safe_project_err(&err))? {
-            None => Err(usage_err(
-                "not inside a git repository; run `passdown init` inside a git repository",
-            )),
-            Some(_) => Err(usage_err(
-                "Passdown is not turned on for this repository. Run `passdown init` first.",
-            )),
-        },
-    }
+    require_project_redacted(repo, data_dir)
 }
 
 pub(super) fn parse_draft_date(raw: &str) -> CliResult<CalendarDate> {
@@ -588,6 +552,31 @@ fn run_draft_approve(args: &[String]) -> CliResult<()> {
     }
 }
 
+pub(super) fn log_dismiss_sensitive_event(
+    event_log: &EventLog,
+    reason: Option<&str>,
+    summary: &str,
+) {
+    let reason_blocked =
+        reason.is_some_and(|raw| !scan_text("dismiss_reason", raw.trim()).is_empty());
+    let detail = if reason_blocked {
+        format!("blocked sensitive draft dismiss reason: {summary}")
+    } else {
+        format!("blocked sensitive stored draft during dismiss: {summary}")
+    };
+    log_event_best_effort(
+        event_log,
+        EventEntry::new(
+            current_unix_secs(),
+            EventKind::Skipped,
+            None,
+            None,
+            Some("draft".to_owned()),
+            detail,
+        ),
+    );
+}
+
 fn run_draft_dismiss(args: &[String]) -> CliResult<()> {
     let Parsed::Value(parsed) = parse_draft_id_args(args, "draft dismiss", false, true)? else {
         return write_stdout(DRAFT_USAGE_DISMISS);
@@ -603,17 +592,7 @@ fn run_draft_dismiss(args: &[String]) -> CliResult<()> {
     let outcome = dismiss_draft_with_reason(&paths.state_dir, raw_id, parsed.reason.as_deref())
         .map_err(|err| {
             if let DraftError::SensitiveContent(ref summary) = err {
-                log_event_best_effort(
-                    &event_log,
-                    EventEntry::new(
-                        current_unix_secs(),
-                        EventKind::Skipped,
-                        None,
-                        None,
-                        Some("draft".to_owned()),
-                        format!("blocked sensitive draft dismiss reason: {summary}"),
-                    ),
-                );
+                log_dismiss_sensitive_event(&event_log, parsed.reason.as_deref(), summary);
             }
             draft_err(&err)
         })?;

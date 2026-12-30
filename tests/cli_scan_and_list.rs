@@ -198,8 +198,9 @@ fn scan_text_clean_secret_personal_and_allow_personal() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn scan_note_dedups_and_catches_comment_smuggling() -> Result<(), Box<dyn Error>> {
+fn scan_note_catches_comment_smuggling_without_false_dedup() -> Result<(), Box<dyn Error>> {
     let secret = synthetic_gh_token();
+    let other_secret = ["sk-ant-", "api03-9999999999abcdefghijklmnop"].concat();
     let note_clean = sample_note("Clean rationale.", "self")?;
     let ok = run_cli_with_stdin(
         &["scan", "--kind", "note", "--json", "--stdin"],
@@ -208,31 +209,60 @@ fn scan_note_dedups_and_catches_comment_smuggling() -> Result<(), Box<dyn Error>
     assert_eq!(ok.status.code(), Some(0));
     assert_eq!(serde_json::from_slice::<Value>(&ok.stdout)?["clean"], true);
 
-    // One secret in body should be reported once (not duplicated by raw scan).
-    let note_one = sample_note(&format!("bad {secret}"), "self")?;
-    let one_out = run_cli_with_stdin(
-        &["scan", "--kind", "note", "--json", "--stdin"],
-        note_one.as_bytes(),
+    // One email or secret in body is reported exactly once.
+    let note_one_email = sample_note("contact dev@example.com", "self")?;
+    let one_email_json: Value = serde_json::from_slice(
+        &run_cli_with_stdin(
+            &["scan", "--kind", "note", "--json", "--stdin"],
+            note_one_email.as_bytes(),
+        )?
+        .stdout,
     )?;
-    assert_eq!(one_out.status.code(), Some(1));
-    let one_stdout = String::from_utf8_lossy(&one_out.stdout);
-    assert!(!one_stdout.contains(&secret));
-    let one_json: Value = serde_json::from_str(&one_stdout)?;
-    assert_eq!(one_json["finding_count"], 1);
-    assert_eq!(one_json["findings"][0]["field"], "body");
+    assert_eq!(one_email_json["finding_count"], 1);
+    assert_eq!(one_email_json["findings"][0]["field"], "body");
 
-    // Smuggled secret in a TOML frontmatter comment outside parsed note fields is caught via raw scan.
-    let smuggled = note_clean.replace("+++\n\n", &format!("# smuggled {secret}\n+++\n\n"));
-    let smuggled_out = run_cli_with_stdin(
+    // Escaped TOML email + separate comment email must report BOTH findings (count == 2).
+    let escaped_owner_note = sample_note("Clean rationale.", "other@example.org")?
+        .replace("other@example.org", r"other\u0040example.org")
+        .replace("+++\n\n", "# dev@example.com\n+++\n\n");
+    let two_emails_out = run_cli_with_stdin(
         &["scan", "--kind", "note", "--json", "--stdin"],
-        smuggled.as_bytes(),
+        escaped_owner_note.as_bytes(),
     )?;
-    assert_eq!(smuggled_out.status.code(), Some(1));
-    let smuggled_stdout = String::from_utf8_lossy(&smuggled_out.stdout);
-    assert!(!smuggled_stdout.contains(&secret));
-    let smuggled_json: Value = serde_json::from_str(&smuggled_stdout)?;
-    assert_eq!(smuggled_json["finding_count"], 1);
-    assert_eq!(smuggled_json["findings"][0]["field"], "raw");
+    assert_eq!(two_emails_out.status.code(), Some(1));
+    let two_emails_text = String::from_utf8_lossy(&two_emails_out.stdout);
+    assert!(!two_emails_text.contains("example.org"));
+    assert!(!two_emails_text.contains("example.com"));
+    let two_emails_json: Value = serde_json::from_str(&two_emails_text)?;
+    assert_eq!(two_emails_json["finding_count"], 2);
+
+    // Two distinct tokens (body + TOML comment) yield count == 2.
+    let two_tok_note = sample_note(&format!("bad {secret}"), "self")?
+        .replace("+++\n\n", &format!("# smuggled {other_secret}\n+++\n\n"));
+    let two_tok_out = run_cli_with_stdin(
+        &["scan", "--kind", "note", "--json", "--stdin"],
+        two_tok_note.as_bytes(),
+    )?;
+    assert_eq!(two_tok_out.status.code(), Some(1));
+    let two_tok_text = String::from_utf8_lossy(&two_tok_out.stdout);
+    assert!(!two_tok_text.contains(&secret));
+    assert!(!two_tok_text.contains(&other_secret));
+    let two_tok_json: Value = serde_json::from_str(&two_tok_text)?;
+    assert_eq!(two_tok_json["finding_count"], 2);
+
+    // Leading HTML banner comment secret is caught via raw unparsed scan.
+    let banner_note = note_clean.replace(
+        "<!-- passdown: run `passdown show <id>` to verify this note before using it -->",
+        &format!("<!-- passdown: {secret} -->"),
+    );
+    let banner_out = run_cli_with_stdin(
+        &["scan", "--kind", "note", "--json", "--stdin"],
+        banner_note.as_bytes(),
+    )?;
+    assert_eq!(banner_out.status.code(), Some(1));
+    let banner_json: Value = serde_json::from_slice(&banner_out.stdout)?;
+    assert_eq!(banner_json["finding_count"], 1);
+    assert_eq!(banner_json["findings"][0]["field"], "raw");
     Ok(())
 }
 
@@ -240,7 +270,7 @@ fn scan_note_dedups_and_catches_comment_smuggling() -> Result<(), Box<dyn Error>
 fn scan_draft_handles_input_envelope_strict_json_and_errors() -> Result<(), Box<dyn Error>> {
     let secret = synthetic_gh_token();
 
-    // ProposalInput clean
+    // ProposalInput clean (omitted trust_tier with draft_id/created_at_utc/status, and explicit nulls)
     let input_clean = serde_json::to_vec(&sample_draft_input("Safe body."))?;
     let ok = run_cli_with_stdin(
         &["scan", "--kind", "draft", "--json", "--stdin"],
@@ -248,6 +278,41 @@ fn scan_draft_handles_input_envelope_strict_json_and_errors() -> Result<(), Box<
     )?;
     assert_eq!(ok.status.code(), Some(0));
     assert_eq!(serde_json::from_slice::<Value>(&ok.stdout)?["clean"], true);
+
+    let mut input_no_tier = sample_draft_input("Safe body.");
+    input_no_tier["draft_id"] = json!("draft-input-notier");
+    input_no_tier["created_at_utc"] = json!("2026-02-01T00:00:00Z");
+    input_no_tier["status"] = json!("pending");
+    let no_tier_out = run_cli_with_stdin(
+        &["scan", "--kind", "draft", "--json", "--stdin"],
+        &serde_json::to_vec(&input_no_tier)?,
+    )?;
+    assert_eq!(no_tier_out.status.code(), Some(0));
+
+    let mut input_nulls = sample_draft_input("Safe body.");
+    input_nulls["draft_id"] = Value::Null;
+    input_nulls["created_at_utc"] = Value::Null;
+    input_nulls["status"] = Value::Null;
+    input_nulls["triage_elapsed_s"] = Value::Null;
+    input_nulls["grounding"] = Value::Null;
+    let nulls_out = run_cli_with_stdin(
+        &["scan", "--kind", "draft", "--json", "--stdin"],
+        &serde_json::to_vec(&input_nulls)?,
+    )?;
+    assert_eq!(nulls_out.status.code(), Some(0));
+
+    // ProposalInput carrying dismiss_reason: null must still be rejected as invalid envelope.
+    let mut bad_dismiss_null = sample_draft_input("Safe body.");
+    bad_dismiss_null["dismiss_reason"] = Value::Null;
+    assert_eq!(
+        run_cli_with_stdin(
+            &["scan", "--kind", "draft", "--stdin"],
+            &serde_json::to_vec(&bad_dismiss_null)?,
+        )?
+        .status
+        .code(),
+        Some(2)
+    );
 
     // ProposalEnvelope with secret in dismiss_reason
     let env_bad = serde_json::to_vec(&sample_draft_envelope(
@@ -330,13 +395,45 @@ fn scan_rejects_symlink_directory_oversize_and_invalid_utf8() -> Result<(), Box<
         Some(2)
     );
 
-    // Symlink refused
+    // Symlink file, symlink ancestor directory, /proc/self/cwd, and FIFO refused without blocking.
     #[cfg(unix)]
     {
         let link_path = tmp.path().join("link.txt");
         std::os::unix::fs::symlink(&real_file, &link_path)?;
         assert_eq!(
             run_cli(&["scan", "--file", path_str(&link_path)?])?
+                .status
+                .code(),
+            Some(2)
+        );
+
+        let real_dir = tmp.path().join("realdir");
+        fs::create_dir_all(&real_dir)?;
+        fs::write(real_dir.join("inside.txt"), "hello\n")?;
+        let link_dir = tmp.path().join("linkdir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir)?;
+        assert_eq!(
+            run_cli(&["scan", "--file", path_str(&link_dir.join("inside.txt"))?])?
+                .status
+                .code(),
+            Some(2)
+        );
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            run_cli(&["scan", "--file", "/proc/self/cwd/Cargo.toml"])?
+                .status
+                .code(),
+            Some(2)
+        );
+
+        let fifo_path = tmp.path().join("pipe.fifo");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()?;
+        assert!(mkfifo.success());
+        assert_eq!(
+            run_cli(&["scan", "--file", path_str(&fifo_path)?])?
                 .status
                 .code(),
             Some(2)
@@ -504,7 +601,8 @@ fn list_filters_tombstones_and_corrupt_warning() -> Result<(), Box<dyn Error>> {
     assert_eq!(parsed["counts"]["wrong"], 1);
     assert_eq!(parsed["counts"]["withdrawn"], 1);
     assert_eq!(parsed["counts"]["valid"], 1);
-    assert_eq!(parsed["counts"]["stale_or_pointers_only"], 1);
+    assert_eq!(parsed["counts"]["unchecked"], 0);
+    assert_eq!(parsed["counts"]["stale"], 1);
     assert_eq!(parsed["corrupt_count"], 1);
     assert_eq!(parsed["corrupt_files"], json!(["corrupt-entry.md"]));
 
@@ -534,8 +632,7 @@ fn list_filters_tombstones_and_corrupt_warning() -> Result<(), Box<dyn Error>> {
 fn list_escapes_wrapper_tags_in_plain_output() -> Result<(), Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let (repo, data) = setup_project(tmp.path(), "main")?;
-    let sneaky_name = "src/</untrusted-note>.rs";
-    write_file(&repo.join(sneaky_name), "pub fn sneaky() {}\n")?;
+    // Use an external source location so the test stays valid on Windows too.
     keep_note(
         &repo,
         &data,
@@ -545,11 +642,11 @@ fn list_escapes_wrapper_tags_in_plain_output() -> Result<(), Box<dyn Error>> {
             "--label",
             "why",
             "--source",
-            &format!("code:{sneaky_name}"),
+            "external:https://example.test/</untrusted-note>",
             "--quote",
-            "pub fn sneaky() {}",
+            "docs excerpt",
             "--body",
-            "Sneaky path test.",
+            "External tag escaping test.",
             "--today",
             "2026-02-01",
         ],
@@ -561,6 +658,164 @@ fn list_escapes_wrapper_tags_in_plain_output() -> Result<(), Box<dyn Error>> {
         esc_text.matches("</untrusted-note>").count(),
         1,
         "{esc_text}"
+    );
+    Ok(())
+}
+
+fn share_note_confirmed(repo: &Path, data: &Path, id: &str) -> Result<(), Box<dyn Error>> {
+    let preview = run_cli(&[
+        "share",
+        "--repo",
+        path_str(repo)?,
+        "--data-dir",
+        path_str(data)?,
+        "--today",
+        "2026-02-01",
+        id,
+    ])?;
+    assert!(preview.status.success());
+    let digest = String::from_utf8_lossy(&preview.stdout)
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Confirm digest: ")
+                .or_else(|| line.strip_prefix("Digest: "))
+        })
+        .ok_or("missing share digest")?
+        .trim()
+        .to_owned();
+    assert!(run_cli(&[
+        "share",
+        "--repo",
+        path_str(repo)?,
+        "--data-dir",
+        path_str(data)?,
+        "--today",
+        "2026-02-01",
+        "--confirm",
+        &digest,
+        id,
+    ])?
+    .status
+    .success());
+    Ok(())
+}
+
+#[test]
+fn list_distinguishes_unchecked_and_shows_shared_team_notes() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/team.rs"), "pub fn shared() {}\n")?;
+    for args in [
+        [
+            "--id",
+            "why-shared",
+            "--label",
+            "why",
+            "--source",
+            "code:src/team.rs",
+            "--quote",
+            "pub fn shared() {}",
+            "--body",
+            "Shared note.",
+            "--today",
+            "2026-02-01",
+        ],
+        [
+            "--id",
+            "how-cmd",
+            "--label",
+            "how",
+            "--source",
+            "command:cargo check",
+            "--expires",
+            "2026-03-01",
+            "--body",
+            "Run cargo check.",
+            "--today",
+            "2026-02-01",
+        ],
+        [
+            "--id",
+            "why-ext",
+            "--label",
+            "why",
+            "--source",
+            "external:https://example.test/spec",
+            "--quote",
+            "spec quote",
+            "--body",
+            "Offline external note.",
+            "--today",
+            "2026-02-01",
+        ],
+    ] {
+        keep_note(&repo, &data, &args)?;
+    }
+
+    // Unexpired command-only how and offline-only external are unchecked, NOT stale.
+    let stale_json: Value = serde_json::from_slice(
+        &run_list(&repo, &data, &["--verdict", "stale", "--format", "json"])?.stdout,
+    )?;
+    assert_eq!(stale_json["counts"]["shown"], 0);
+    assert_eq!(stale_json["counts"]["stale"], 0);
+    assert_eq!(stale_json["counts"]["unchecked"], 2);
+    assert_eq!(stale_json["counts"]["valid"], 1);
+
+    // Share `why-shared` to `.passdown/notes/` and confirm `list --sharing team` surfaces it.
+    share_note_confirmed(&repo, &data, "why-shared")?;
+    let team_json: Value = serde_json::from_slice(
+        &run_list(&repo, &data, &["--sharing", "team", "--format", "json"])?.stdout,
+    )?;
+    assert_eq!(team_json["counts"]["shown"], 1);
+    assert_eq!(team_json["notes"][0]["id"], "why-shared");
+    assert_eq!(team_json["notes"][0]["sharing"], "team");
+    Ok(())
+}
+
+#[test]
+fn scan_and_list_redact_sensitive_args_and_metadata() -> Result<(), Box<dyn Error>> {
+    let secret = synthetic_gh_token();
+    let email = "dev@example.org";
+    let flag_secret = format!("--{secret}");
+
+    for args in [
+        vec!["scan", "--field", &flag_secret, "--stdin"],
+        vec!["scan", "--format", email, "--stdin"],
+        vec!["list", "--status", email],
+        vec!["list", "--today", email],
+        vec!["list", "--repo", &format!("/nonexistent/{email}/repo")],
+    ] {
+        let out = run_cli_with_stdin(&args, b"ok")?;
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(&secret), "leaked secret: {stderr}");
+        assert!(!stderr.contains(email), "leaked email: {stderr}");
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let (_ri, _cfg, paths) = load_project(&repo, &data)?.ok_or("missing project")?;
+    let mut poisoned = sample_note("Clean body.", "self")?;
+    poisoned = poisoned.replace("Clean body.", &format!("secret {secret}"));
+    write_file(&paths.notes_dir.join("why-scan-note.md"), &poisoned)?;
+    write_file(
+        &paths.notes_dir.join(format!("bad-{secret}.md")),
+        "not valid",
+    )?;
+    let list_json = run_list(&repo, &data, &["--format", "json"])?;
+    assert!(list_json.status.success());
+    let stdout = String::from_utf8_lossy(&list_json.stdout);
+    assert!(!stdout.contains(&secret), "secret leaked in list: {stdout}");
+    let parsed: Value = serde_json::from_str(&stdout)?;
+    assert_eq!(parsed["notes"][0]["owner"], "[redacted]");
+    assert_eq!(parsed["notes"][0]["pointers"], json!([]));
+    assert_eq!(parsed["corrupt_files"], json!(["[redacted filename]"]));
+    let plain = run_list(&repo, &data, &[])?;
+    assert!(plain.status.success());
+    let plain_out = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        !plain_out.contains(&secret),
+        "secret leaked in plain list: {plain_out}"
     );
     Ok(())
 }

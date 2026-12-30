@@ -521,6 +521,61 @@ impl NoteStore {
         })
     }
 
+    /// Return active [`Sharing::Team`] notes discovered across valid layers,
+    /// keyed by note ID (first valid layer wins; corrupt notes excluded).
+    ///
+    /// Callers that display team notes should still enforce `Withdrawn` and
+    /// `Wrong` precedence from [`Self::load_all_layered`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] if `self.notes_dir` cannot be enumerated for
+    /// a reason other than `NotFound`.
+    pub fn active_team_notes(
+        &self,
+        extra_notes_dirs: &[PathBuf],
+    ) -> Result<BTreeMap<String, Note>, StoreError> {
+        let mut seen_canon_dirs = BTreeSet::new();
+        if let Ok(canon) = fs::canonicalize(&self.notes_dir) {
+            seen_canon_dirs.insert(canon);
+        }
+        let mut team_notes = BTreeMap::new();
+        let (primary, mut corrupt_ids) = load_notes_dir_with_ids(&self.notes_dir, None)?;
+        for note in primary.notes {
+            if note.header.status == Status::Active && note.header.sharing == Sharing::Team {
+                team_notes
+                    .entry(note.header.id.as_str().to_owned())
+                    .or_insert(note);
+            }
+        }
+        for extra_dir in extra_notes_dirs {
+            let Ok(Some(canon)) = validate_extra_layer_dir(extra_dir) else {
+                continue;
+            };
+            if !seen_canon_dirs.insert(canon) {
+                continue;
+            }
+            let prefix = layer_corrupt_prefix(extra_dir);
+            if let Ok((report, layer_corrupt_ids)) =
+                load_notes_dir_with_ids(extra_dir, Some(&prefix))
+            {
+                corrupt_ids.extend(layer_corrupt_ids);
+                for note in report.notes {
+                    if note.header.status == Status::Active && note.header.sharing == Sharing::Team
+                    {
+                        team_notes
+                            .entry(note.header.id.as_str().to_owned())
+                            .or_insert(note);
+                    }
+                }
+            }
+        }
+        for id in &corrupt_ids {
+            team_notes.remove(id);
+        }
+        Ok(team_notes)
+    }
+
     /// Return the set of note IDs that have an active [`Sharing::Team`] copy
     /// in any valid layer (used by `passdown review` to avoid re-suggesting
     /// already-shared notes).
@@ -533,35 +588,10 @@ impl NoteStore {
         &self,
         extra_notes_dirs: &[PathBuf],
     ) -> Result<BTreeSet<String>, StoreError> {
-        let mut seen_canon_dirs = BTreeSet::new();
-        if let Ok(canon) = fs::canonicalize(&self.notes_dir) {
-            seen_canon_dirs.insert(canon);
-        }
-        let mut team_ids = BTreeSet::new();
-        let (primary, _) = load_notes_dir_with_ids(&self.notes_dir, None)?;
-        for note in primary.notes {
-            if note.header.status == Status::Active && note.header.sharing == Sharing::Team {
-                team_ids.insert(note.header.id.as_str().to_owned());
-            }
-        }
-        for extra_dir in extra_notes_dirs {
-            let Ok(Some(canon)) = validate_extra_layer_dir(extra_dir) else {
-                continue;
-            };
-            if !seen_canon_dirs.insert(canon) {
-                continue;
-            }
-            let prefix = layer_corrupt_prefix(extra_dir);
-            if let Ok((report, _)) = load_notes_dir_with_ids(extra_dir, Some(&prefix)) {
-                for note in report.notes {
-                    if note.header.status == Status::Active && note.header.sharing == Sharing::Team
-                    {
-                        team_ids.insert(note.header.id.as_str().to_owned());
-                    }
-                }
-            }
-        }
-        Ok(team_ids)
+        Ok(self
+            .active_team_notes(extra_notes_dirs)?
+            .into_keys()
+            .collect())
     }
 
     /// Load a single note by [`NoteId`] across `self.notes_dir` and

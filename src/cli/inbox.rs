@@ -10,15 +10,16 @@ use passdown::draft::{
 };
 use passdown::note::CalendarDate;
 use passdown::sanitize::{escape_wrapper_tags, sanitize_text};
-use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore};
+use passdown::store::{extra_notes_dirs, EventLog, NoteStore};
 
 use super::draft::{
-    draft_err, log_approved_draft_event, parse_draft_date, parse_draft_format, parse_status_filter,
-    resolve_draft_project, safe_line, take_draft_arg, take_draft_path_arg, write_json_line,
+    draft_err, log_approved_draft_event, log_dismiss_sensitive_event, parse_draft_date,
+    parse_draft_format, parse_status_filter, resolve_draft_project, safe_line, take_draft_arg,
+    take_draft_path_arg, write_json_line,
 };
 use super::{
-    current_unix_secs, current_utc_date, log_event_best_effort, reject_inline_value,
-    split_flag_inline, usage_err, write_stdout, CliResult, Parsed, StatusFormat,
+    current_utc_date, reject_inline_value, split_flag_inline, usage_err, write_stdout, CliResult,
+    Parsed, StatusFormat,
 };
 
 const INBOX_USAGE: &str = "Usage: passdown inbox [--list] [--status pending|approved|dismissed|all] [--format plain|json] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n";
@@ -472,17 +473,7 @@ fn dismiss_current_draft(
         }
         Err(err) => {
             if let DraftError::SensitiveContent(ref summary) = err {
-                log_event_best_effort(
-                    event_log,
-                    EventEntry::new(
-                        current_unix_secs(),
-                        EventKind::Skipped,
-                        None,
-                        None,
-                        Some("draft".to_owned()),
-                        format!("blocked sensitive draft dismiss reason: {summary}"),
-                    ),
-                );
+                log_dismiss_sensitive_event(event_log, reason, summary);
             }
             let safe_err =
                 escape_wrapper_tags(&redact_if_sensitive("error", &err.to_string(), 300));

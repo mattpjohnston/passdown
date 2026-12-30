@@ -671,9 +671,22 @@ pub fn is_safe_repo_relative_path(raw: &str) -> bool {
 /// Returns a [`NoteError`] if frontmatter is missing, malformed, or violates
 /// any structural invariant.
 pub fn parse_note(raw: &str) -> Result<Note, NoteError> {
+    parse_note_with_unparsed(raw).map(|(note, _)| note)
+}
+
+/// Parse a Markdown note with [`parse_note`] and also return any unparsed raw
+/// regions excluded from [`Note`] fields (the optional leading HTML banner and
+/// any TOML frontmatter comments joined by `\n`) so scanners can inspect them
+/// without heuristic deduplication.
+///
+/// # Errors
+///
+/// Returns a [`NoteError`] if frontmatter is missing, malformed, or violates
+/// any structural invariant.
+pub fn parse_note_with_unparsed(raw: &str) -> Result<(Note, Vec<String>), NoteError> {
     let without_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let normalized = normalize_line_endings(without_bom);
-    let (toml_text, body_raw) = split_frontmatter(&normalized)?;
+    let (banner, toml_text, body_raw) = split_frontmatter_with_banner(&normalized)?;
     let header: NoteHeader = toml::from_str(toml_text).map_err(|err| {
         let msg = sanitize_or_redact_secret(
             "frontmatter",
@@ -691,7 +704,15 @@ pub fn parse_note(raw: &str) -> Result<Note, NoteError> {
     })?;
     let body = body_raw.trim().to_owned();
     validate_note(&header, &body)?;
-    Ok(Note { header, body })
+    let mut unparsed = Vec::new();
+    if let Some(banner_line) = banner {
+        unparsed.push(banner_line.to_owned());
+    }
+    let comments = extract_toml_comments(toml_text);
+    if !comments.is_empty() {
+        unparsed.push(comments.join("\n"));
+    }
+    Ok((Note { header, body }, unparsed))
 }
 
 /// Validate and serialize a [`Note`] to canonical Markdown with `+++` TOML
@@ -1040,11 +1061,13 @@ pub fn load_note_by_id(notes_dir: &Path, id: &NoteId) -> Result<Note, NoteError>
     Ok(note)
 }
 
-fn split_frontmatter(normalized: &str) -> Result<(&str, &str), NoteError> {
-    let mut cursor = normalized;
-    if let Some(rest) = skip_optional_banner(cursor) {
-        cursor = rest;
-    }
+fn split_frontmatter_with_banner(
+    normalized: &str,
+) -> Result<(Option<&str>, &str, &str), NoteError> {
+    let (banner, cursor) = match skip_optional_banner_split(normalized) {
+        Some((b, rest)) => (Some(b), rest),
+        None => (None, normalized),
+    };
     let after_open = cursor
         .strip_prefix("+++\n")
         .ok_or(NoteError::MissingFrontmatter)?;
@@ -1058,14 +1081,14 @@ fn split_frontmatter(normalized: &str) -> Result<(&str, &str), NoteError> {
             let body_part = after_open
                 .get(offset + line.len()..)
                 .ok_or(NoteError::MissingFrontmatter)?;
-            return Ok((toml_part, body_part));
+            return Ok((banner, toml_part, body_part));
         }
         offset += line.len();
     }
     Err(NoteError::MissingFrontmatter)
 }
 
-fn skip_optional_banner(text: &str) -> Option<&str> {
+fn skip_optional_banner_split(text: &str) -> Option<(&str, &str)> {
     let first_line_end = text.find('\n')?;
     let first_line = text.get(..first_line_end)?.trim();
     if first_line.starts_with("<!--") && first_line.ends_with("-->") {
@@ -1073,10 +1096,99 @@ fn skip_optional_banner(text: &str) -> Option<&str> {
         while let Some(next) = rest.strip_prefix('\n') {
             rest = next;
         }
-        Some(rest)
+        Some((first_line, rest))
     } else {
         None
     }
+}
+
+fn extract_toml_comments(toml_text: &str) -> Vec<String> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Normal,
+        BasicStr,
+        MultiBasicStr,
+        LiteralStr,
+        MultiLiteralStr,
+    }
+
+    let bytes = toml_text.as_bytes();
+    let mut state = State::Normal;
+    let mut i = 0usize;
+    let mut comments = Vec::new();
+
+    while let Some(&b) = bytes.get(i) {
+        match state {
+            State::Normal => {
+                if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    state = State::MultiBasicStr;
+                    i += 3;
+                } else if b == b'"' {
+                    state = State::BasicStr;
+                    i += 1;
+                } else if bytes.get(i..i + 3) == Some(b"'''") {
+                    state = State::MultiLiteralStr;
+                    i += 3;
+                } else if b == b'\'' {
+                    state = State::LiteralStr;
+                    i += 1;
+                } else if b == b'#' {
+                    let start = i;
+                    while bytes.get(i).is_some_and(|&c| c != b'\n') {
+                        i += 1;
+                    }
+                    if let Some(comment) = toml_text.get(start..i) {
+                        comments.push(comment.to_owned());
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::BasicStr => {
+                if b == b'\\' {
+                    i = i.saturating_add(2);
+                } else if b == b'"' {
+                    state = State::Normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            State::MultiBasicStr => {
+                if b == b'\\' {
+                    i = i.saturating_add(2);
+                } else if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'"') {
+                        run += 1;
+                    }
+                    state = State::Normal;
+                    i += run;
+                } else {
+                    i += 1;
+                }
+            }
+            State::LiteralStr => {
+                if b == b'\'' {
+                    state = State::Normal;
+                }
+                i += 1;
+            }
+            State::MultiLiteralStr => {
+                if bytes.get(i..i + 3) == Some(b"'''") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'\'') {
+                        run += 1;
+                    }
+                    state = State::Normal;
+                    i += run;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    comments
 }
 
 fn validate_note(header: &NoteHeader, body: &str) -> Result<(), NoteError> {

@@ -1,7 +1,6 @@
-use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use passdown::draft::{
@@ -9,7 +8,7 @@ use passdown::draft::{
     MAX_DRAFT_BYTES,
 };
 use passdown::hook_input::parse_hook_json;
-use passdown::note::{parse_note, MAX_NOTE_BYTES};
+use passdown::note::{parse_note_with_unparsed, MAX_NOTE_BYTES};
 use passdown::read_bounded;
 use passdown::secrets::{scan_note, scan_text, Finding, Severity};
 use passdown::HookInputError;
@@ -17,10 +16,15 @@ use serde_json::{json, Value};
 
 use super::{
     next_checked_arg_inline, parse_plain_json_format, reject_inline_value, split_flag_inline,
-    usage_err, write_stdout, CliResult, Parsed, StatusFormat,
+    usage_err, write_stdout_with_exit, CliResult, Parsed, StatusFormat,
 };
 
-const SCAN_USAGE: &str = "Usage: passdown scan [--json | --format json|plain] [--kind text|note|draft] [--allow-personal] [--field <name>] (--file <path> | --stdin | [--] <path|->)\n";
+const SCAN_USAGE: &str = "\
+Usage: passdown scan [--json | --format json|plain] [--kind text|note|draft] [--allow-personal] [--field <name>] (--file <path> | --stdin | [--] <path|->)
+
+Note: `--kind draft` performs strict JSON deserialization (rejecting duplicate keys and unknown
+fields) and sensitive-content scanning; it does not enforce full draft lifecycle/status validation.
+";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanKind {
@@ -43,7 +47,7 @@ struct ScanArgs {
 }
 
 pub(crate) fn print_scan_help() -> CliResult<()> {
-    write_stdout(SCAN_USAGE)
+    write_stdout_with_exit(SCAN_USAGE, ExitCode::from(2))
 }
 
 pub(crate) fn run_scan(args: &[String]) -> CliResult<()> {
@@ -74,6 +78,7 @@ pub(crate) fn run_scan(args: &[String]) -> CliResult<()> {
     let clean = findings.is_empty();
     let blocked = has_secrets || (has_personal_details && !parsed.allow_personal);
 
+    // Reserve exit code `1` strictly for blocked findings; output errors exit `2`.
     match parsed.format {
         StatusFormat::Json => {
             let payload = json!({
@@ -86,19 +91,19 @@ pub(crate) fn run_scan(args: &[String]) -> CliResult<()> {
                 "findings": findings,
             });
             let encoded = serde_json::to_string(&payload)
-                .map_err(|err| (ExitCode::from(1), format!("json error: {err}")))?;
-            write_stdout(&format!("{encoded}\n"))?;
+                .map_err(|err| usage_err(format!("json error: {err}")))?;
+            write_stdout_with_exit(&format!("{encoded}\n"), ExitCode::from(2))?;
         }
         StatusFormat::Plain => {
             if clean {
-                write_stdout("clean\n")?;
+                write_stdout_with_exit("clean\n", ExitCode::from(2))?;
             } else {
                 let mut out = String::new();
                 for finding in &findings {
                     out.push_str(&finding.to_string());
                     out.push('\n');
                 }
-                write_stdout(&out)?;
+                write_stdout_with_exit(&out, ExitCode::from(2))?;
             }
         }
     }
@@ -260,8 +265,63 @@ fn read_scan_input(source: &ScanSource, max_bytes: usize) -> CliResult<Vec<u8>> 
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_alias(path: &Path) -> bool {
+    let expected = match path.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    fs::read_link(path).is_ok_and(|target| target == Path::new(expected))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_system_root_alias(_path: &Path) -> bool {
+    false
+}
+
+fn reject_symlink_ancestors(path: &Path, display: &str) -> CliResult<()> {
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp);
+        if !matches!(comp, Component::Normal(_)) || is_macos_system_root_alias(&prefix) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&prefix).map_err(|err| {
+            usage_err(format!(
+                "cannot inspect input path {display}: {}",
+                redact_if_sensitive("error", &err.to_string(), 200)
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(usage_err(format!(
+                "refusing symlink in input path {display}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn open_scan_file_safe(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    // Verified against Linux `bits/fcntl-linux.h`: O_NONBLOCK = 0o4000, O_NOFOLLOW = 0o400000.
+    // Prevents blocking on a FIFO swap and following a final-component symlink race.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o4000 | 0o400_000);
+    }
+    opts.open(path)
+}
+
 fn read_scan_file_checked(path: &Path, max_bytes: usize) -> CliResult<Vec<u8>> {
     let display = redact_if_sensitive("path", &path.display().to_string(), 160);
+    reject_symlink_ancestors(path, &display)?;
     let pre_meta = fs::symlink_metadata(path).map_err(|err| {
         usage_err(format!(
             "cannot inspect input file {display}: {}",
@@ -276,7 +336,7 @@ fn read_scan_file_checked(path: &Path, max_bytes: usize) -> CliResult<Vec<u8>> {
             "refusing non-regular input file {display}"
         )));
     }
-    let file = File::open(path).map_err(|err| {
+    let file = open_scan_file_safe(path).map_err(|err| {
         usage_err(format!(
             "failed to open input file {display}: {}",
             redact_if_sensitive("error", &err.to_string(), 200)
@@ -314,34 +374,24 @@ fn read_scan_file_checked(path: &Path, max_bytes: usize) -> CliResult<Vec<u8>> {
 }
 
 fn scan_note_and_raw(text: &str) -> CliResult<Vec<Finding>> {
-    let note = parse_note(text).map_err(|err| {
+    let (note, unparsed) = parse_note_with_unparsed(text).map_err(|err| {
         usage_err(format!(
             "invalid note: {}",
             redact_if_sensitive("error", &err.to_string(), 200)
         ))
     })?;
     let mut findings = scan_note(&note).findings;
-    let mut counts: HashMap<(&'static str, Severity, String), usize> = HashMap::new();
-    for finding in &findings {
-        *counts
-            .entry((finding.rule, finding.severity, finding.preview.clone()))
-            .or_insert(0) += 1;
-    }
-    for raw_finding in scan_text("raw", text) {
-        let key = (
-            raw_finding.rule,
-            raw_finding.severity,
-            raw_finding.preview.clone(),
-        );
-        if let Some(remaining) = counts.get_mut(&key) {
-            if *remaining > 0 {
-                *remaining -= 1;
-                continue;
-            }
-        }
-        findings.push(raw_finding);
+    for region in unparsed {
+        findings.extend(scan_text("raw", &region));
     }
     Ok(findings)
+}
+
+fn invalid_draft_json_err(err: &serde_json::Error) -> super::CliError {
+    usage_err(format!(
+        "invalid draft JSON: {}",
+        redact_if_sensitive("error", &err.to_string(), 200)
+    ))
 }
 
 fn scan_draft_payload(raw: &[u8]) -> CliResult<Vec<Finding>> {
@@ -354,38 +404,63 @@ fn scan_draft_payload(raw: &[u8]) -> CliResult<Vec<Finding>> {
             redact_if_sensitive("error", &other.to_string(), 200)
         )),
     })?;
-    let has_envelope_shape = map.contains_key("dismiss_reason")
-        || (map.contains_key("draft_id")
-            && map.contains_key("created_at_utc")
-            && map.contains_key("status"));
-    let envelope = if has_envelope_shape {
-        serde_json::from_value::<ProposalEnvelope>(Value::Object(map)).map_err(|err| {
-            usage_err(format!(
-                "invalid draft JSON: {}",
-                redact_if_sensitive("error", &err.to_string(), 200)
-            ))
-        })?
+    let has_dismiss_reason = map.contains_key("dismiss_reason");
+    let value = Value::Object(map);
+    let envelope = if has_dismiss_reason {
+        serde_json::from_value::<ProposalEnvelope>(value)
+            .map_err(|err| invalid_draft_json_err(&err))?
+    } else if let Ok(env) = serde_json::from_value::<ProposalEnvelope>(value.clone()) {
+        env
     } else {
-        let input = serde_json::from_value::<ProposalInput>(Value::Object(map)).map_err(|err| {
-            usage_err(format!(
-                "invalid draft JSON: {}",
-                redact_if_sensitive("error", &err.to_string(), 200)
-            ))
-        })?;
-        ProposalEnvelope {
-            schema_version: input.schema_version,
-            draft_id: input.draft_id.unwrap_or_default(),
-            proposal_kind: input.proposal_kind,
-            trust_tier: input.trust_tier,
-            status: input.status.unwrap_or(DraftStatus::Pending),
-            created_at_utc: input.created_at_utc.unwrap_or_default(),
-            triage_elapsed_s: input.triage_elapsed_s,
-            dismiss_reason: None,
-            provenance: input.provenance,
-            anchor: input.anchor,
-            grounding: input.grounding,
-            note: input.note,
-        }
+        let input = serde_json::from_value::<ProposalInput>(value)
+            .map_err(|err| invalid_draft_json_err(&err))?;
+        proposal_input_to_envelope(input)
     };
     Ok(collect_envelope_findings(&envelope))
+}
+
+fn proposal_input_to_envelope(input: ProposalInput) -> ProposalEnvelope {
+    ProposalEnvelope {
+        schema_version: input.schema_version,
+        draft_id: input.draft_id.unwrap_or_default(),
+        proposal_kind: input.proposal_kind,
+        trust_tier: input.trust_tier,
+        status: input.status.unwrap_or(DraftStatus::Pending),
+        created_at_utc: input.created_at_utc.unwrap_or_default(),
+        triage_elapsed_s: input.triage_elapsed_s,
+        dismiss_reason: None,
+        provenance: input.provenance,
+        anchor: input.anchor,
+        grounding: input.grounding,
+        note: input.note,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::write_stdout_to;
+    use std::io::{self, Write};
+    use std::process::ExitCode;
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "simulated write failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_stdout_exit_code_maps_would_block_to_two_and_ignores_broken_pipe() {
+        let mut would_block = FailingWriter(io::ErrorKind::WouldBlock);
+        let err = write_stdout_to(&mut would_block, "clean\n", ExitCode::from(2));
+        assert!(matches!(err, Err((code, _)) if code == ExitCode::from(2)));
+
+        let mut broken_pipe = FailingWriter(io::ErrorKind::BrokenPipe);
+        assert!(write_stdout_to(&mut broken_pipe, "clean\n", ExitCode::from(2)).is_ok());
+    }
 }
