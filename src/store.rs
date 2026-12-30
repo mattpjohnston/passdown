@@ -334,12 +334,38 @@ impl NoteStore {
         self.save_note_with_policy(note, true)
     }
 
+    pub(crate) fn save_note_locked(
+        &self,
+        lock: &ProjectLock,
+        note: &Note,
+    ) -> Result<PathBuf, StoreError> {
+        self.save_note_with_policy_locked(lock, note, false)
+    }
+
+    pub(crate) fn replace_note_locked(
+        &self,
+        lock: &ProjectLock,
+        note: &Note,
+    ) -> Result<PathBuf, StoreError> {
+        self.save_note_with_policy_locked(lock, note, true)
+    }
+
     fn save_note_with_policy(
         &self,
         note: &Note,
         allow_overwrite_wrong: bool,
     ) -> Result<PathBuf, StoreError> {
-        let _lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
+        let lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
+        self.save_note_with_policy_locked(&lock, note, allow_overwrite_wrong)
+    }
+
+    fn save_note_with_policy_locked(
+        &self,
+        lock: &ProjectLock,
+        note: &Note,
+        allow_overwrite_wrong: bool,
+    ) -> Result<PathBuf, StoreError> {
+        self.assert_lock_matches(lock)?;
         let path = self.note_path(&note.header.id);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -685,7 +711,18 @@ impl NoteStore {
         reason: Option<String>,
         extra_notes_dirs: &[PathBuf],
     ) -> Result<Note, StoreError> {
-        let _lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
+        let lock = ProjectLock::acquire(&self.state_dir, DEFAULT_LOCK_TIMEOUT)?;
+        self.withdraw_note_layered_locked(&lock, id, reason, extra_notes_dirs)
+    }
+
+    pub(crate) fn withdraw_note_layered_locked(
+        &self,
+        lock: &ProjectLock,
+        id: &NoteId,
+        reason: Option<String>,
+        extra_notes_dirs: &[PathBuf],
+    ) -> Result<Note, StoreError> {
+        self.assert_lock_matches(lock)?;
         let mut note = self
             .load_by_id_layered(id, extra_notes_dirs)?
             .ok_or_else(|| StoreError::note_not_found(id.as_str()))?;
@@ -701,6 +738,15 @@ impl NoteStore {
         let path = self.note_path(id);
         write_verified_note(&path, &note)?;
         Ok(note)
+    }
+
+    fn assert_lock_matches(&self, lock: &ProjectLock) -> Result<(), StoreError> {
+        if lock.path() != self.state_dir.join(LOCK_FILE_NAME) {
+            return Err(StoreError::InvalidPath(
+                "project lock does not match store state_dir".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Mark an existing note as [`Status::Wrong`] with an optional sanitized

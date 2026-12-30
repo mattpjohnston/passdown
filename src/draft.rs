@@ -1,0 +1,1403 @@
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+use crate::hook_input::{parse_hook_json, read_bounded, HookInputError};
+use crate::note::{
+    is_safe_repo_relative_path, validate_keep_inputs, validate_quotes_for_source, CalendarDate,
+    Evidence, Label, Note, NoteError, NoteHeader, NoteId, PinKind, PinTarget, Sharing, Source,
+    SourceKind, Status,
+};
+use crate::sanitize::sanitize_single_line_capped;
+use crate::secrets::{format_findings_summary, has_secret_text, scan_text, Finding};
+use crate::section::{is_valid_sha256_hex, normalize_line_endings, sha256_hex};
+use crate::store::{write_atomic_private, NoteStore, ProjectLock, StoreError};
+use crate::truth_check::{
+    check_note, resolve_repo_file_checked, Audience, CheckOptions, Verdict, MAX_SOURCE_BYTES,
+};
+
+/// Current proposal envelope schema version.
+pub const DRAFT_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum accepted size of a single draft JSON payload or file (256 KiB).
+pub const MAX_DRAFT_BYTES: usize = 262_144;
+
+const DRAFT_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+const DRAFT_ID_PREFIX: &str = "draft-";
+const MAX_DRAFT_ID_LEN: usize = 64;
+
+/// Action proposed by a staged draft envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalKind {
+    NewNote,
+    RefreshNote,
+    RetireNote,
+}
+
+impl ProposalKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NewNote => "new_note",
+            Self::RefreshNote => "refresh_note",
+            Self::RetireNote => "retire_note",
+        }
+    }
+}
+
+/// Trust tier assigned to staged drafts.
+///
+/// Staged proposals are always untrusted until explicitly approved into
+/// `notes/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustTier {
+    #[default]
+    UntrustedDraft,
+}
+
+impl TrustTier {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UntrustedDraft => "untrusted_draft",
+        }
+    }
+}
+
+/// Lifecycle state of a draft in the private queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftStatus {
+    #[default]
+    Pending,
+    Approved,
+    Dismissed,
+}
+
+impl DraftStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Dismissed => "dismissed",
+        }
+    }
+}
+
+/// Validated draft identifier (`draft-[a-z0-9_-]{1,58}`, total length <= 64).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DraftId(String);
+
+impl DraftId {
+    /// Parse and validate a draft identifier as a safe single-component name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DraftError::InvalidDraftId`] when the prefix, length, or
+    /// character set is invalid.
+    pub fn parse(raw: &str) -> Result<Self, DraftError> {
+        let valid_len = raw.len() > DRAFT_ID_PREFIX.len() && raw.len() <= MAX_DRAFT_ID_LEN;
+        let suffix = raw.strip_prefix(DRAFT_ID_PREFIX).unwrap_or("");
+        let valid_suffix = !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !valid_len || !raw.starts_with(DRAFT_ID_PREFIX) || !valid_suffix {
+            let safe = if has_secret_text("draft_id", raw) {
+                "[redacted]".to_owned()
+            } else {
+                sanitize_single_line_capped(raw, 80)
+            };
+            return Err(DraftError::InvalidDraftId(safe));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DraftId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for DraftId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for DraftId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
+
+/// Origin metadata describing why a proposal was suggested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftProvenance {
+    pub origin_type: String,
+    pub origin_ref: String,
+    pub why_non_obvious: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_commit: Option<String>,
+}
+
+/// Source anchor metadata preserved on a proposal envelope for later wiring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftAnchor {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_hash_normalized: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<String>,
+}
+
+/// Grounding evidence computed by running Passdown verification against the repo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftGrounding {
+    pub verified: bool,
+    pub verdict: String,
+    pub pointers: Vec<String>,
+    pub passdown_version: String,
+    pub verified_at: CalendarDate,
+}
+
+/// Proposed note specification inside a [`ProposalEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftNoteSpec {
+    pub id: String,
+    pub label: Label,
+    pub source: String,
+    pub pin: String,
+    #[serde(default)]
+    pub extra_pins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<CalendarDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_phrase: Option<String>,
+    #[serde(default)]
+    pub not_read: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_note_id: Option<String>,
+}
+
+/// Stored unified `schema_version: 1` proposal envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalEnvelope {
+    pub schema_version: u32,
+    pub draft_id: String,
+    pub proposal_kind: ProposalKind,
+    pub trust_tier: TrustTier,
+    pub status: DraftStatus,
+    pub created_at_utc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_elapsed_s: Option<f64>,
+    pub provenance: DraftProvenance,
+    pub anchor: DraftAnchor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding: Option<DraftGrounding>,
+    pub note: DraftNoteSpec,
+}
+
+/// Caller-supplied proposal JSON accepted by `passdown draft add`.
+///
+/// Allows omitting `draft_id`, `trust_tier`, `status`, `created_at_utc`,
+/// `triage_elapsed_s`, and `grounding`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalInput {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub draft_id: Option<String>,
+    pub proposal_kind: ProposalKind,
+    #[serde(default)]
+    pub trust_tier: TrustTier,
+    #[serde(default)]
+    pub status: Option<DraftStatus>,
+    #[serde(default)]
+    pub created_at_utc: Option<String>,
+    #[serde(default)]
+    pub triage_elapsed_s: Option<f64>,
+    pub provenance: DraftProvenance,
+    pub anchor: DraftAnchor,
+    #[serde(default)]
+    pub grounding: Option<DraftGrounding>,
+    pub note: DraftNoteSpec,
+}
+
+/// Summary of a corrupt or unsafe file discovered while listing `drafts/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CorruptDraft {
+    pub file_name: String,
+    pub error: String,
+}
+
+/// Result of listing drafts from `<state-dir>/drafts/`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DraftListReport {
+    pub drafts: Vec<ProposalEnvelope>,
+    pub corrupt: Vec<CorruptDraft>,
+}
+
+/// Outcome of staging a proposal in the draft queue.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StageOutcome {
+    Staged(ProposalEnvelope),
+    UpdatedPending(ProposalEnvelope),
+    SkippedAlreadyTriaged(ProposalEnvelope),
+}
+
+/// Store mutation performed when approving a draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApproveAction {
+    Saved,
+    Replaced,
+    Withdrawn,
+}
+
+impl ApproveAction {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Saved => "saved",
+            Self::Replaced => "replaced",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+}
+
+/// Outcome of approving a pending draft.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApproveOutcome {
+    pub draft: ProposalEnvelope,
+    pub applied_note_id: NoteId,
+    pub action: ApproveAction,
+}
+
+/// Outcome of dismissing a draft.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DismissOutcome {
+    Dismissed(ProposalEnvelope),
+    AlreadyDismissed(ProposalEnvelope),
+}
+
+/// Errors returned by draft queue operations.
+#[derive(Debug, thiserror::Error)]
+pub enum DraftError {
+    #[error("draft I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+
+    #[error("note error: {0}")]
+    Note(#[from] NoteError),
+
+    #[error("invalid draft id {0:?}; expected draft-[a-z0-9_-]{{1,58}}")]
+    InvalidDraftId(String),
+
+    #[error("draft {0:?} not found")]
+    NotFound(String),
+
+    #[error("draft payload exceeds maximum size of {max_bytes} bytes")]
+    TooLarge { max_bytes: usize },
+
+    #[error("invalid draft JSON: {0}")]
+    InvalidJson(String),
+
+    #[error("unsupported draft schema_version {0}; expected {DRAFT_SCHEMA_VERSION}")]
+    UnsupportedSchemaVersion(u32),
+
+    #[error("refused draft due to sensitive content: {0}")]
+    SensitiveContent(String),
+
+    #[error("unsafe draft path: {0}")]
+    UnsafePath(String),
+
+    #[error("draft validation failed: {0}")]
+    Validation(String),
+
+    #[error("draft grounding failed: {0}")]
+    GroundingFailed(String),
+
+    #[error("draft cannot be approved because source drifted: {0}")]
+    DriftDetected(String),
+
+    #[error("invalid draft transition: {0}")]
+    InvalidTransition(String),
+
+    #[error("draft id mismatch: expected {expected:?}, found {found:?}")]
+    IdMismatch { expected: String, found: String },
+}
+
+/// Return the private draft queue directory (`<state-dir>/drafts`).
+#[must_use]
+pub fn drafts_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("drafts")
+}
+
+/// Compute deterministic `draft-<12 hex>` from project ID and proposal identity.
+#[must_use]
+pub fn compute_draft_id(
+    project_id: &str,
+    proposal_kind: ProposalKind,
+    note: &DraftNoteSpec,
+) -> DraftId {
+    let seed = format!(
+        "{project_id}|{}|{}|{}|{}",
+        proposal_kind.as_str(),
+        note.id,
+        note.source,
+        note.quote.as_deref().unwrap_or("")
+    );
+    let digest = sha256_hex(seed.as_bytes());
+    let short_hex = digest.get(..12).unwrap_or(&digest);
+    DraftId(format!("{DRAFT_ID_PREFIX}{short_hex}"))
+}
+
+/// Parse raw draft JSON bytes into a [`ProposalInput`], rejecting oversized
+/// payloads, invalid UTF-8, duplicate keys, trailing bytes, and unknown fields.
+///
+/// # Errors
+///
+/// Returns [`DraftError::TooLarge`] or [`DraftError::InvalidJson`] on failure.
+pub fn parse_proposal_input(raw: &[u8]) -> Result<ProposalInput, DraftError> {
+    parse_strict_json_struct(raw)
+}
+
+/// Validate, ground, and stage a draft proposal into `<state-dir>/drafts/`.
+///
+/// If a draft with the same `draft_id` already exists with status `approved` or
+/// `dismissed`, it is left untouched and [`StageOutcome::SkippedAlreadyTriaged`]
+/// is returned.
+///
+/// # Errors
+///
+/// Returns [`DraftError`] if schema validation, secret/PII scanning, symlink
+/// checks, grounding verification, or atomic persistence fails.
+pub fn stage_draft(
+    repo_root: &Path,
+    project_id: &str,
+    store: &NoteStore,
+    extra_dirs: &[PathBuf],
+    raw_json: &[u8],
+    today: CalendarDate,
+) -> Result<StageOutcome, DraftError> {
+    let input = parse_proposal_input(raw_json)?;
+    if input.schema_version != DRAFT_SCHEMA_VERSION {
+        return Err(DraftError::UnsupportedSchemaVersion(input.schema_version));
+    }
+    if matches!(
+        input.status,
+        Some(DraftStatus::Approved | DraftStatus::Dismissed)
+    ) {
+        return Err(DraftError::Validation(
+            "newly staged drafts must have status \"pending\"".to_owned(),
+        ));
+    }
+    let draft_id = match &input.draft_id {
+        Some(raw) => DraftId::parse(raw)?,
+        None => compute_draft_id(project_id, input.proposal_kind, &input.note),
+    };
+    let input_omitted_created_at = input.created_at_utc.is_none();
+    let created_at_utc = match input.created_at_utc {
+        Some(ts) => {
+            validate_utc_rfc3339(&ts)?;
+            ts
+        }
+        None => format_utc_rfc3339(current_unix_secs())?,
+    };
+    let envelope = ProposalEnvelope {
+        schema_version: input.schema_version,
+        draft_id: draft_id.as_str().to_owned(),
+        proposal_kind: input.proposal_kind,
+        trust_tier: input.trust_tier,
+        status: DraftStatus::Pending,
+        created_at_utc,
+        triage_elapsed_s: input.triage_elapsed_s,
+        provenance: input.provenance,
+        anchor: input.anchor,
+        grounding: input.grounding,
+        note: input.note,
+    };
+
+    // Fail closed on secrets/PII and structural invariants before inspecting or
+    // writing queue state.
+    validate_envelope_static(&envelope)?;
+    scan_envelope_fail_closed(&envelope)?;
+
+    let _lock = ProjectLock::acquire(store.state_dir(), DRAFT_LOCK_TIMEOUT)?;
+    let Some(dir) = ensure_safe_drafts_dir(store.state_dir(), true)? else {
+        return Err(DraftError::UnsafePath(
+            "could not initialize drafts directory".to_owned(),
+        ));
+    };
+    let path = draft_file_path(&dir, &draft_id);
+    let existing = read_existing_draft_if_present(&path, &draft_id)?;
+    if let Some(ref prev) = existing {
+        if matches!(prev.status, DraftStatus::Approved | DraftStatus::Dismissed) {
+            return Ok(StageOutcome::SkippedAlreadyTriaged(prev.clone()));
+        }
+    }
+
+    let mut staged = envelope;
+    if let Some(ref prev) = existing {
+        if input_omitted_created_at {
+            staged.created_at_utc.clone_from(&prev.created_at_utc);
+        }
+    }
+    let grounding = match staged.proposal_kind {
+        ProposalKind::NewNote => {
+            let note = build_note_from_spec(repo_root, &staged.note, today)?;
+            verify_note_valid(&note, repo_root, today, false)?
+        }
+        ProposalKind::RefreshNote => {
+            let note = build_note_from_spec(repo_root, &staged.note, today)?;
+            let target_id = resolve_target_note_id(&staged.note)?;
+            verify_target_exists(store, extra_dirs, &target_id)?;
+            verify_note_valid(&note, repo_root, today, false)?
+        }
+        ProposalKind::RetireNote => {
+            let target_id = resolve_target_note_id(&staged.note)?;
+            let target_note = verify_target_exists(store, extra_dirs, &target_id)?;
+            ground_retire_target(&target_note, repo_root, today)
+        }
+    };
+    staged.grounding = Some(grounding);
+    write_draft_envelope(&path, &staged)?;
+
+    if existing.is_some() {
+        Ok(StageOutcome::UpdatedPending(staged))
+    } else {
+        Ok(StageOutcome::Staged(staged))
+    }
+}
+
+/// List drafts from `<state-dir>/drafts/`, optionally filtered by `status`.
+///
+/// Returns drafts sorted deterministically by `draft_id`, along with safe
+/// redacted entries for any corrupt, symlinked, or oversized draft files.
+///
+/// # Errors
+///
+/// Returns [`DraftError::UnsafePath`] if `state_dir` or `drafts/` is a symlink
+/// or non-directory, or [`DraftError::Io`] if directory reading fails.
+pub fn list_drafts(
+    state_dir: &Path,
+    status_filter: Option<DraftStatus>,
+) -> Result<DraftListReport, DraftError> {
+    let Some(dir) = ensure_safe_drafts_dir(state_dir, false)? else {
+        return Ok(DraftListReport::default());
+    };
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(DraftListReport::default()),
+        Err(err) => return Err(DraftError::Io(err)),
+    };
+
+    let mut drafts = Vec::new();
+    let mut corrupt = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = file_name.strip_suffix(".json") else {
+            continue;
+        };
+        let safe_name = if has_secret_text("file_name", &file_name) {
+            "[redacted filename]".to_owned()
+        } else {
+            file_name.clone()
+        };
+        let expected_id = match DraftId::parse(stem) {
+            Ok(id) => id,
+            Err(err) => {
+                corrupt.push(CorruptDraft {
+                    file_name: safe_name,
+                    error: safe_error_text(&err.to_string()),
+                });
+                continue;
+            }
+        };
+        match read_draft_file_checked(&entry.path(), &expected_id) {
+            Ok(draft) => {
+                if status_filter.is_none_or(|want| draft.status == want) {
+                    drafts.push(draft);
+                }
+            }
+            Err(err) => {
+                corrupt.push(CorruptDraft {
+                    file_name: safe_name,
+                    error: safe_error_text(&err.to_string()),
+                });
+            }
+        }
+    }
+
+    drafts.sort_by(|a, b| a.draft_id.cmp(&b.draft_id));
+    corrupt.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    Ok(DraftListReport { drafts, corrupt })
+}
+
+/// Load and validate a single draft by `raw_id`.
+///
+/// # Errors
+///
+/// Returns [`DraftError`] if the ID is invalid, the draft is missing, the file
+/// or directory is a symlink, or the JSON envelope is invalid.
+pub fn load_draft(state_dir: &Path, raw_id: &str) -> Result<ProposalEnvelope, DraftError> {
+    let draft_id = DraftId::parse(raw_id)?;
+    let Some(dir) = ensure_safe_drafts_dir(state_dir, false)? else {
+        return Err(DraftError::NotFound(draft_id.as_str().to_owned()));
+    };
+    let path = draft_file_path(&dir, &draft_id);
+    read_existing_draft_if_present(&path, &draft_id)?
+        .ok_or_else(|| DraftError::NotFound(draft_id.as_str().to_owned()))
+}
+
+/// Re-verify a pending draft live against `repo_root`, apply it to `store`, and
+/// mark the draft `approved` under [`ProjectLock`].
+///
+/// Fails closed without mutating `notes/` or changing draft status if secrets,
+/// personal details, symlinks, invalid status transitions, or source drift are
+/// detected.
+///
+/// # Errors
+///
+/// Returns [`DraftError`] on validation, safety, drift, transition, or I/O
+/// failure.
+pub fn approve_draft(
+    repo_root: &Path,
+    store: &NoteStore,
+    extra_dirs: &[PathBuf],
+    raw_id: &str,
+    today: CalendarDate,
+) -> Result<ApproveOutcome, DraftError> {
+    let draft_id = DraftId::parse(raw_id)?;
+    let lock = ProjectLock::acquire(store.state_dir(), DRAFT_LOCK_TIMEOUT)?;
+    let Some(dir) = ensure_safe_drafts_dir(store.state_dir(), false)? else {
+        return Err(DraftError::NotFound(draft_id.as_str().to_owned()));
+    };
+    let path = draft_file_path(&dir, &draft_id);
+    let mut draft = read_existing_draft_if_present(&path, &draft_id)?
+        .ok_or_else(|| DraftError::NotFound(draft_id.as_str().to_owned()))?;
+
+    match draft.status {
+        DraftStatus::Pending => {}
+        DraftStatus::Approved => {
+            return Err(DraftError::InvalidTransition(format!(
+                "draft {} is already approved",
+                draft.draft_id
+            )));
+        }
+        DraftStatus::Dismissed => {
+            return Err(DraftError::InvalidTransition(format!(
+                "cannot approve dismissed draft {}",
+                draft.draft_id
+            )));
+        }
+    }
+
+    validate_envelope_static(&draft)?;
+    scan_envelope_fail_closed(&draft)?;
+
+    let (applied_note_id, action, grounding) = match draft.proposal_kind {
+        ProposalKind::NewNote => {
+            let note = build_note_from_spec(repo_root, &draft.note, today)?;
+            let grounding = verify_note_valid(&note, repo_root, today, true)?;
+            ensure_not_withdrawn_layered(store, extra_dirs, &note.header.id)?;
+            store.save_note_locked(&lock, &note)?;
+            (note.header.id, ApproveAction::Saved, grounding)
+        }
+        ProposalKind::RefreshNote => {
+            let note = build_note_from_spec(repo_root, &draft.note, today)?;
+            let grounding = verify_note_valid(&note, repo_root, today, true)?;
+            let target_id = resolve_target_note_id(&draft.note)?;
+            verify_target_exists(store, extra_dirs, &target_id)?;
+            let action = if target_id == note.header.id {
+                store.replace_note_locked(&lock, &note)?;
+                ApproveAction::Replaced
+            } else {
+                ensure_not_withdrawn_layered(store, extra_dirs, &note.header.id)?;
+                store.save_note_locked(&lock, &note)?;
+                ApproveAction::Saved
+            };
+            (note.header.id, action, grounding)
+        }
+        ProposalKind::RetireNote => {
+            let target_id = resolve_target_note_id(&draft.note)?;
+            let target_note = verify_target_exists(store, extra_dirs, &target_id)?;
+            let grounding = ground_retire_target(&target_note, repo_root, today);
+            let reason = sanitize_single_line_capped(
+                &format!(
+                    "retired via draft {}: {} ({})",
+                    draft.draft_id, draft.provenance.origin_type, draft.provenance.origin_ref
+                ),
+                240,
+            );
+            store.withdraw_note_layered_locked(&lock, &target_id, Some(reason), extra_dirs)?;
+            (target_id, ApproveAction::Withdrawn, grounding)
+        }
+    };
+
+    draft.status = DraftStatus::Approved;
+    draft.grounding = Some(grounding);
+    write_draft_envelope(&path, &draft)?;
+
+    Ok(ApproveOutcome {
+        draft,
+        applied_note_id,
+        action,
+    })
+}
+
+/// Mark a pending draft as `dismissed` under [`ProjectLock`].
+///
+/// Idempotent when already `dismissed`. Refuses reverting an `approved` draft
+/// back to `dismissed`.
+///
+/// # Errors
+///
+/// Returns [`DraftError`] if the draft is missing, unsafe, invalid, or already
+/// `approved`.
+pub fn dismiss_draft(state_dir: &Path, raw_id: &str) -> Result<DismissOutcome, DraftError> {
+    let draft_id = DraftId::parse(raw_id)?;
+    let _lock = ProjectLock::acquire(state_dir, DRAFT_LOCK_TIMEOUT)?;
+    let Some(dir) = ensure_safe_drafts_dir(state_dir, false)? else {
+        return Err(DraftError::NotFound(draft_id.as_str().to_owned()));
+    };
+    let path = draft_file_path(&dir, &draft_id);
+    let mut draft = read_existing_draft_if_present(&path, &draft_id)?
+        .ok_or_else(|| DraftError::NotFound(draft_id.as_str().to_owned()))?;
+
+    match draft.status {
+        DraftStatus::Dismissed => Ok(DismissOutcome::AlreadyDismissed(draft)),
+        DraftStatus::Approved => Err(DraftError::InvalidTransition(format!(
+            "cannot dismiss approved draft {}",
+            draft.draft_id
+        ))),
+        DraftStatus::Pending => {
+            draft.status = DraftStatus::Dismissed;
+            write_draft_envelope(&path, &draft)?;
+            Ok(DismissOutcome::Dismissed(draft))
+        }
+    }
+}
+
+fn validate_envelope_static(env: &ProposalEnvelope) -> Result<(), DraftError> {
+    if env.schema_version != DRAFT_SCHEMA_VERSION {
+        return Err(DraftError::UnsupportedSchemaVersion(env.schema_version));
+    }
+    let _ = DraftId::parse(&env.draft_id)?;
+    if let Some(elapsed) = env.triage_elapsed_s {
+        if !elapsed.is_finite() || elapsed < 0.0 {
+            return Err(DraftError::Validation(
+                "triage_elapsed_s must be a non-negative finite number".to_owned(),
+            ));
+        }
+    }
+    validate_utc_rfc3339(&env.created_at_utc)?;
+    validate_single_line_field(&env.provenance.origin_type, "provenance.origin_type")?;
+    validate_single_line_field(&env.provenance.origin_ref, "provenance.origin_ref")?;
+    validate_text_field(
+        &env.provenance.why_non_obvious,
+        "provenance.why_non_obvious",
+    )?;
+    if let Some(actor) = &env.provenance.actor {
+        validate_single_line_field(actor, "provenance.actor")?;
+    }
+    if let Some(commit) = &env.provenance.anchor_commit {
+        validate_single_line_field(commit, "provenance.anchor_commit")?;
+    }
+    validate_single_line_field(&env.anchor.source, "anchor.source")?;
+    if let Some(symbol) = &env.anchor.symbol {
+        validate_single_line_field(symbol, "anchor.symbol")?;
+    }
+    if let Some(hash) = &env.anchor.symbol_hash_normalized {
+        if !is_valid_sha256_hex(hash) {
+            return Err(DraftError::Validation(
+                "anchor.symbol_hash_normalized must be 64 lowercase hex characters".to_owned(),
+            ));
+        }
+    }
+    if let Some(range) = &env.anchor.line_range {
+        validate_single_line_field(range, "anchor.line_range")?;
+    }
+    validate_note_spec_static(env.proposal_kind, &env.note, &env.anchor)
+}
+
+fn validate_note_spec_static(
+    kind: ProposalKind,
+    spec: &DraftNoteSpec,
+    anchor: &DraftAnchor,
+) -> Result<(), DraftError> {
+    let _ = NoteId::parse(&spec.id)?;
+    if let Some(target_id) = &spec.target_note_id {
+        let _ = NoteId::parse(target_id)?;
+    }
+    if let Some(phrase) = &spec.trigger_phrase {
+        if spec.label != Label::How {
+            return Err(DraftError::Note(NoteError::TriggerPhraseNotHow));
+        }
+        validate_single_line_field(phrase, "note.trigger_phrase")?;
+    }
+    if !spec.not_read.is_empty() {
+        if spec.label != Label::Map {
+            return Err(DraftError::Note(NoteError::NotReadNotMap));
+        }
+        for entry in &spec.not_read {
+            validate_single_line_field(entry, "note.not_read")?;
+        }
+    }
+
+    if kind == ProposalKind::RetireNote {
+        if !spec.source.is_empty() {
+            validate_single_line_field(&spec.source, "note.source")?;
+        }
+        if !spec.pin.is_empty() {
+            validate_single_line_field(&spec.pin, "note.pin")?;
+        }
+        for pin in &spec.extra_pins {
+            validate_single_line_field(pin, "note.extra_pins")?;
+        }
+        if let Some(quote) = &spec.quote {
+            validate_text_field(quote, "note.quote")?;
+        }
+        return Ok(());
+    }
+
+    let (src_kind, src_loc) = parse_source_spec(&spec.source)?;
+    if matches!(src_kind, SourceKind::Code | SourceKind::Script) {
+        if !is_safe_repo_relative_path(&src_loc) {
+            return Err(DraftError::UnsafePath(safe_error_text(&src_loc)));
+        }
+        let anchor_loc = strip_local_source_prefix(&anchor.source);
+        if !is_safe_repo_relative_path(anchor_loc) {
+            return Err(DraftError::UnsafePath(safe_error_text(&anchor.source)));
+        }
+    }
+    let pins = parse_all_pins(spec)?;
+    validate_keep_inputs(spec.label, &pins, &[(src_kind, src_loc.as_str())])?;
+    let quote = spec
+        .quote
+        .as_deref()
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| DraftError::Note(NoteError::MissingQuote(safe_error_text(&src_loc))))?;
+    validate_text_field(quote, "note.quote")?;
+    if spec
+        .body
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(&spec.body)
+        .trim()
+        .is_empty()
+    {
+        return Err(DraftError::Note(NoteError::EmptyBody));
+    }
+    Ok(())
+}
+
+fn scan_envelope_fail_closed(env: &ProposalEnvelope) -> Result<(), DraftError> {
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut scan = |field: &str, value: &str| {
+        findings.extend(scan_text(field, value));
+    };
+
+    scan("draft_id", &env.draft_id);
+    scan("created_at_utc", &env.created_at_utc);
+    scan("provenance.origin_type", &env.provenance.origin_type);
+    scan("provenance.origin_ref", &env.provenance.origin_ref);
+    scan(
+        "provenance.why_non_obvious",
+        &env.provenance.why_non_obvious,
+    );
+    if let Some(actor) = &env.provenance.actor {
+        scan("provenance.actor", actor);
+    }
+    if let Some(commit) = &env.provenance.anchor_commit {
+        scan("provenance.anchor_commit", commit);
+    }
+    scan("anchor.source", &env.anchor.source);
+    if let Some(symbol) = &env.anchor.symbol {
+        scan("anchor.symbol", symbol);
+    }
+    if let Some(hash) = &env.anchor.symbol_hash_normalized {
+        scan("anchor.symbol_hash_normalized", hash);
+    }
+    if let Some(range) = &env.anchor.line_range {
+        scan("anchor.line_range", range);
+    }
+    if let Some(grounding) = &env.grounding {
+        scan("grounding.verdict", &grounding.verdict);
+        scan("grounding.passdown_version", &grounding.passdown_version);
+        for (idx, ptr) in grounding.pointers.iter().enumerate() {
+            scan(&format!("grounding.pointers[{idx}]"), ptr);
+        }
+    }
+    scan("note.id", &env.note.id);
+    scan("note.source", &env.note.source);
+    scan("note.pin", &env.note.pin);
+    for (idx, pin) in env.note.extra_pins.iter().enumerate() {
+        scan(&format!("note.extra_pins[{idx}]"), pin);
+    }
+    if let Some(quote) = &env.note.quote {
+        scan("note.quote", quote);
+    }
+    scan("note.body", &env.note.body);
+    if let Some(phrase) = &env.note.trigger_phrase {
+        scan("note.trigger_phrase", phrase);
+    }
+    for (idx, item) in env.note.not_read.iter().enumerate() {
+        scan(&format!("note.not_read[{idx}]"), item);
+    }
+    if let Some(target) = &env.note.target_note_id {
+        scan("note.target_note_id", target);
+    }
+
+    if !findings.is_empty() {
+        let refs: Vec<&Finding> = findings.iter().collect();
+        return Err(DraftError::SensitiveContent(format_findings_summary(&refs)));
+    }
+    Ok(())
+}
+
+fn build_note_from_spec(
+    repo_root: &Path,
+    spec: &DraftNoteSpec,
+    today: CalendarDate,
+) -> Result<Note, DraftError> {
+    let id = NoteId::parse(&spec.id)?;
+    let (src_kind, src_loc) = parse_source_spec(&spec.source)?;
+    let pins = parse_all_pins(spec)?;
+    let quote = spec
+        .quote
+        .as_deref()
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| DraftError::Note(NoteError::MissingQuote(safe_error_text(&src_loc))))?
+        .to_owned();
+    let quotes = vec![quote];
+
+    let file_sha256 = match src_kind {
+        SourceKind::Code | SourceKind::Script => {
+            let resolved = resolve_repo_file_checked(repo_root, &src_loc)
+                .map_err(DraftError::GroundingFailed)?;
+            let text = read_source_bounded_utf8(&resolved)?;
+            let normalized = normalize_line_endings(&text);
+            let hash = sha256_hex(normalized.as_bytes());
+            let _ = validate_quotes_for_source(&src_loc, &normalized, None, &quotes)?;
+            Some(hash)
+        }
+        SourceKind::External | SourceKind::Command => None,
+    };
+
+    let trigger_phrases = spec
+        .trigger_phrase
+        .as_ref()
+        .map(|p| vec![p.clone()])
+        .unwrap_or_default();
+    let clean_body = spec
+        .body
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(&spec.body)
+        .to_owned();
+
+    let note = Note {
+        header: NoteHeader {
+            id,
+            label: spec.label,
+            evidence: Evidence::Measured,
+            owner: "self".to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing: Sharing::Private,
+            created: today,
+            last_worked_on: None,
+            expires: spec.expires,
+            links: Vec::new(),
+            trigger_phrases,
+            not_read: spec.not_read.clone(),
+            pinned_to: pins,
+            sources: vec![Source {
+                kind: src_kind,
+                location: src_loc,
+                version: None,
+                file_sha256,
+                quotes,
+                section: None,
+                command_claim: None,
+            }],
+        },
+        body: clean_body,
+    };
+    let _ = crate::note::serialize_note(&note)?;
+    Ok(note)
+}
+
+fn verify_note_valid(
+    note: &Note,
+    repo_root: &Path,
+    today: CalendarDate,
+    is_approve: bool,
+) -> Result<DraftGrounding, DraftError> {
+    let opts = CheckOptions {
+        repo_root: Some(repo_root),
+        today,
+        audience: Audience::SelfAuthor,
+        blind_review: false,
+        external_snapshots: &[],
+    };
+    let outcome = check_note(note, &opts);
+    if outcome.verdict != Verdict::Valid {
+        let detail = match &outcome.verdict {
+            Verdict::PointersOnly { reason } => reason.clone(),
+            Verdict::FileChangedSince { warnings } => warnings.join("; "),
+            other => other.as_str().to_owned(),
+        };
+        let msg = format!(
+            "expected verdict \"valid\", got {}: {}",
+            outcome.verdict.as_str(),
+            safe_error_text(&detail)
+        );
+        return Err(if is_approve {
+            DraftError::DriftDetected(msg)
+        } else {
+            DraftError::GroundingFailed(msg)
+        });
+    }
+    Ok(DraftGrounding {
+        verified: true,
+        verdict: outcome.verdict.as_str().to_owned(),
+        pointers: outcome.pointers,
+        passdown_version: env!("CARGO_PKG_VERSION").to_owned(),
+        verified_at: today,
+    })
+}
+
+fn ground_retire_target(note: &Note, repo_root: &Path, today: CalendarDate) -> DraftGrounding {
+    let opts = CheckOptions {
+        repo_root: Some(repo_root),
+        today,
+        audience: Audience::SelfAuthor,
+        blind_review: false,
+        external_snapshots: &[],
+    };
+    let outcome = check_note(note, &opts);
+    DraftGrounding {
+        verified: outcome.verdict == Verdict::Valid,
+        verdict: outcome.verdict.as_str().to_owned(),
+        pointers: outcome.pointers,
+        passdown_version: env!("CARGO_PKG_VERSION").to_owned(),
+        verified_at: today,
+    }
+}
+
+fn resolve_target_note_id(spec: &DraftNoteSpec) -> Result<NoteId, DraftError> {
+    let raw = spec.target_note_id.as_deref().unwrap_or(&spec.id);
+    Ok(NoteId::parse(raw)?)
+}
+
+fn verify_target_exists(
+    store: &NoteStore,
+    extra_dirs: &[PathBuf],
+    target_id: &NoteId,
+) -> Result<Note, DraftError> {
+    let Some(target) = store.load_by_id_layered(target_id, extra_dirs)? else {
+        return Err(DraftError::Store(StoreError::note_not_found(
+            target_id.as_str(),
+        )));
+    };
+    if target.header.status == Status::Withdrawn {
+        return Err(DraftError::Store(StoreError::CannotReviveWithdrawn(
+            target_id.as_str().to_owned(),
+        )));
+    }
+    Ok(target)
+}
+
+fn ensure_not_withdrawn_layered(
+    store: &NoteStore,
+    extra_dirs: &[PathBuf],
+    id: &NoteId,
+) -> Result<(), DraftError> {
+    if let Some(existing) = store.load_by_id_layered(id, extra_dirs)? {
+        if existing.header.status == Status::Withdrawn {
+            return Err(DraftError::Store(StoreError::CannotReviveWithdrawn(
+                id.as_str().to_owned(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_source_spec(raw: &str) -> Result<(SourceKind, String), DraftError> {
+    let (kind_raw, loc) = raw.split_once(':').ok_or_else(|| {
+        DraftError::Validation("note.source must have format <kind>:<location>".to_owned())
+    })?;
+    let kind: SourceKind =
+        serde_json::from_value(Value::String(kind_raw.to_owned())).map_err(|_| {
+            DraftError::Validation(
+                "invalid note.source kind; expected code, script, command, or external".to_owned(),
+            )
+        })?;
+    if loc.trim().is_empty() {
+        return Err(DraftError::Validation(
+            "note.source location must not be empty".to_owned(),
+        ));
+    }
+    Ok((kind, loc.to_owned()))
+}
+
+fn parse_pin_spec(raw: &str) -> Result<PinTarget, DraftError> {
+    let (kind_raw, value) = raw
+        .split_once('=')
+        .ok_or_else(|| DraftError::Validation("pin must have format <kind>=<value>".to_owned()))?;
+    let kind: PinKind = serde_json::from_value(Value::String(kind_raw.to_owned())).map_err(|_| {
+        DraftError::Validation(
+            "invalid pin kind; expected file, folder, glob, document, web_page, command, workflow, or branch".to_owned(),
+        )
+    })?;
+    if value.trim().is_empty() {
+        return Err(DraftError::Validation(
+            "pin value must not be empty".to_owned(),
+        ));
+    }
+    Ok(PinTarget {
+        kind,
+        value: value.to_owned(),
+    })
+}
+
+fn parse_all_pins(spec: &DraftNoteSpec) -> Result<Vec<PinTarget>, DraftError> {
+    let mut pins = Vec::with_capacity(1 + spec.extra_pins.len());
+    pins.push(parse_pin_spec(&spec.pin)?);
+    for extra in &spec.extra_pins {
+        pins.push(parse_pin_spec(extra)?);
+    }
+    Ok(pins)
+}
+
+fn strip_local_source_prefix(raw: &str) -> &str {
+    raw.strip_prefix("code:")
+        .or_else(|| raw.strip_prefix("script:"))
+        .unwrap_or(raw)
+}
+
+fn validate_single_line_field(value: &str, field: &'static str) -> Result<(), DraftError> {
+    if value.trim().is_empty() {
+        return Err(DraftError::Validation(format!("{field} must not be empty")));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(DraftError::Validation(format!(
+            "{field} must not contain control or line-break characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_text_field(value: &str, field: &'static str) -> Result<(), DraftError> {
+    if value.trim().is_empty() {
+        return Err(DraftError::Validation(format!("{field} must not be empty")));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(DraftError::Validation(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_utc_rfc3339(raw: &str) -> Result<(), DraftError> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 20
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+        || bytes.get(19) != Some(&b'Z')
+    {
+        return Err(DraftError::Validation(
+            "created_at_utc must be YYYY-MM-DDTHH:MM:SSZ".to_owned(),
+        ));
+    }
+    let date_part = raw
+        .get(..10)
+        .ok_or_else(|| DraftError::Validation("invalid created_at_utc date".to_owned()))?;
+    let _date: CalendarDate = date_part.parse()?;
+    let hour_s = raw
+        .get(11..13)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| DraftError::Validation("invalid created_at_utc hour".to_owned()))?;
+    let minute_s = raw
+        .get(14..16)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| DraftError::Validation("invalid created_at_utc minute".to_owned()))?;
+    let second_s = raw
+        .get(17..19)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| DraftError::Validation("invalid created_at_utc second".to_owned()))?;
+    let hour: u8 = hour_s
+        .parse()
+        .map_err(|_| DraftError::Validation("invalid created_at_utc hour".to_owned()))?;
+    let minute: u8 = minute_s
+        .parse()
+        .map_err(|_| DraftError::Validation("invalid created_at_utc minute".to_owned()))?;
+    let second: u8 = second_s
+        .parse()
+        .map_err(|_| DraftError::Validation("invalid created_at_utc second".to_owned()))?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(DraftError::Validation(
+            "created_at_utc time component out of range".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn format_utc_rfc3339(unix_secs: u64) -> Result<String, DraftError> {
+    let days = i64::try_from(unix_secs / 86_400)
+        .map_err(|_| DraftError::Validation("system clock out of range".to_owned()))?;
+    let date = CalendarDate::from_unix_days(days)
+        .ok_or_else(|| DraftError::Validation("system date out of range".to_owned()))?;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    Ok(format!("{date}T{hour:02}:{minute:02}:{second:02}Z"))
+}
+
+fn ensure_safe_drafts_dir(state_dir: &Path, create: bool) -> Result<Option<PathBuf>, DraftError> {
+    match fs::symlink_metadata(state_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            return Err(DraftError::UnsafePath(
+                "refusing symlinked or non-directory state directory".to_owned(),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            fs::create_dir_all(state_dir)?;
+        }
+        Err(err) => return Err(DraftError::Io(err)),
+    }
+
+    let dir = drafts_dir(state_dir);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(DraftError::UnsafePath(
+                "refusing symlinked drafts directory".to_owned(),
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(DraftError::UnsafePath(
+                "drafts path is not a directory".to_owned(),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            create_private_dir(&dir)?;
+        }
+        Err(err) => return Err(DraftError::Io(err)),
+    }
+
+    let canon_state = fs::canonicalize(state_dir)?;
+    let canon_drafts = fs::canonicalize(&dir)?;
+    if !canon_drafts.starts_with(&canon_state) {
+        return Err(DraftError::UnsafePath(
+            "drafts directory escapes state directory".to_owned(),
+        ));
+    }
+    Ok(Some(canon_drafts))
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), DraftError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    Ok(())
+}
+
+fn draft_file_path(dir: &Path, draft_id: &DraftId) -> PathBuf {
+    dir.join(format!("{}.json", draft_id.as_str()))
+}
+
+fn read_existing_draft_if_present(
+    path: &Path,
+    expected_id: &DraftId,
+) -> Result<Option<ProposalEnvelope>, DraftError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(DraftError::UnsafePath(
+                    "refusing symlinked or non-regular draft file".to_owned(),
+                ));
+            }
+            Ok(Some(read_draft_file_with_meta(path, expected_id, &meta)?))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(DraftError::Io(err)),
+    }
+}
+
+fn read_draft_file_checked(
+    path: &Path,
+    expected_id: &DraftId,
+) -> Result<ProposalEnvelope, DraftError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(DraftError::UnsafePath(
+            "refusing symlinked or non-regular draft file".to_owned(),
+        ));
+    }
+    read_draft_file_with_meta(path, expected_id, &meta)
+}
+
+fn read_draft_file_with_meta(
+    path: &Path,
+    expected_id: &DraftId,
+    pre_meta: &fs::Metadata,
+) -> Result<ProposalEnvelope, DraftError> {
+    let file = File::open(path)?;
+    let open_meta = file.metadata()?;
+    if !open_meta.is_file() {
+        return Err(DraftError::UnsafePath(
+            "refusing non-regular draft file".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if open_meta.dev() != pre_meta.dev() || open_meta.ino() != pre_meta.ino() {
+            return Err(DraftError::UnsafePath(
+                "draft file changed during open".to_owned(),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pre_meta;
+
+    let bytes = read_bounded(file, MAX_DRAFT_BYTES).map_err(map_bounded_read_err)?;
+    let envelope: ProposalEnvelope = parse_strict_json_struct(&bytes)?;
+    if envelope.schema_version != DRAFT_SCHEMA_VERSION {
+        return Err(DraftError::UnsupportedSchemaVersion(
+            envelope.schema_version,
+        ));
+    }
+    let parsed_id = DraftId::parse(&envelope.draft_id)?;
+    if parsed_id != *expected_id {
+        return Err(DraftError::IdMismatch {
+            expected: expected_id.as_str().to_owned(),
+            found: parsed_id.as_str().to_owned(),
+        });
+    }
+    validate_envelope_static(&envelope)?;
+    Ok(envelope)
+}
+
+fn write_draft_envelope(path: &Path, envelope: &ProposalEnvelope) -> Result<(), DraftError> {
+    let mut bytes = serde_json::to_vec_pretty(envelope)
+        .map_err(|err| DraftError::InvalidJson(safe_error_text(&err.to_string())))?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_DRAFT_BYTES {
+        return Err(DraftError::TooLarge {
+            max_bytes: MAX_DRAFT_BYTES,
+        });
+    }
+    write_atomic_private(path, &bytes)?;
+    Ok(())
+}
+
+fn read_source_bounded_utf8(path: &Path) -> Result<String, DraftError> {
+    let file = File::open(path)?;
+    let bytes = read_bounded(file, MAX_SOURCE_BYTES).map_err(|err| match err {
+        HookInputError::PayloadTooLarge { max_bytes } => DraftError::GroundingFailed(format!(
+            "source file exceeds maximum size of {max_bytes} bytes"
+        )),
+        other => DraftError::GroundingFailed(safe_error_text(&other.to_string())),
+    })?;
+    String::from_utf8(bytes)
+        .map_err(|_| DraftError::GroundingFailed("source file is not valid UTF-8".to_owned()))
+}
+
+fn parse_strict_json_struct<T>(raw: &[u8]) -> Result<T, DraftError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let map = parse_hook_json(raw, MAX_DRAFT_BYTES).map_err(|err| match err {
+        HookInputError::PayloadTooLarge { max_bytes } => DraftError::TooLarge { max_bytes },
+        other => DraftError::InvalidJson(safe_error_text(&other.to_string())),
+    })?;
+    serde_json::from_value(Value::Object(map))
+        .map_err(|err| DraftError::InvalidJson(safe_error_text(&err.to_string())))
+}
+
+fn map_bounded_read_err(err: HookInputError) -> DraftError {
+    match err {
+        HookInputError::PayloadTooLarge { max_bytes } => DraftError::TooLarge { max_bytes },
+        other => DraftError::InvalidJson(safe_error_text(&other.to_string())),
+    }
+}
+
+fn safe_error_text(raw: &str) -> String {
+    if has_secret_text("error", raw) {
+        "redacted (secret detected)".to_owned()
+    } else {
+        sanitize_single_line_capped(raw, 200)
+    }
+}
