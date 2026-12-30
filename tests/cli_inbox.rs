@@ -883,6 +883,42 @@ fn inbox_skipped_count_tracks_distinct_ids_and_clears_on_triage() -> Result<(), 
             && text3.contains("Summary: approved=1, dismissed=0, skipped=0"),
         "{text3}"
     );
+
+    // Same-session dismissal followed by `s`, plus fresh `--status approved` / `--status dismissed`.
+    assert!(stage_draft(
+        &repo,
+        &data,
+        &mk_draft("draft-c", "why-c", "src/a.rs", "pub fn alpha() {}", "C."),
+        "2026-02-01"
+    )?
+    .status
+    .success());
+    let dis_text = String::from_utf8_lossy(
+        &inbox_cmd(&repo, &data, &["--today", "2026-02-01"], Some(b"d\ns\nq\n"))?.stdout,
+    )
+    .into_owned();
+    assert!(
+        dis_text.contains("Draft draft-c was already triaged.")
+            && dis_text.contains("Summary: approved=0, dismissed=1, skipped=0"),
+        "{dis_text}"
+    );
+    for status in ["approved", "dismissed"] {
+        let out_hist = String::from_utf8_lossy(
+            &inbox_cmd(
+                &repo,
+                &data,
+                &["--status", status, "--today", "2026-02-01"],
+                Some(b"s\nq\n"),
+            )?
+            .stdout,
+        )
+        .into_owned();
+        assert!(
+            out_hist.contains("was already triaged.")
+                && out_hist.contains("Summary: approved=0, dismissed=0, skipped=0"),
+            "status={status}: {out_hist}"
+        );
+    }
     Ok(())
 }
 

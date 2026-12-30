@@ -410,8 +410,9 @@ fn handle_triage_command(
             }
         }
         "s" => {
-            let id = state.drafts[state.index].draft_id.clone();
-            if state.triaged_ids.contains(&id) {
+            let current = &state.drafts[state.index];
+            let id = current.draft_id.clone();
+            if current.status != DraftStatus::Pending || state.triaged_ids.contains(&id) {
                 write_stdout(&format!("Draft {id} was already triaged.\n"))?;
             } else {
                 state.skipped_ids.insert(id.clone());
