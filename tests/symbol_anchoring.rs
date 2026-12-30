@@ -567,8 +567,9 @@ fn go_directives_and_asi_preserved_while_ordinary_comments_ignored() -> TestResu
 #[test]
 fn go_declaration_directives_are_narrowed_while_body_directives_stay_preserved() -> TestResult {
     let dir = tempfile::tempdir()?;
-    // Declaration-bound directives attach across blank lines; tool/file directives and
-    // prefix collisions do not attach, while directives inside bodies remain preserved.
+    // Leading Go //go: directives attach across blank lines except file/tool directives
+    // (//go:build, //go:debug, //go:generate, file-level cgo linker directives); directives
+    // inside symbol bodies remain preserved.
     assert_symbol_drift(
         dir.path(),
         "go_noinline.go",
@@ -696,6 +697,31 @@ fn go_mixed_directives_and_added_compiler_pragmas() -> TestResult {
         "data",
         false,
     )?;
+    // Grouped var (...) block preserves leading declaration directives and ignores file/tool ones.
+    assert_symbol_drift(
+        dir.path(),
+        "go_group_linkname.go",
+        "package p\n//go:linkname F example.com/q.Old\nvar (\n    F int\n)\n",
+        "package p\n//go:linkname F example.com/q.New\nvar (\n    F int\n)\n",
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_group_generate.go",
+        "package p\n//go:generate go run old.go\nvar (\n    F int\n)\n",
+        "package p\n//go:generate go run new.go\nvar (\n    F int\n)\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_group_mixed.go",
+        "package p\n//go:linkname F example.com/q.Old\n//go:generate go run old.go\nvar (\n    F int\n)\n",
+        "package p\n//go:linkname F example.com/q.Old\n//go:generate go run new.go\nvar (\n    F int\n)\n",
+        "F",
+        true,
+    )?;
     Ok(())
 }
 
@@ -788,6 +814,14 @@ fn rust_macro_rules_unicode_raw_and_nested_scopes() -> TestResult {
         (
             "raw_combining.rs",
             "macro_rules! r#e\u{0301} { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "pat_ws_ls.rs",
+            "macro_rules! m\u{2028}{ () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "pat_ws_lrm.rs",
+            "macro_rules!\u{200E} m { () => { fn ghost() {} }; }\npub fn after() {}\n",
         ),
         ("malformed.rs", "macro_rules! fn after() {}\n"),
     ] {
@@ -1038,6 +1072,13 @@ fn reverify_byte_cap_exact_single_line_and_utf8_boundaries() -> TestResult {
         &exact_after,
     )?;
     assert_eq!(rev_exact["command_ready"], true, "rev_exact={rev_exact}");
+    assert_eq!(
+        rev_exact["sources"][0]["current_snippet"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .len(),
+        1600
+    );
     assert!(
         rev_exact["sources"][0]["snippet_notice"].is_null(),
         "rev_exact={rev_exact}"
@@ -1059,6 +1100,13 @@ fn reverify_byte_cap_exact_single_line_and_utf8_boundaries() -> TestResult {
     )?;
     assert_eq!(rev_one["command_ready"], true, "rev_one={rev_one}");
     assert_eq!(
+        rev_one["sources"][0]["current_snippet"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .len(),
+        1600
+    );
+    assert_eq!(
         rev_one["sources"][0]["snippet_notice"],
         "showing truncated prefix of line 1 (byte cap 1600 bytes) of symbol; inspect full symbol for remaining text"
     );
@@ -1078,7 +1126,8 @@ fn reverify_byte_cap_exact_single_line_and_utf8_boundaries() -> TestResult {
     let utf8_text = rev_utf8["sources"][0]["current_snippet"]["text"]
         .as_str()
         .unwrap_or_default();
-    assert!(utf8_text.len() <= 1600 && utf8_text.ends_with('é'));
+    assert_eq!(utf8_text.len(), 1599);
+    assert!(utf8_text.ends_with('é'));
     assert_eq!(
         rev_utf8["sources"][0]["snippet_notice"],
         "showing truncated prefix of line 1 (byte cap 1600 bytes) of symbol; inspect full symbol for remaining text"

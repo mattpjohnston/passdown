@@ -596,8 +596,37 @@ fn lex(lang: SymbolLang, text: &str) -> Result<Vec<Token>, SymbolError> {
     Ok(tokens)
 }
 
+fn is_rust_pattern_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\x0B'
+            | '\x0C'
+            | '\r'
+            | ' '
+            | '\u{0085}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
 fn lex_one(lang: SymbolLang, text: &str, bytes: &[u8], i: usize, b: u8) -> (TokenKind, usize) {
-    if b.is_ascii_whitespace() {
+    if lang == SymbolLang::Rust {
+        if let Some(rest) = text.get(i..) {
+            let mut end = 0usize;
+            for ch in rest.chars() {
+                if !is_rust_pattern_whitespace(ch) {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            if end > 0 {
+                return (TokenKind::Whitespace, i + end);
+            }
+        }
+    } else if b.is_ascii_whitespace() {
         let mut j = i + 1;
         while j < bytes.len() && bytes[j].is_ascii_whitespace() {
             j += 1;
@@ -1138,13 +1167,18 @@ fn extract_rust(
 
 fn is_ident_like_fragment(s: &str) -> bool {
     !s.is_empty()
-        && s.chars()
-            .all(|c| c == '_' || c.is_ascii_alphanumeric() || (!c.is_ascii() && !c.is_whitespace()))
+        && s.chars().all(|c| {
+            c == '_'
+                || c.is_ascii_alphanumeric()
+                || (!c.is_ascii() && !c.is_whitespace() && !is_rust_pattern_whitespace(c))
+        })
 }
 
 fn starts_ident_like(s: &str) -> bool {
     s.chars().next().is_some_and(|c| {
-        c == '_' || c.is_ascii_alphabetic() || (!c.is_ascii() && !c.is_whitespace())
+        c == '_'
+            || c.is_ascii_alphabetic()
+            || (!c.is_ascii() && !c.is_whitespace() && !is_rust_pattern_whitespace(c))
     })
 }
 
@@ -1812,11 +1846,13 @@ fn handle_go_group_or_single(
                 i += 1;
             }
         }
-        let anchor_whole_block = decl == GoDecl::Const
-            && (toks[kw_idx + 2..close_idx]
-                .iter()
-                .any(|t| t.kind() == TokenKind::Ident && t.slice(text) == "iota")
-                || specs.iter().any(|(_, _, has_eq)| !has_eq));
+        let has_leading_directive = block_start < toks[kw_idx].start();
+        let anchor_whole_block = has_leading_directive
+            || (decl == GoDecl::Const
+                && (toks[kw_idx + 2..close_idx]
+                    .iter()
+                    .any(|t| t.kind() == TokenKind::Ident && t.slice(text) == "iota")
+                    || specs.iter().any(|(_, _, has_eq)| !has_eq)));
         for (spec_idx, spec_end, _) in specs {
             let name = toks[spec_idx].slice(text);
             if name == "_" {
