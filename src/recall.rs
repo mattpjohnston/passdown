@@ -731,6 +731,7 @@ mod tests {
                     file_sha256: Some("0".repeat(64)),
                     quotes: vec![quote.to_owned()],
                     command_claim: None,
+                    symbol: None,
                 }],
             },
             body: body.to_owned(),

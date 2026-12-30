@@ -29,6 +29,7 @@ use crate::section::{
     find_section_line_range, is_markdown_path, normalize_line_endings, sha256_hex,
 };
 use crate::store::{write_atomic, CorruptNote, ProjectLock};
+use crate::symbol::extract_symbol_exact;
 use crate::truth_check::{
     check_note, is_only_offline_external, read_bounded_utf8, resolve_repo_file_checked, Audience,
     CheckOptions, SourceState, Verdict, MAX_SOURCES_PER_NOTE,
@@ -99,6 +100,8 @@ pub struct ReverifySourceDetail {
     pub state: String,
     pub detail: String,
     pub recorded_section: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_symbol: Option<String>,
     pub recorded_quotes: Vec<String>,
     pub current_snippet: Option<CurrentSourceSnippet>,
     pub snippet_notice: Option<String>,
@@ -527,6 +530,7 @@ struct SourceAnalysis {
     quote_match: QuoteMatch,
     snippet_range: Option<(usize, usize)>,
     section_found: Option<bool>,
+    symbol_found: Option<bool>,
     local_status: LocalSourceStatus,
 }
 
@@ -537,7 +541,14 @@ fn analyze_reverify_source(
 ) -> SourceAnalysis {
     let (state, detail_text) = match source_check {
         Some(sc) => match &sc.state {
-            SourceState::Unchanged => ("unchanged", "matches recorded quote and hash".to_owned()),
+            SourceState::Unchanged => (
+                "unchanged",
+                match (&source.symbol, source.quotes.is_empty()) {
+                    (Some(_), true) => "matches recorded symbol".to_owned(),
+                    (Some(_), false) => "matches recorded symbol and quote".to_owned(),
+                    (None, _) => "matches recorded quote and hash".to_owned(),
+                },
+            ),
             SourceState::FileChangedSectionIntact { warning } => (
                 "file_changed_section_intact",
                 sanitize_single_line_capped(warning, 240),
@@ -578,6 +589,10 @@ fn analyze_reverify_source(
         .as_ref()
         .and_then(|s| s.heading.as_deref())
         .map(|h| sanitize_single_line_capped(h, 200));
+    let recorded_symbol = source
+        .symbol
+        .as_ref()
+        .map(|s| sanitize_single_line_capped(&s.name, 200));
     let recorded_quotes: Vec<String> = source
         .quotes
         .iter()
@@ -592,6 +607,7 @@ fn analyze_reverify_source(
             state: state.to_owned(),
             detail: detail_text,
             recorded_section,
+            recorded_symbol,
             recorded_quotes,
             current_snippet: None,
             snippet_notice: None,
@@ -600,6 +616,7 @@ fn analyze_reverify_source(
         quote_match: QuoteMatch::None,
         snippet_range: None,
         section_found: None,
+        symbol_found: None,
         local_status: if is_local {
             LocalSourceStatus::Ready
         } else {
@@ -671,19 +688,26 @@ fn populate_local_source_analysis(
         analysis.section_found = Some(matches!(section_scope, SectionScope::Found(_, _)));
     }
 
+    let (sym_found, sym_window) = locate_symbol_window(source, &normalized, lines.len());
+    analysis.symbol_found = sym_found;
+
     let search_range = match section_scope {
         SectionScope::Found(start, end) => Some((start, end)),
         SectionScope::Missing => None,
         SectionScope::None => Some((1, lines.len())),
     };
 
-    let (quote_match, (win_start, win_end, scan_end)) = select_source_window(
+    let (quote_match, raw_window) = select_source_window(
         &lines,
         normalized.ends_with('\n'),
         search_range,
         section_scope,
         &source.quotes,
     );
+    let (win_start, win_end, scan_end) = match (quote_match, sym_window) {
+        (QuoteMatch::None, Some(win)) => win,
+        _ => raw_window,
+    };
     analysis.quote_match = quote_match;
     analysis.snippet_range = Some((win_start, win_end));
 
@@ -693,6 +717,25 @@ fn populate_local_source_analysis(
     analysis.detail.snippet_notice = notice;
     if has_secret {
         analysis.local_status = LocalSourceStatus::SecretSnippet;
+    }
+}
+
+fn locate_symbol_window(
+    source: &Source,
+    normalized: &str,
+    total_lines: usize,
+) -> (Option<bool>, Option<(usize, usize, usize)>) {
+    let Some(sym_ref) = &source.symbol else {
+        return (None, None);
+    };
+    match extract_symbol_exact(&source.location, normalized, &sym_ref.name) {
+        Ok(sym) => {
+            let clamped_start = sym.start_line.min(total_lines).max(1);
+            let clamped_end = sym.end_line.min(total_lines).max(clamped_start);
+            let disp_end = clamped_end.min(clamped_start + MAX_SNIPPET_LINES - 1);
+            (Some(true), Some((clamped_start, disp_end, clamped_end)))
+        }
+        Err(_) => (Some(false), None),
     }
 }
 
@@ -981,6 +1024,14 @@ fn build_suggested_command(
             parts.push(quote_shell_arg(heading));
         }
     }
+    if let Some(sym_name) = header
+        .sources
+        .iter()
+        .find_map(|s| s.symbol.as_ref().map(|sym| sym.name.as_str()))
+    {
+        parts.push("--symbol".to_owned());
+        parts.push(quote_shell_arg(sym_name));
+    }
 
     let local_indices: Vec<usize> = analyses
         .iter()
@@ -1006,6 +1057,7 @@ fn build_suggested_command(
     let is_expired = append_command_metadata(&mut parts, note, today);
 
     let any_section_missing = analyses.iter().any(|a| a.section_found == Some(false));
+    let any_symbol_missing = analyses.iter().any(|a| a.symbol_found == Some(false));
     let any_local_issue = analyses
         .iter()
         .filter(|a| a.is_local)
@@ -1015,6 +1067,7 @@ fn build_suggested_command(
         && !has_any_command
         && !has_external
         && !any_section_missing
+        && !any_symbol_missing
         && !any_local_issue
         && header.sources.len() <= MAX_SOURCES_PER_NOTE;
     (parts.join(" "), command_ready)
@@ -1076,6 +1129,9 @@ fn append_quote_or_line_flags(
         let Some(item) = analyses.get(*local_idx) else {
             return false;
         };
+        if source.symbol.is_some() && source.quotes.is_empty() {
+            return item.symbol_found == Some(true);
+        }
         match item.quote_match {
             QuoteMatch::ExactWholeLines(start, end) => {
                 parts.push("--lines".to_owned());

@@ -14,7 +14,7 @@ use crate::secrets::{redact_if_secret, sanitize_or_redact_secret};
 use crate::section::{
     find_section, is_valid_sha256_hex, normalize_line_endings, sha256_normalized, split_sections,
 };
-use crate::symbol::{extract_symbol, SymbolError};
+use crate::symbol::{extract_symbol_exact, SymbolError};
 
 pub use crate::git_tree::compute_repo_tree_hash;
 
@@ -604,44 +604,7 @@ where
 
     cache.evaluate(&canon_target, read_fn, |normalized, actual_file_hash| {
         if let Some(sym_ref) = &source.symbol {
-            let safe_sym = sanitize_or_redact_secret("symbol", &sym_ref.name, 128, "[redacted]");
-            let extracted = match extract_symbol(&source.location, normalized, &sym_ref.name) {
-                Ok(sym) => sym,
-                Err(SymbolError::NotFound(_)) => {
-                    return SourceState::Changed {
-                        reason: format!("symbol {safe_sym} no longer found"),
-                    };
-                }
-                Err(SymbolError::Ambiguous { candidates, .. }) => {
-                    return SourceState::Changed {
-                        reason: format!(
-                            "symbol {safe_sym} is ambiguous ({})",
-                            candidates.join(", ")
-                        ),
-                    };
-                }
-                Err(SymbolError::UnsupportedLanguage(_)) => {
-                    return SourceState::Changed {
-                        reason: format!("symbol {safe_sym} unsupported language"),
-                    };
-                }
-                Err(SymbolError::InvalidName(_)) => {
-                    return SourceState::Changed {
-                        reason: format!("symbol {safe_sym} invalid name"),
-                    };
-                }
-            };
-            if extracted.normalized_sha256 != sym_ref.normalized_sha256 {
-                return SourceState::Changed {
-                    reason: format!("symbol {safe_sym} changed"),
-                };
-            }
-            if !all_quotes_present(normalized, &source.quotes) {
-                return SourceState::Changed {
-                    reason: "quote no longer present".to_owned(),
-                };
-            }
-            return SourceState::Unchanged;
+            return check_symbol_anchor(label, source, sym_ref, normalized, actual_file_hash);
         }
 
         let sections = split_sections(&source.location, normalized);
@@ -693,6 +656,65 @@ where
             }
         }
     })
+}
+
+fn check_symbol_anchor(
+    label: Label,
+    source: &Source,
+    sym_ref: &crate::note::SymbolRef,
+    normalized: &str,
+    actual_file_hash: &str,
+) -> SourceState {
+    let safe_sym = sanitize_or_redact_secret("symbol", &sym_ref.name, 128, "[redacted]");
+    let extracted = match extract_symbol_exact(&source.location, normalized, &sym_ref.name) {
+        Ok(sym) => sym,
+        Err(SymbolError::NotFound(_)) => {
+            return SourceState::Changed {
+                reason: format!("symbol {safe_sym} no longer found"),
+            };
+        }
+        Err(SymbolError::Ambiguous { candidates, .. }) => {
+            return SourceState::Changed {
+                reason: format!("symbol {safe_sym} is ambiguous ({})", candidates.join(", ")),
+            };
+        }
+        Err(SymbolError::UnsupportedLanguage(_)) => {
+            return SourceState::Changed {
+                reason: format!("symbol {safe_sym} unsupported language"),
+            };
+        }
+        Err(SymbolError::InvalidName(_)) => {
+            return SourceState::Changed {
+                reason: format!("symbol {safe_sym} invalid name"),
+            };
+        }
+        Err(SymbolError::ParseLimitExceeded(_)) => {
+            return SourceState::Changed {
+                reason: format!("symbol {safe_sym} parse limit exceeded"),
+            };
+        }
+    };
+    if extracted.sha256 != sym_ref.sha256
+        && extracted.normalized_sha256 != sym_ref.normalized_sha256
+    {
+        return SourceState::Changed {
+            reason: format!("symbol {safe_sym} changed"),
+        };
+    }
+    if !all_quotes_present(normalized, &source.quotes) {
+        return SourceState::Changed {
+            reason: "quote no longer present".to_owned(),
+        };
+    }
+    if source.kind == SourceKind::Script
+        && label == Label::How
+        && source.file_sha256.as_deref() != Some(actual_file_hash)
+    {
+        return SourceState::FileChangedSectionIntact {
+            warning: "script changed since".to_owned(),
+        };
+    }
+    SourceState::Unchanged
 }
 
 fn normalize_external_location(raw: &str) -> &str {
