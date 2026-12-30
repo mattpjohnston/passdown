@@ -22,7 +22,10 @@ use crate::section::{
     extract_line_range, is_valid_sha256_hex, normalize_line_endings, parse_line_range, sha256_hex,
 };
 use crate::store::{write_atomic_private, NoteStore, ProjectLock, StoreError};
-use crate::symbol::{detect_language, extract_symbol, extract_symbol_exact, SymbolError};
+use crate::symbol::{
+    detect_language, extract_symbol, extract_symbol_exact, supported_extensions_summary,
+    SymbolError,
+};
 use crate::truth_check::{
     check_note, resolve_repo_file_checked, Audience, CheckOptions, Verdict, MAX_SOURCE_BYTES,
 };
@@ -1228,9 +1231,10 @@ fn validate_anchor_for_source(
 ) -> Result<(), DraftError> {
     let has_symbol_anchor = anchor.symbol.is_some() || anchor.symbol_hash_normalized.is_some();
     if has_symbol_anchor && !matches!(src_kind, SourceKind::Code | SourceKind::Script) {
-        return Err(DraftError::Validation(
-            "anchor.symbol is only valid for local code or script sources (.rs and .go only in M1); use quote anchoring for other sources".to_owned(),
-        ));
+        return Err(DraftError::Validation(format!(
+            "anchor.symbol is only valid for local code or script sources ({}); use quote anchoring for other sources",
+            supported_extensions_summary()
+        )));
     }
     if anchor.line_range.is_some() && !matches!(src_kind, SourceKind::Code | SourceKind::Script) {
         return Err(DraftError::Validation(
@@ -1254,7 +1258,8 @@ fn validate_anchor_for_source(
         if has_symbol_anchor {
             detect_language(anchor_loc).map_err(|_| {
                 DraftError::Validation(format!(
-                    "anchor.symbol only supports .rs and .go sources in M1; use quote/lines anchoring for other languages ({})",
+                    "anchor.symbol only supports {} sources; use quote/lines anchoring for other languages ({})",
+                    supported_extensions_summary(),
                     safe_error_text(anchor_loc)
                 ))
             })?;
@@ -1435,7 +1440,8 @@ fn resolve_note_symbol(
     } else {
         extract_symbol(src_loc, normalized, sym_query).map_err(|err| match err {
             SymbolError::UnsupportedLanguage(_) => DraftError::Validation(format!(
-                "anchor.symbol only supports .rs and .go sources in M1; use quote/lines anchoring for other languages ({})",
+                "anchor.symbol only supports {} sources; use quote/lines anchoring for other languages ({})",
+                supported_extensions_summary(),
                 safe_error_text(src_loc)
             )),
             other => DraftError::GroundingFailed(safe_error_text(&other.to_string())),

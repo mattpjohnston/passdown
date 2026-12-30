@@ -12,8 +12,9 @@ bash -n scripts/test-check-arch
 
 cargo fmt --check
 cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings
-cargo deny check
+cargo deny --all-features check
 cargo test --locked --workspace
+cargo test --locked --workspace --all-features
 bash scripts/check_no_network.sh
 bash scripts/check-arch
 bash scripts/test-check-arch

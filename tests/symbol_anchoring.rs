@@ -239,6 +239,7 @@ fn cmd_is_escaped_single(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -
 
 #[test]
 fn unsupported_extensions_fail_closed_in_m1() {
+    #[cfg(not(feature = "extra-langs"))]
     for path in [
         "app.py",
         "mod.js",
@@ -249,9 +250,17 @@ fn unsupported_extensions_fail_closed_in_m1() {
         "mod.cjs",
         "a.rs#x.py",
         "a.go?x.js",
-        "README.md",
-        "notes.txt",
     ] {
+        assert!(
+            matches!(
+                extract_symbol(path, "def f():\n    pass\n", "f"),
+                Err(SymbolError::UnsupportedLanguage(_))
+            ),
+            "expected UnsupportedLanguage for {path}"
+        );
+    }
+
+    for path in ["README.md", "notes.txt", "script.rb", "Main.java"] {
         assert!(
             matches!(
                 extract_symbol(path, "def f():\n    pass\n", "f"),

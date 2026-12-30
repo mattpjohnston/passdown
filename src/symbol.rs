@@ -1,13 +1,18 @@
 #![forbid(unsafe_code)]
-//! Pure-Rust lexer-aware symbol anchoring (`--symbol`) for Rust (`.rs`) and Go (`.go`).
+//! Symbol anchoring (`--symbol`) for Rust (`.rs`) and Go (`.go`) via a pure-Rust
+//! lexer, and optionally Python (`.py`) and JS/TS/JSX/TSX (`.js`, `.mjs`, `.cjs`,
+//! `.jsx`, `.ts`, `.tsx`) via `tree-sitter` when built with `--features extra-langs`.
 //!
-//! All other extensions (including `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, `.cjs`)
-//! fail closed with [`SymbolError::UnsupportedLanguage`] in M1; users anchor those with
-//! `--quote`, `--lines`, or `--section`.
+//! Unsupported extensions fail closed with [`SymbolError::UnsupportedLanguage`];
+//! users anchor those with `--quote`, `--lines`, or `--section`.
 //!
 //! Note on compatibility: `v0.2.0` reads legacy `v0.1.x` notes unchanged, while
 //! team-shared notes containing `[sources.symbol]` require `v0.2.0+` because
 //! `v0.1.3` deserializes `Source` with `#[serde(deny_unknown_fields)]`.
+
+#[cfg(feature = "extra-langs")]
+#[path = "symbol_extra.rs"]
+mod extra;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -40,11 +45,35 @@ const MAX_AMBIGUITY_CANDIDATES: usize = 16;
 /// Sentinel stored in delimiter match tables for unmatched brackets.
 const UNMATCHED: usize = usize::MAX;
 
-/// Supported languages for pure-Rust lexer-aware symbol anchoring in M1.
+/// Supported languages for symbol anchoring in the current build configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolLang {
     Rust,
     Go,
+    #[cfg(feature = "extra-langs")]
+    Python,
+    #[cfg(feature = "extra-langs")]
+    Js,
+    #[cfg(feature = "extra-langs")]
+    Ts,
+    #[cfg(feature = "extra-langs")]
+    Jsx,
+    #[cfg(feature = "extra-langs")]
+    Tsx,
+}
+
+/// Return a comma-separated list of file extensions supported by `--symbol`
+/// in the current build configuration.
+#[must_use]
+pub fn supported_extensions_summary() -> &'static str {
+    #[cfg(feature = "extra-langs")]
+    {
+        ".rs, .go, .py, .js, .ts, .jsx, .tsx, .mjs, .cjs"
+    }
+    #[cfg(not(feature = "extra-langs"))]
+    {
+        ".rs, .go"
+    }
 }
 
 /// Extracted symbol body, location, and raw/normalized SHA-256 digests.
@@ -112,9 +141,9 @@ pub fn validate_symbol_name(raw: &str) -> Result<(), SymbolError> {
 
 /// Detect the supported [`SymbolLang`] from a file path or extension string.
 ///
-/// Only `.rs` and `.go` are supported in M1; all other extensions (including
-/// `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, `.cjs`) fail closed with
-/// [`SymbolError::UnsupportedLanguage`].
+/// Supports `.rs` and `.go` by default, plus `.py`, `.js`, `.mjs`, `.cjs`, `.jsx`,
+/// `.ts`, and `.tsx` when compiled with `--features extra-langs`. Unsupported
+/// extensions fail closed with [`SymbolError::UnsupportedLanguage`].
 ///
 /// # Errors
 ///
@@ -130,6 +159,16 @@ pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
     match ext {
         "rs" => Ok(SymbolLang::Rust),
         "go" => Ok(SymbolLang::Go),
+        #[cfg(feature = "extra-langs")]
+        "py" => Ok(SymbolLang::Python),
+        #[cfg(feature = "extra-langs")]
+        "js" | "mjs" | "cjs" => Ok(SymbolLang::Js),
+        #[cfg(feature = "extra-langs")]
+        "jsx" => Ok(SymbolLang::Jsx),
+        #[cfg(feature = "extra-langs")]
+        "ts" => Ok(SymbolLang::Ts),
+        #[cfg(feature = "extra-langs")]
+        "tsx" => Ok(SymbolLang::Tsx),
         _ => Err(SymbolError::UnsupportedLanguage(redact_path(path_or_ext))),
     }
 }
@@ -157,12 +196,26 @@ enum GoDirectiveMode {
 ///   blank/comment-only lines, trims leading/trailing horizontal whitespace per
 ///   line, collapses internal horizontal whitespace, and preserves `\n` line
 ///   boundaries.
+/// - **Python (`extra-langs`):** skips ordinary `#` comments, preserves
+///   docstrings and decorators verbatim, emits raw slices inside f-string
+///   `interpolation` and `format_specifier` nodes (skipping `comment` subtrees
+///   only), preserves logical-line boundaries and CST block indentation depth
+///   outside parens/brackets/braces, and falls back to the line-normalized
+///   input if parsing hits a safety limit.
+/// - **JS/TS/JSX/TSX (`extra-langs`):** skips ordinary comments (emitting `\n`
+///   for multiline comments), emits `\n` across source rows for ASI semantics,
+///   preserves `string`, `regex`, `jsx_text`, and `template_string` (skipping
+///   `comment` subtrees inside substitutions) verbatim, omits extra spaces
+///   around `{`/`}` inside `jsx_expression` nodes, and falls back to the
+///   line-normalized input if parsing hits a safety limit.
 #[must_use]
 pub fn normalize_symbol_body(lang: SymbolLang, raw: &str) -> String {
     let normalized = normalize_line_endings(raw);
     match lang {
         SymbolLang::Rust => normalize_rust(&normalized),
         SymbolLang::Go => normalize_go_for_symbol(&normalized, None, GoDirectiveMode::Current),
+        #[cfg(feature = "extra-langs")]
+        other => extra::normalize_extra_checked(other, &normalized).unwrap_or(normalized),
     }
 }
 
@@ -319,13 +372,13 @@ pub fn list_symbols(
                     normalized_sha256: prev_norm.clone(),
                 }
             } else {
-                let ext = finalize_extraction(lang, &normalized, item, GoDirectiveMode::Current);
+                let ext = finalize_extraction(lang, &normalized, item, GoDirectiveMode::Current)?;
                 last_hashes = Some((span, ext.sha256.clone(), ext.normalized_sha256.clone()));
                 ext
             }
         } else {
             last_hashes = None;
-            finalize_extraction(lang, &normalized, item, GoDirectiveMode::Current)
+            finalize_extraction(lang, &normalized, item, GoDirectiveMode::Current)?
         };
         out.push(extraction);
     }
@@ -442,7 +495,7 @@ fn resolve_raw_matches(
         1 => matches
             .into_iter()
             .next()
-            .map(|sym| Ok(finalize_extraction(lang, normalized, sym.clone(), mode))),
+            .map(|sym| finalize_extraction(lang, normalized, sym.clone(), mode)),
         _ => {
             let mut candidates: Vec<String> = matches
                 .into_iter()
@@ -468,6 +521,10 @@ fn scan_raw_symbols_with_mode(
     normalized: &str,
     mode: GoDirectiveMode,
 ) -> Result<Vec<RawSymbol>, SymbolError> {
+    #[cfg(feature = "extra-langs")]
+    if !matches!(lang, SymbolLang::Rust | SymbolLang::Go) {
+        return extra::extract_extra_symbols(lang, normalized);
+    }
     let lines = LineIndex::new(normalized);
     let all_tokens = lex(lang, normalized)?;
     let toks = build_significant_tokens(lang, normalized, &all_tokens, mode);
@@ -483,6 +540,8 @@ fn scan_raw_symbols_with_mode(
             }
             Ok(items)
         }
+        #[cfg(feature = "extra-langs")]
+        _ => extra::extract_extra_symbols(lang, normalized),
     }
 }
 
@@ -599,15 +658,17 @@ fn finalize_extraction(
     text: &str,
     item: RawSymbol,
     mode: GoDirectiveMode,
-) -> SymbolExtraction {
+) -> Result<SymbolExtraction, SymbolError> {
     let raw_body = build_raw_body(text, &item);
     let sha256 = sha256_normalized(&raw_body);
     let norm_body = match lang {
         SymbolLang::Rust => normalize_rust(&raw_body),
         SymbolLang::Go => normalize_go_for_symbol(&raw_body, Some(&item.qualified_name), mode),
+        #[cfg(feature = "extra-langs")]
+        other => extra::normalize_extra_checked(other, &raw_body)?,
     };
     let normalized_sha256 = sha256_normalized(&norm_body);
-    SymbolExtraction {
+    Ok(SymbolExtraction {
         name: item.name,
         qualified_name: item.qualified_name,
         start_line: item.start_line,
@@ -615,7 +676,7 @@ fn finalize_extraction(
         raw_body,
         sha256,
         normalized_sha256,
-    }
+    })
 }
 
 struct LineIndex {
@@ -920,6 +981,8 @@ fn try_lex_multi_punct(lang: SymbolLang, bytes: &[u8], i: usize) -> Option<usize
         SymbolLang::Rust => {
             matches!(bytes.get(i..i + 2), Some(b"=>" | b"&&" | b"||")).then_some(i + 2)
         }
+        #[cfg(feature = "extra-langs")]
+        _ => None,
     }
 }
 
@@ -973,6 +1036,8 @@ fn try_lex_comment(lang: SymbolLang, bytes: &[u8], i: usize) -> Option<(TokenKin
             }
             None
         }
+        #[cfg(feature = "extra-langs")]
+        _ => None,
     }
 }
 
@@ -1018,6 +1083,8 @@ fn try_lex_string(lang: SymbolLang, text: &str, bytes: &[u8], i: usize) -> Optio
     match lang {
         SymbolLang::Rust => try_lex_rust_string(text, bytes, i),
         SymbolLang::Go => try_lex_go_string(bytes, i),
+        #[cfg(feature = "extra-langs")]
+        _ => None,
     }
 }
 
