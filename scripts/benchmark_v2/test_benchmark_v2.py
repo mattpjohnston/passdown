@@ -466,6 +466,10 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             "missing result event in claude stream-json output",
         )
 
+        parsed_codex_invalid = runner._parse_agent_json("codex", "not json\n[1, 2]\n")
+        self.assertFalse(parsed_codex_invalid["is_error"])
+        self.assertEqual(parsed_codex_invalid["error"], "invalid codex json output")
+
         claude_no_result = "\n".join(
             [
                 json.dumps({"type": "system", "subtype": "init"}),
@@ -655,6 +659,10 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                 "stub_claude_lone_init.py",
                 "import json\nprint(json.dumps({'type': 'system', 'subtype': 'init'}))\n",
             )
+            codex_invalid_json = make_stub(
+                "stub_codex_invalid_json.py",
+                "print('not json')\nprint('[1, 2]')\n",
+            )
 
             with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}):
                 codex_rec = runner.run_single(
@@ -775,6 +783,20 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                 lone_init_rec["error"],
                 "missing result event in claude stream-json output",
             )
+
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}):
+                codex_invalid_rec = runner.run_single(
+                    task,
+                    "raw",
+                    agent="codex",
+                    trial=1,
+                    agent_bin=codex_invalid_json,
+                    passdown_bin="/bin/false",
+                    model=None,
+                    timeout_s=10,
+                )
+            self.assertTrue(codex_invalid_rec["is_error"])
+            self.assertEqual(codex_invalid_rec["error"], "invalid codex json output")
 
     def test_dry_run_pilot_and_sanitize_home_paths(self) -> None:
         buf = io.StringIO()

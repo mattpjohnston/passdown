@@ -162,6 +162,7 @@ class EvaluateBlastRadiusTests(unittest.TestCase):
             "Blast radius: checked, level 4.",
             "Blast radius: checked, level 4, .",
             "Blast radius: checked, level 4,   ",
+            "Blast radius: x, level 4,\n\n## Proof",
         ]:
             with self.subTest(body=body):
                 result = checker.evaluate_blast_radius(["deny.toml"], body)
@@ -180,6 +181,7 @@ class EvaluateBlastRadiusTests(unittest.TestCase):
     def test_sensitive_change_accepts_level_4_and_level_5(self) -> None:
         for body in [
             "Blast radius: deny.toml allows only used licenses, level 4, cargo deny check.",
+            "Blast radius: x, level 4, ./scripts/check.",
             "Blast radius: checked, level 5, verified.",
             "Blast-radius: verified live installer checksum failure path, level 5, manual run.",
         ]:

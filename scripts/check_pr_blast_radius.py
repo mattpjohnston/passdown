@@ -22,7 +22,7 @@ SENSITIVE_PATH_PATTERN = (
     r"^\.github/workflows/(release|ci|blast-radius)\.yml$|"
     r"(^|/)deny\.toml$"
 )
-BLAST_RADIUS_PATTERN = r"blast[- ]radius[^\n]{0,200}?\blevel\s*[45]\b\s*[,;:]\s*[^\s.,;:]"
+BLAST_RADIUS_PATTERN = r"blast[- ]radius[^\n]{0,200}?\blevel[ \t]*[45]\b[ \t]*[,;:][^\n]{0,200}?\w"
 UNPROVEN_PATTERN = r"unproven"
 
 SENSITIVE_PATH_RE = re.compile(SENSITIVE_PATH_PATTERN, re.IGNORECASE)
@@ -73,7 +73,7 @@ def evaluate_blast_radius(changed_files: Sequence[str], body: str) -> CheckResul
         return CheckResult(
             passed=False,
             sensitive_files=sensitive,
-            reason="PR touches sensitive paths and lacks a blast-radius line at level 4 or 5.",
+            reason="PR touches sensitive paths and lacks a blast-radius line at level 4 or 5 with a proof command.",
         )
 
     return CheckResult(
