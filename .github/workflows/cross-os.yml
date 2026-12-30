@@ -8,6 +8,7 @@ on:
       - ".github/workflows/cross-os.yml"
       - ".github/workflows/release.yml"
       - "packaging/**"
+      - "integrations/dreamer/**"
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
@@ -83,6 +84,14 @@ jobs:
         if: runner.os == 'macOS'
         run: sh packaging/install.sh --dry-run
 
+      - name: Check dreamer integration tests (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile integrations/dreamer/*.py
+          python3 -m unittest discover -s integrations/dreamer -p 'test_*.py'
+
       - name: Clippy and tests (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -121,6 +130,18 @@ jobs:
           $ErrorActionPreference = "Stop"
           pwsh -NoProfile -File packaging/install.ps1 -DryRun
           if ($LASTEXITCODE -ne 0) { throw "pwsh install.ps1 -DryRun failed with $LASTEXITCODE" }
+
+      - name: Check dreamer integration tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pyFiles = Get-ChildItem -Path "integrations/dreamer" -Filter "*.py" | ForEach-Object { $_.FullName }
+          if (-not $pyFiles) { throw "No Python files found in integrations/dreamer" }
+          python -m py_compile $pyFiles
+          if ($LASTEXITCODE -ne 0) { throw "dreamer py_compile failed with $LASTEXITCODE" }
+          python -m unittest discover -s integrations/dreamer -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { throw "dreamer unit tests failed with $LASTEXITCODE" }
 
       - name: Verify installer SHA-256, extraction, and atomic install (Windows)
         if: runner.os == 'Windows'
