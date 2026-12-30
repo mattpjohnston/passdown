@@ -20,7 +20,8 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::rc::Rc;
 
-use crate::secrets::sanitize_or_redact_secret;
+use crate::sanitize::sanitize_single_line_capped;
+use crate::secrets::{sanitize_or_redact_secret, scan_text};
 use crate::section::{normalize_line_endings, sha256_normalized};
 
 /// Maximum nesting depth permitted by symbol extractors (fail closed above this).
@@ -112,6 +113,16 @@ pub enum SymbolError {
 
 fn redact_symbol(raw: &str) -> String {
     sanitize_or_redact_secret("symbol", raw, MAX_SYMBOL_NAME_LEN, "[redacted]")
+}
+
+fn redact_candidate(raw: &str) -> String {
+    let has_path_marker =
+        raw.contains(concat!("/ho", "me/")) || raw.contains(concat!("/Us", "ers/"));
+    if has_path_marker || raw.contains('@') || !scan_text("symbol", raw).is_empty() {
+        "[redacted]".to_owned()
+    } else {
+        sanitize_single_line_capped(raw, MAX_SYMBOL_NAME_LEN)
+    }
 }
 
 fn redact_path(raw: &str) -> String {
@@ -342,6 +353,10 @@ pub fn list_symbols(
 ) -> Result<Vec<SymbolExtraction>, SymbolError> {
     let lang = detect_language(path_or_ext)?;
     let normalized = normalize_line_endings(source_text);
+    #[cfg(feature = "extra-langs")]
+    if !matches!(lang, SymbolLang::Rust | SymbolLang::Go) {
+        return extra::extract_extra_symbols_finalized(lang, &normalized, MAX_LIST_BODY_BYTES);
+    }
     let raw_items = scan_raw_symbols_with_mode(lang, &normalized, GoDirectiveMode::Current)?;
     let mut total_bytes = 0usize;
     let mut out = Vec::with_capacity(raw_items.len());
@@ -463,6 +478,15 @@ fn extract_symbol_impl(
     validate_symbol_name(query)?;
     let lang = detect_language(path_or_ext)?;
     let normalized = normalize_line_endings(source_text);
+    #[cfg(feature = "extra-langs")]
+    if !matches!(lang, SymbolLang::Rust | SymbolLang::Go) {
+        return extra::extract_extra_symbol_finalized(
+            lang,
+            &normalized,
+            query,
+            allow_bare_fallback,
+        );
+    }
     let raw_items = scan_raw_symbols_with_mode(lang, &normalized, mode)?;
 
     let exact: Vec<&RawSymbol> = raw_items
@@ -499,7 +523,7 @@ fn resolve_raw_matches(
         _ => {
             let mut candidates: Vec<String> = matches
                 .into_iter()
-                .map(|sym| redact_symbol(&sym.qualified_name))
+                .map(|sym| redact_candidate(&sym.qualified_name))
                 .collect();
             candidates.sort();
             candidates.dedup();
@@ -521,10 +545,6 @@ fn scan_raw_symbols_with_mode(
     normalized: &str,
     mode: GoDirectiveMode,
 ) -> Result<Vec<RawSymbol>, SymbolError> {
-    #[cfg(feature = "extra-langs")]
-    if !matches!(lang, SymbolLang::Rust | SymbolLang::Go) {
-        return extra::extract_extra_symbols(lang, normalized);
-    }
     let lines = LineIndex::new(normalized);
     let all_tokens = lex(lang, normalized)?;
     let toks = build_significant_tokens(lang, normalized, &all_tokens, mode);
@@ -541,7 +561,7 @@ fn scan_raw_symbols_with_mode(
             Ok(items)
         }
         #[cfg(feature = "extra-langs")]
-        _ => extra::extract_extra_symbols(lang, normalized),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -2382,5 +2402,15 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn redact_candidate_redacts_secrets_emails_and_home_paths() {
+        assert_eq!(redact_candidate("A.person@example.org.B"), "[redacted]");
+        let fake_home = concat!("ns./ho", "me/alice/repo");
+        assert_eq!(redact_candidate(fake_home), "[redacted]");
+        let fake_tok = ["ghp_", "0123456789abcdef01234567"].concat();
+        assert_eq!(redact_candidate(&fake_tok), "[redacted]");
+        assert_eq!(redact_candidate("Worker.run"), "Worker.run");
     }
 }

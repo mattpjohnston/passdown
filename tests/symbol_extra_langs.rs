@@ -564,3 +564,198 @@ fn all_27_dos_and_nesting_fixtures_fail_closed_or_finish_safely() -> TestResult 
     assert_eq!(fallback, js_bang);
     Ok(())
 }
+
+#[test]
+fn python_review_regressions_strings_delims_errors_and_deep_fstring() -> TestResult {
+    // Finding 1: string_content text, escapes, and trailing whitespace preserved.
+    assert_norm_ne(
+        "s.py",
+        "decision",
+        "def decision():\n    return \"allow\\n\"\n",
+        "def decision():\n    return \"deny\\n\"\n",
+    )?;
+    assert_norm_ne(
+        "s.py",
+        "pad",
+        "def pad():\n    return \"a\"\n",
+        "def pad():\n    return \"a \"\n",
+    )?;
+    assert_norm_ne(
+        "s.py",
+        "fpad",
+        "def fpad(x):\n    return f\"{x}a\"\n",
+        "def fpad(x):\n    return f\"{x}a \"\n",
+    )?;
+
+    // Finding 2: delimiter characters inside strings never corrupt paren_depth.
+    assert_norm_ne(
+        "d.py",
+        "flow",
+        "def flow(c):\n    x = \"(\"\n    if c:\n        a()\n    b()\n",
+        "def flow(c):\n    x = \"(\"\n    if c:\n        a()\n        b()\n",
+    )?;
+
+    // Finding 5: unterminated triple-quoted string producing ERROR/MISSING fails closed.
+    let py_err = "def keep():\n    return 1\n\"\"\"unterminated\n";
+    assert!(
+        matches!(
+            extract_symbol("e.py", py_err, "keep"),
+            Err(SymbolError::ParseLimitExceeded(_))
+        ),
+        "expected ParseLimitExceeded on recovered Python ERROR tree"
+    );
+
+    // Finding 12: deep nesting inside an f-string interpolation fails closed (> 128).
+    let deep_fstr = format!(
+        "def f(x):\n    return f\"{{{}{}x{}{}}}\"\n",
+        "(".repeat(140),
+        "",
+        "",
+        ")".repeat(140)
+    );
+    assert!(
+        matches!(
+            extract_symbol("deep_f.py", &deep_fstr, "f"),
+            Err(SymbolError::ParseLimitExceeded(_))
+        ),
+        "expected ParseLimitExceeded for 140-deep f-string interpolation"
+    );
+    Ok(())
+}
+
+#[test]
+fn js_ts_review_regressions_comments_asi_errors_and_exports() -> TestResult {
+    // Finding 3: removing comment inside template substitution must not merge tokens.
+    assert_norm_ne(
+        "t.js",
+        "tpl",
+        "function tpl(x) { return `${typeof/**/x}`; }\n",
+        "function tpl(x) { return `${typeofx}`; }\n",
+    )?;
+
+    // Finding 4: U+2028 and U+2029 act as JS ASI line terminators (raw and in comments).
+    assert_norm_ne(
+        "asi.js",
+        "f",
+        "function f(x) { return x; }\n",
+        "function f(x) { return\u{2028}x; }\n",
+    )?;
+    assert_norm_ne(
+        "asi.js",
+        "f",
+        "function f(x) { return x; }\n",
+        "function f(x) { return\u{2029}x; }\n",
+    )?;
+    assert_norm_ne(
+        "asi.js",
+        "f",
+        "function f(x) { return /* c */ x; }\n",
+        "function f(x) { return /*\u{2028}*/ x; }\n",
+    )?;
+    assert_norm_ne(
+        "asi.js",
+        "f",
+        "function f(x) { return /* c */ x; }\n",
+        "function f(x) { return /*\u{2029}*/ x; }\n",
+    )?;
+
+    // Finding 5: unterminated leading block comment producing ERROR tree fails closed.
+    let js_err = "/* unterminated\nfunction keep() { return 1; }\n";
+    assert!(
+        matches!(
+            extract_symbol("e.js", js_err, "keep"),
+            Err(SymbolError::ParseLimitExceeded(_))
+        ),
+        "expected ParseLimitExceeded on recovered JS ERROR tree"
+    );
+
+    // Finding 6: multi-variable export const/let prefix propagates to both f and g.
+    let mv_const = "export const f = () => 1, g = () => 2;\n";
+    let mv_let = "export let f = () => 1, g = () => 2;\n";
+    let mv_no_export = "const f = () => 1, g = () => 2;\n";
+    let mv_wrapped = "export const\n  f = () => 1,\n  g = () => 2;\n";
+    for sym in ["f", "g"] {
+        assert_norm_ne("mv.js", sym, mv_const, mv_let)?;
+        assert_norm_ne("mv.js", sym, mv_const, mv_no_export)?;
+    }
+    assert_norm_eq("mv.js", "g", mv_const, mv_wrapped)?;
+
+    // Finding 6: exported TS internal_module includes export wrapper.
+    let ns_exp = "export namespace N { export function f() { return 1; } }\n";
+    let ns_priv = "namespace N { export function f() { return 1; } }\n";
+    assert!(extract_symbol("ns.ts", ns_exp, "N")?
+        .raw_body
+        .starts_with("export namespace N"));
+    assert_norm_ne("ns.ts", "N", ns_exp, ns_priv)?;
+    Ok(())
+}
+
+#[test]
+fn ts_decorators_class_exprs_paren_comments_ns_redaction_and_chunk_deadline() -> TestResult {
+    // Finding 7: TS method decorators are included in span and hash.
+    let dec_a = "class Svc {\n  @authorize()\n  handle() { return 1; }\n}\n";
+    let dec_b = "class Svc {\n  @publicAccess()\n  handle() { return 1; }\n}\n";
+    assert!(extract_symbol_exact("svc.ts", dec_a, "Svc.handle")?
+        .raw_body
+        .starts_with("@authorize()"));
+    assert_norm_ne("svc.ts", "Svc.handle", dec_a, dec_b)?;
+
+    // Finding 8: class expressions inherit owner scope; anonymous unassigned omit methods.
+    let ce = "const Worker = class { run() { return 1; } };\nconst W2 = (/* c */ class { run() { return 2; } });\n(class { run() { return 3; } });\n";
+    assert_eq!(
+        extract_symbol_exact("ce.js", ce, "Worker.run")?.qualified_name,
+        "Worker.run"
+    );
+    assert_eq!(
+        extract_symbol_exact("ce.js", ce, "W2.run")?.qualified_name,
+        "W2.run"
+    );
+    assert!(matches!(
+        extract_symbol_exact("ce.js", ce, "run"),
+        Err(SymbolError::NotFound(_))
+    ));
+
+    // Finding 9: comment inside parenthesized callable does not hide symbol.
+    let paren_cmt = "const f = (/* explanation */ () => 1);\n";
+    assert_eq!(extract_symbol("p.js", paren_cmt, "f")?.name, "f");
+
+    // Finding 10: huge single valid string literal respects cooperative 50 ms chunk deadline.
+    let huge_str = format!("const s = \"{}\";\n", "a".repeat(16 * 1024 * 1024));
+    let start = Instant::now();
+    let huge_res = list_symbols("huge_str.js", &huge_str);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "16 MiB string literal took {elapsed:?} (cooperative deadline did not fire promptly)"
+    );
+    assert!(
+        matches!(huge_res, Ok(_) | Err(SymbolError::ParseLimitExceeded(_))),
+        "unexpected result for huge string literal: {huge_res:?}"
+    );
+
+    // Finding 12: deep TS type annotation nesting fails closed (> 128).
+    let deep_ts = format!(
+        "type X = {}number{};\n",
+        "Array<".repeat(140),
+        ">".repeat(140)
+    );
+    assert!(
+        matches!(
+            list_symbols("deep_ts.ts", &deep_ts),
+            Err(SymbolError::ParseLimitExceeded(_))
+        ),
+        "expected ParseLimitExceeded for 140-deep TS type annotation"
+    );
+
+    // Finding 13: TS namespace comments stripped from qualified_name (no email leak).
+    let ns_cmt = "namespace A /*person@example.org*/.B { export function f() { return 1; } }\n";
+    let syms = list_symbols("ns_cmt.ts", ns_cmt)?;
+    let qnames: Vec<&str> = syms.iter().map(|s| s.qualified_name.as_str()).collect();
+    assert!(qnames.contains(&"A.B"), "missing A.B in {qnames:?}");
+    assert!(qnames.contains(&"A.B.f"), "missing A.B.f in {qnames:?}");
+    assert!(
+        qnames.iter().all(|q| !q.contains("person@example.org")),
+        "comment leaked into qualified_name: {qnames:?}"
+    );
+    Ok(())
+}

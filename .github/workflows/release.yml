@@ -158,13 +158,13 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --features extra-langs --target "$TARGET"
+        run: cargo build --release --locked --features extra-langs --target "$TARGET" --target-dir target/extra-langs
         shell: bash
 
       - name: Run extra-langs self-test (Unix, workflow_dispatch)
         if: github.event_name == 'workflow_dispatch' && matrix.run_self_test && runner.os != 'Windows'
         env:
-          BIN_PATH: target/${{ matrix.target }}/release/${{ matrix.bin_name }}
+          BIN_PATH: target/extra-langs/${{ matrix.target }}/release/${{ matrix.bin_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -184,7 +184,7 @@ jobs:
       - name: Run extra-langs self-test (Windows, workflow_dispatch)
         if: github.event_name == 'workflow_dispatch' && matrix.run_self_test && runner.os == 'Windows'
         env:
-          BIN_PATH: target\${{ matrix.target }}\release\${{ matrix.bin_name }}
+          BIN_PATH: target\extra-langs\${{ matrix.target }}\release\${{ matrix.bin_name }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
