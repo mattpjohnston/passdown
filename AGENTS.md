@@ -25,7 +25,7 @@ Passdown is a standalone, offline Rust CLI that passes what one coding agent lea
 
 ## Checks and tooling
 
-Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib only, for `scripts/check-arch`, `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, and `packaging/homebrew/render-tap.py`).
+Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib only, for `scripts/check-arch`, `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, `packaging/homebrew/render-tap.py`, and `integrations/dreamer/`).
 
 ### Verification tiers
 
@@ -55,7 +55,7 @@ Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib 
   5. `cargo test --locked --workspace`
   6. `scripts/check_no_network.sh` (static scan, AST Clippy `disallowed-types`/`disallowed-methods`, and runtime netns `self-test`)
   7. `scripts/check-arch` and `scripts/test-check-arch` (architecture and duplicate-code gates)
-  8. `python3 -m py_compile` and `unittest` for `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, and `packaging/homebrew/render-tap.py`
+  8. `python3 -m py_compile` and `unittest` for `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, `packaging/homebrew/render-tap.py`, and `integrations/dreamer/`
 - **Real-app CLI QA:** Follow `.agents/skills/verify-passdown/SKILL.md` to run an isolated local CLI round-trip (init, keep/show/search/open, secret block, source drift, fail-open hook vs fail-closed inspect-hook, reverify/wrong/replace-wrong/withdraw recovery, cleanup) in a throwaway temp workspace without installing hooks on the host.
 
 Note: `Cargo.toml` keeps `publish = false` until a crates.io release is explicitly approved.
