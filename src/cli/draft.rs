@@ -10,7 +10,10 @@ use passdown::draft::{
     ProposalEnvelope, StageOutcome, MAX_DRAFT_BYTES,
 };
 use passdown::note::CalendarDate;
-use passdown::project::{ProjectConfig, ProjectPaths, RepoInfo};
+use passdown::project::{
+    discover_repo, load_project, resolve_data_dir, ProjectConfig, ProjectError, ProjectPaths,
+    RepoInfo,
+};
 use passdown::read_bounded;
 use passdown::sanitize::{escape_wrapper_tags, sanitize_single_line_capped, sanitize_text};
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore};
@@ -19,8 +22,8 @@ use serde_json::json;
 
 use super::{
     current_unix_secs, current_utc_date, io_err, log_event_best_effort, reject_inline_value,
-    require_project, resolve_data_root, resolve_repo_dir, split_flag_inline, usage_err,
-    write_stdout, CliError, CliResult, Parsed, StatusFormat,
+    resolve_repo_dir, split_flag_inline, usage_err, write_stdout, CliError, CliResult, Parsed,
+    StatusFormat,
 };
 use crate::print_subcommand_help;
 
@@ -149,41 +152,45 @@ pub(super) fn take_draft_path_arg(
     Ok(PathBuf::from(val))
 }
 
-fn redact_diagnostic_preserving_context(msg: &str) -> String {
-    if redact_if_sensitive("path", msg, 300) != "[redacted]" {
-        return sanitize_single_line_capped(msg, 300);
+fn safe_project_err(err: &ProjectError) -> CliError {
+    // Emit path-free diagnostics so user-supplied `--repo`, `--data-dir`, or `cwd` bytes
+    // (including partial emails, dot-prefixed values, or long paths) never reach stderr.
+    match err {
+        ProjectError::DataDirUnavailable => usage_err(err.to_string()),
+        ProjectError::NotARepository(_) => {
+            usage_err("not inside a git repository; run `passdown init` inside a git repository")
+        }
+        ProjectError::NetworkFilesystem { fs_type, .. } => usage_err(format!(
+            "refusing to store Passdown data on network filesystem ({})",
+            redact_if_sensitive("fs_type", fs_type, 40)
+        )),
+        ProjectError::DataDirInsideRepository { .. } => {
+            usage_err("refusing to store Passdown data inside the repository")
+        }
+        ProjectError::InvalidGitMetadata { .. } => usage_err("invalid git metadata in repository"),
+        ProjectError::InvalidProjectConfig { .. } => usage_err("invalid project configuration"),
+        ProjectError::Io(_) => io_err("failed to access repository or data directory"),
     }
-    let cleaned: Vec<String> = msg
-        .split_whitespace()
-        .map(|tok| {
-            let trimmed = tok.trim_end_matches([':', ',', ';', ')']);
-            let suffix = tok.get(trimmed.len()..).unwrap_or("");
-            if redact_if_sensitive("path", trimmed, 300) == "[redacted]" {
-                format!("[redacted]{suffix}")
-            } else {
-                tok.to_owned()
-            }
-        })
-        .collect();
-    let joined = cleaned.join(" ");
-    if redact_if_sensitive("error", &joined, 300) == "[redacted]" {
-        "[redacted]".to_owned()
-    } else {
-        sanitize_single_line_capped(&joined, 300)
-    }
-}
-
-pub(super) fn redact_cli_err((code, msg): CliError) -> CliError {
-    (code, redact_diagnostic_preserving_context(&msg))
 }
 
 pub(super) fn resolve_draft_project(
     repo: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> CliResult<(RepoInfo, ProjectConfig, ProjectPaths)> {
-    let repo_dir = resolve_repo_dir(repo).map_err(redact_cli_err)?;
-    let data_root = resolve_data_root(data_dir).map_err(redact_cli_err)?;
-    require_project(&repo_dir, &data_root).map_err(redact_cli_err)
+    let repo_dir =
+        resolve_repo_dir(repo).map_err(|(code, _)| (code, "cannot determine cwd".to_owned()))?;
+    let data_root = resolve_data_dir(data_dir).map_err(|err| safe_project_err(&err))?;
+    match load_project(&repo_dir, &data_root).map_err(|err| safe_project_err(&err))? {
+        Some(found) => Ok(found),
+        None => match discover_repo(&repo_dir).map_err(|err| safe_project_err(&err))? {
+            None => Err(usage_err(
+                "not inside a git repository; run `passdown init` inside a git repository",
+            )),
+            Some(_) => Err(usage_err(
+                "Passdown is not turned on for this repository. Run `passdown init` first.",
+            )),
+        },
+    }
 }
 
 pub(super) fn parse_draft_date(raw: &str) -> CliResult<CalendarDate> {

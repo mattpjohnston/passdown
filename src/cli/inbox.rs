@@ -130,18 +130,46 @@ fn parse_inbox_args(args: &[String]) -> CliResult<Parsed<InboxArgs>> {
     Ok(Parsed::Value(parsed))
 }
 
-fn effective_action_and_target(draft: &ProposalEnvelope) -> (&'static str, &str) {
-    let target = draft
-        .note
-        .target_note_id
-        .as_deref()
-        .unwrap_or(&draft.note.id);
-    let action = match draft.proposal_kind {
-        ProposalKind::RefreshNote if target == draft.note.id => "replace",
-        ProposalKind::NewNote | ProposalKind::RefreshNote => "create",
-        ProposalKind::RetireNote => "withdraw",
-    };
-    (action, target)
+fn effective_action_and_target(
+    draft: &ProposalEnvelope,
+) -> (&'static str, &str, Option<(&'static str, &str)>) {
+    match draft.proposal_kind {
+        ProposalKind::NewNote => {
+            let extra = draft
+                .note
+                .target_note_id
+                .as_deref()
+                .filter(|t| *t != draft.note.id)
+                .map(|t| ("target_note_id", t));
+            ("create", &draft.note.id, extra)
+        }
+        ProposalKind::RefreshNote => match draft
+            .note
+            .target_note_id
+            .as_deref()
+            .filter(|t| *t != draft.note.id)
+        {
+            Some(orig) => ("create", &draft.note.id, Some(("refreshing", orig))),
+            None => ("replace", &draft.note.id, None),
+        },
+        ProposalKind::RetireNote => {
+            let target = draft
+                .note
+                .target_note_id
+                .as_deref()
+                .unwrap_or(&draft.note.id);
+            let extra = (target != draft.note.id).then_some(("note_id", draft.note.id.as_str()));
+            ("withdraw", target, extra)
+        }
+    }
+}
+
+fn format_secondary_target(extra: Option<(&'static str, &str)>) -> String {
+    match extra {
+        Some(("refreshing", val)) => format!(" (refreshing {})", safe_line(val, 64)),
+        Some((label, val)) => format!(" ({label}={})", safe_line(val, 64)),
+        None => String::new(),
+    }
 }
 
 fn render_inbox_list(report: &DraftListReport, filter: Option<DraftStatus>) -> String {
@@ -164,10 +192,11 @@ fn render_inbox_list(report: &DraftListReport, filter: Option<DraftStatus>) -> S
             .grounding
             .as_ref()
             .map_or_else(|| "none".to_owned(), |g| safe_line(&g.verdict, 40));
-        let (action, target) = effective_action_and_target(d);
+        let (action, target, extra) = effective_action_and_target(d);
+        let extra_str = format_secondary_target(extra);
         let _ = writeln!(
             out,
-            "[{}/{}] {}  {}  {}  {}  action={}  target={}  note={}  origin={}:{}  anchor={}  grounding={}",
+            "[{}/{}] {}  {}  {}  {}  action={}  target={}{}  note={}  origin={}:{}  anchor={}  grounding={}",
             idx + 1,
             total,
             safe_line(&d.draft_id, 64),
@@ -176,6 +205,7 @@ fn render_inbox_list(report: &DraftListReport, filter: Option<DraftStatus>) -> S
             d.status.as_str(),
             action,
             safe_line(target, 64),
+            extra_str,
             safe_line(&d.note.id, 64),
             safe_line(&d.provenance.origin_type, 40),
             safe_line(&d.provenance.origin_ref, 80),
@@ -255,12 +285,13 @@ fn render_triage_card(draft: &ProposalEnvelope, index: usize, total: usize) -> S
         }
         None => out.push_str("grounding: none\n"),
     }
-    let (action, target) = effective_action_and_target(draft);
-    let _ = write!(out, "action: {action} target={}", safe_line(target, 64));
-    if target != draft.note.id {
-        let _ = write!(out, " (note_id={})", safe_line(&draft.note.id, 64));
-    }
-    out.push('\n');
+    let (action, target, extra) = effective_action_and_target(draft);
+    let extra_str = format_secondary_target(extra);
+    let _ = writeln!(
+        out,
+        "action: {action} target={}{extra_str}",
+        safe_line(target, 64)
+    );
     let _ = writeln!(
         out,
         "note: {} ({}) source={} pin={}",
@@ -297,6 +328,7 @@ struct TriageState {
     approved: usize,
     dismissed: usize,
     skipped_ids: BTreeSet<String>,
+    triaged_ids: BTreeSet<String>,
     show_card: bool,
 }
 
@@ -305,6 +337,16 @@ impl TriageState {
         if self.index + 1 < self.drafts.len() {
             self.index += 1;
         }
+    }
+
+    fn mark_triaged(&mut self, draft: ProposalEnvelope, count_as_dismissed: bool) {
+        self.skipped_ids.remove(&draft.draft_id);
+        self.triaged_ids.insert(draft.draft_id.clone());
+        if count_as_dismissed {
+            self.dismissed += 1;
+        }
+        self.drafts[self.index] = draft;
+        self.advance();
     }
 }
 
@@ -332,11 +374,9 @@ fn handle_triage_command(
                         outcome.action.as_str(),
                         outcome.applied_note_id.as_str()
                     );
-                    state.skipped_ids.remove(&outcome.draft.draft_id);
-                    state.drafts[state.index] = outcome.draft;
                     state.approved += 1;
+                    state.mark_triaged(outcome.draft, false);
                     write_stdout(&msg)?;
-                    state.advance();
                 }
                 Err(err) => {
                     let safe_err =
@@ -351,19 +391,15 @@ fn handle_triage_command(
             let id = displayed.draft_id.as_str();
             match dismiss_draft_expected(store.state_dir(), id, &displayed) {
                 Ok(DismissOutcome::Dismissed(updated)) => {
-                    let done_id = updated.draft_id.clone();
-                    state.skipped_ids.remove(&done_id);
-                    state.drafts[state.index] = updated;
-                    state.dismissed += 1;
-                    write_stdout(&format!("Dismissed draft {done_id}.\n"))?;
-                    state.advance();
+                    write_stdout(&format!("Dismissed draft {}.\n", updated.draft_id))?;
+                    state.mark_triaged(updated, true);
                 }
                 Ok(DismissOutcome::AlreadyDismissed(updated)) => {
-                    let done_id = updated.draft_id.clone();
-                    state.skipped_ids.remove(&done_id);
-                    state.drafts[state.index] = updated;
-                    write_stdout(&format!("Draft {done_id} was already dismissed.\n"))?;
-                    state.advance();
+                    write_stdout(&format!(
+                        "Draft {} was already dismissed.\n",
+                        updated.draft_id
+                    ))?;
+                    state.mark_triaged(updated, false);
                 }
                 Err(err) => {
                     let safe_err =
@@ -375,8 +411,12 @@ fn handle_triage_command(
         }
         "s" => {
             let id = state.drafts[state.index].draft_id.clone();
-            state.skipped_ids.insert(id.clone());
-            write_stdout(&format!("Skipped draft {id}.\n"))?;
+            if state.triaged_ids.contains(&id) {
+                write_stdout(&format!("Draft {id} was already triaged.\n"))?;
+            } else {
+                state.skipped_ids.insert(id.clone());
+                write_stdout(&format!("Skipped draft {id}.\n"))?;
+            }
             state.advance();
         }
         "n" => {
@@ -437,6 +477,7 @@ fn run_triage_loop(
         approved: 0,
         dismissed: 0,
         skipped_ids: BTreeSet::new(),
+        triaged_ids: BTreeSet::new(),
         show_card: true,
     };
 

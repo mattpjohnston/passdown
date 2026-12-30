@@ -570,6 +570,21 @@ fn inbox_symbol_source_mismatch_fails_closed() -> Result<(), Box<dyn Error>> {
     ])?
     .status
     .success());
+
+    // Same-language (.rs vs .rs) anchor.source != note.source must also fail closed.
+    write_file(&repo.join("src/other.rs"), "pub fn cap() -> usize { 8 }\n")?;
+    let mut rs_mismatch = mk_draft(
+        "draft-rs-mismatch",
+        "why-rs-mismatch",
+        "src/pool.rs",
+        "pub fn cap() -> usize { 8 }",
+        "RS mismatch.",
+    );
+    rs_mismatch["anchor"]["source"] = json!("src/other.rs");
+    rs_mismatch["anchor"]["symbol"] = json!("cap");
+    assert!(!stage_draft(&repo, &data, &rs_mismatch, "2026-02-01")?
+        .status
+        .success());
     Ok(())
 }
 
@@ -657,35 +672,154 @@ fn inbox_redacts_sensitive_path_errors_and_rejects_empty_paths() -> Result<(), B
     let anchor_file = tmp.path().join("README.md");
     write_file(&anchor_file, "file\n")?;
     let api_key = ["sk-ant-api03-", "1234567890abcdef1234567890"].concat();
-    let email = "alice@example.com";
+    let long_pad = "a".repeat(240);
+    let cases = [
+        (
+            "inbox",
+            "--repo",
+            format!("{}/--{api_key}", anchor_file.display()),
+        ),
+        (
+            "draft",
+            "--data-dir",
+            format!("{}/--{api_key}", anchor_file.display()),
+        ),
+        (
+            "inbox",
+            "--repo",
+            format!("{}/.alice@example.com", anchor_file.display()),
+        ),
+        (
+            "draft",
+            "--data-dir",
+            format!("{}/.alice@example.com", anchor_file.display()),
+        ),
+        (
+            "inbox",
+            "--repo",
+            format!("{}/backup-{api_key}", anchor_file.display()),
+        ),
+        (
+            "draft",
+            "--data-dir",
+            format!("{}/backup-{api_key}", anchor_file.display()),
+        ),
+        (
+            "inbox",
+            "--data-dir",
+            format!("{}/backup-{api_key}", anchor_file.display()),
+        ),
+        (
+            "draft",
+            "--repo",
+            format!("{}/backup-{api_key}", anchor_file.display()),
+        ),
+        (
+            "inbox",
+            "--repo",
+            format!("{}/{long_pad}/alice@example.com", anchor_file.display()),
+        ),
+    ];
 
-    for flag in ["--repo", "--data-dir"] {
-        for needle in [email, api_key.as_str()] {
-            let bad_path = format!("{}/{needle}", anchor_file.display());
-            let out = run_cli(&["inbox", "--list", flag, &bad_path])?;
-            assert!(!out.status.success());
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(!stderr.contains(needle), "leaked via {flag}: {stderr}");
+    for (cmd, flag, bad_path) in cases {
+        let out = if cmd == "inbox" {
+            run_cli(&["inbox", "--list", flag, &bad_path])?
+        } else {
+            run_cli(&["draft", "list", flag, &bad_path])?
+        };
+        assert!(!out.status.success(), "{cmd} {flag} should fail");
+        assert!(out.stdout.is_empty(), "{cmd} {flag} stdout must be empty");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for forbidden in [
+            api_key.as_str(),
+            "sk-ant-",
+            "alice@example.com",
+            "alice",
+            "example.com",
+            "backup-",
+            "README.md",
+            long_pad.as_str(),
+        ] {
             assert!(
-                stderr.contains("[redacted]"),
-                "missing redaction via {flag}: {stderr}"
+                !stderr.contains(forbidden),
+                "{cmd} {flag} leaked {forbidden:?} in stderr: {stderr}"
             );
         }
+    }
+
+    for flag in ["--repo", "--data-dir"] {
         let empty = run_cli(&["inbox", "--list", &format!("{flag}=")])?;
         assert_eq!(empty.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&empty.stderr).contains("must not be empty"));
     }
-
-    let draft_bad = run_cli(&[
-        "draft",
-        "list",
-        "--data-dir",
-        &format!("{}/{api_key}", anchor_file.display()),
-    ])?;
-    assert!(!draft_bad.status.success());
-    assert!(!String::from_utf8_lossy(&draft_bad.stderr).contains(&api_key));
     let draft_empty = run_cli(&["draft", "list", "--data-dir="])?;
     assert_eq!(draft_empty.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn inbox_split_id_refresh_shows_create_and_leaves_original_untouched() -> Result<(), Box<dyn Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/cfg.rs"), "pub fn timeout() -> u64 { 30 }\n")?;
+    assert!(stage_draft(
+        &repo,
+        &data,
+        &mk_draft(
+            "draft-orig",
+            "why-orig",
+            "src/cfg.rs",
+            "pub fn timeout() -> u64 { 30 }",
+            "Original body."
+        ),
+        "2026-02-01"
+    )?
+    .status
+    .success());
+    assert!(
+        inbox_cmd(&repo, &data, &["--today", "2026-02-01"], Some(b"a\nq\n"))?
+            .status
+            .success()
+    );
+
+    let split_refresh = json!({
+        "schema_version": 1,
+        "draft_id": "draft-split",
+        "proposal_kind": "refresh_note",
+        "provenance": { "origin_type": "audit", "origin_ref": "a-2", "why_non_obvious": "Split note." },
+        "anchor": { "source": "src/cfg.rs" },
+        "note": {
+            "id": "why-split-new",
+            "target_note_id": "why-orig",
+            "label": "why",
+            "source": "code:src/cfg.rs",
+            "pin": "file=src/cfg.rs",
+            "quote": "pub fn timeout() -> u64 { 30 }",
+            "body": "Split replacement body."
+        }
+    });
+    assert!(stage_draft(&repo, &data, &split_refresh, "2026-02-02")?
+        .status
+        .success());
+    let out = String::from_utf8_lossy(
+        &inbox_cmd(&repo, &data, &["--today", "2026-02-02"], Some(b"a\nq\n"))?.stdout,
+    )
+    .into_owned();
+    assert!(
+        out.contains("action: create target=why-split-new (refreshing why-orig)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Approved draft draft-split (saved note why-split-new)."),
+        "{out}"
+    );
+    let (_ri, _cfg, paths) = passdown::project::load_project(&repo, &data)?.ok_or("no project")?;
+    assert!(fs::read_to_string(paths.notes_dir.join("why-orig.md"))?.contains("Original body."));
+    assert!(
+        fs::read_to_string(paths.notes_dir.join("why-split-new.md"))?
+            .contains("Split replacement body.")
+    );
     Ok(())
 }
 
@@ -738,6 +872,16 @@ fn inbox_skipped_count_tracks_distinct_ids_and_clears_on_triage() -> Result<(), 
     assert!(
         text2.contains("Summary: approved=0, dismissed=0, skipped=1"),
         "{text2}"
+    );
+
+    // Pressing `s` on an already-approved last card must not inflate `skipped`.
+    let out3 = inbox_cmd(&repo, &data, &["--today", "2026-02-01"], Some(b"a\ns\nq\n"))?;
+    assert!(out3.status.success());
+    let text3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(
+        text3.contains("Draft draft-b was already triaged.")
+            && text3.contains("Summary: approved=1, dismissed=0, skipped=0"),
+        "{text3}"
     );
     Ok(())
 }
