@@ -55,18 +55,22 @@ Machine-local files are never synced: `project.toml` verbatim
   `sha256("remote:<normalized>")[:16]`.
 - **Deterministic conflict resolution (never by mtime):**
   - Notes: `withdrawn (2) > wrong (1) > active (0)`. Local machine-only
-    `<data_dir>/sync-state/<project_id>.json` records last-agreed SHA-256
-    hashes (never synced to the vault, never using mtime) so single-writer edits
-    to an `active` note fast-forward cleanly; concurrent or baseless equal-rank
+    `<data_dir>/sync-state/<vault_scope>/<project_id>.json` records
+    last-agreed SHA-256 hashes scoped to `(normalized vault origin, branch)`
+    (never synced to the vault, never using mtime) so single-writer edits to an
+    `active` note fast-forward cleanly; concurrent or baseless equal-rank
     diverging files leave local untouched and quarantine the remote copy under
-    `.conflicts/` (exit `3`). No `*.conflict.md` files are ever written into
-    `notes/`.
+    `.conflicts/` (preserving any existing differing conflict file via a
+    content-hash sibling, exit `3`). No `*.conflict.md` files are ever written
+    into `notes/`.
   - Drafts (`--include-drafts`): terminal (`approved`/`dismissed`) beats
     `pending`; conflicting terminals or diverging `pending` drafts quarantine
     under `.conflicts/` (exit `3`).
   - Guards: stricter `mode` (`block` > `warn`) wins only when `mode` is the
     sole difference between parsed TOML dicts; otherwise quarantined (exit `3`).
-  - `dismissed_review_ids`: sorted deduplicated union.
+  - `dismissed_review_ids`: sorted deduplicated union. `label`: keeps an
+    existing non-empty vault label and only seeds it when empty (no cross-host
+    ping-pong).
 - **Fail-closed scanning:** calls
   `passdown scan --json --kind <note|draft|text> --file <path>` on every
   outbound and inbound payload before writing. Secrets are hard-blocked with
@@ -76,5 +80,8 @@ Machine-local files are never synced: `project.toml` verbatim
 - **Backups and atomic writes:** snapshots overwritten local files to
   `<data_dir>/sync-backup/<utc-ts>-<seq>/` (retaining the last 5) and writes
   atomically (`0600` files / `0700` dirs on Unix) under `.passdown.lock`.
-- **Offline behavior:** exits `0` when the remote is unreachable (or `75` with
-  `--require-online`), leaving local state intact.
+- **Offline and retry behavior:** if fetch is unreachable before any mutation,
+  exits `0` (or `75` with `--require-online`) leaving local state intact. If a
+  push is unreachable after committing locally, reports `push_status: "pending"`
+  and exits `75` (re-run `sync` when online). Rejected non-fast-forward pushes
+  undo the single sync-created commit, re-fetch, and retry once.
