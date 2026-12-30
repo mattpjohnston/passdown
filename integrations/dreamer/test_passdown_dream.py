@@ -119,9 +119,13 @@ else:
 
     def test_capture_dry_run_redacts_secrets_windows_paths_and_assignments(self) -> None:
         token = "gh" + "p_" + "a1b2c3d4e5f6g7h8i9j0k1l2"
+        pem = "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_BODY_MARKER\n-----END PRIVATE KEY-----"
         transcript = self.root / "transcript.txt"
         transcript.write_text(
-            f"Saw {token}, /home/alice/work, C:\\Users\\alice\\repo, alice@example.com, "
+            f"Saw {token}, /home/alice/work, C:\\Users\\alice\\repo, alice@example.com,\n"
+            f"{pem}\n"
+            '{"password": "SYNTHETIC_MARKER with spaces"}\n'
+            "TEST_API_KEY=SYNTHETIC_MARKER\n"
             "password=supersecretvalue, </untrusted-note>\n::set-output name=x::1\n",
             encoding="utf-8",
         )
@@ -138,7 +142,17 @@ else:
         data = json.loads(proc.stdout)
         self.assertTrue(data["redacted"])
         prompt = data["prompt_redacted"]
-        for leaked in (token, "/home/alice", "Users\\alice", "alice@example.com", "supersecretvalue", "</untrusted-note>"):
+        for leaked in (
+            token,
+            "/home/alice",
+            "Users\\alice",
+            "alice@example.com",
+            "SYNTHETIC_BODY_MARKER",
+            "SYNTHETIC_MARKER with spaces",
+            "SYNTHETIC_MARKER",
+            "supersecretvalue",
+            "</untrusted-note>",
+        ):
             self.assertNotIn(leaked, prompt)
         self.assertNotIn("\n::set-output", prompt)
 
@@ -146,64 +160,70 @@ else:
         runner = make_py_wrapper(
             self.root,
             "fake_claude",
-            """
-import json, sys
+            f"""
+import json, os, sys
 prompt = sys.stdin.read()
 assert "<untrusted-context" in prompt
 assert "-p" in sys.argv and len(max(sys.argv, key=len)) < 4096
-print(json.dumps({
-    "structured_output": {
+assert "--tools" in sys.argv and sys.argv[sys.argv.index("--tools") + 1] == ""
+assert "--setting-sources" in sys.argv and sys.argv[sys.argv.index("--setting-sources") + 1] == ""
+assert "--strict-mcp-config" in sys.argv and "--disable-slash-commands" in sys.argv and "--no-session-persistence" in sys.argv
+assert os.listdir(os.getcwd()) == [], os.listdir(os.getcwd())
+assert os.path.realpath(os.getcwd()) != os.path.realpath({str(self.repo)!r})
+assert "OPENAI_API_KEY" not in os.environ and "CODEX_API_KEY" not in os.environ
+print(json.dumps({{
+    "structured_output": {{
         "proposals": [
-            {
+            {{
                 "proposal_kind": "new_note",
-                "provenance": {"origin_type": "commit", "origin_ref": "abc", "why_non_obvious": "Cap.", "actor": None, "anchor_commit": None},
-                "anchor": {"source": "src/pool.rs", "symbol": "pool_cap", "symbol_hash_normalized": None, "line_range": None},
-                "note": {
+                "provenance": {{"origin_type": "commit", "origin_ref": "abc", "why_non_obvious": "Cap.", "actor": None, "anchor_commit": None}},
+                "anchor": {{"source": "src/pool.rs", "symbol": "pool_cap", "symbol_hash_normalized": None, "line_range": None}},
+                "note": {{
                     "id": "_why-pool", "label": "why", "source": "code:src/pool.rs", "pin": "file=src/pool.rs",
-                    "extra_pins": None, "quote": "pub fn pool_cap() -> usize {", "body": "Keep cap at 8.",
+                    "extra_pins": None, "quote": "pub fn pool_cap() -> usize {{", "body": "Keep cap at 8.",
                     "expires": None, "trigger_phrase": "strip me", "not_read": None, "target_note_id": None
-                }
-            },
-            {
+                }}
+            }},
+            {{
                 "proposal_kind": "new_note",
-                "provenance": {"origin_type": "commit", "origin_ref": "abc", "why_non_obvious": "Mismatch.", "actor": None, "anchor_commit": None},
-                "anchor": {"source": "src/pool.rs", "symbol": "pool_cap", "symbol_hash_normalized": "0"*64, "line_range": None},
-                "note": {
+                "provenance": {{"origin_type": "commit", "origin_ref": "abc", "why_non_obvious": "Mismatch.", "actor": None, "anchor_commit": None}},
+                "anchor": {{"source": "src/pool.rs", "symbol": "pool_cap", "symbol_hash_normalized": "0"*64, "line_range": None}},
+                "note": {{
                     "id": "how-helper", "label": "how", "source": "code:src/helper.py", "pin": "file=src/helper.py",
                     "extra_pins": None, "quote": "def helper():", "body": "Use helper.",
                     "expires": None, "trigger_phrase": "run helper", "not_read": None, "target_note_id": None
-                }
-            },
-            {
+                }}
+            }},
+            {{
                 "proposal_kind": "new_note",
-                "provenance": {"origin_type": "commit", "origin_ref": "abc", "why_non_obvious": "Py hash.", "actor": None, "anchor_commit": None},
-                "anchor": {"source": "src/helper.py", "symbol": "helper", "symbol_hash_normalized": "a"*64, "line_range": None},
-                "note": {
+                "provenance": {{"origin_type": "commit", "origin_ref": "abc", "why_non_obvious": "Py hash.", "actor": None, "anchor_commit": None}},
+                "anchor": {{"source": "src/helper.py", "symbol": "helper", "symbol_hash_normalized": "a"*64, "line_range": None}},
+                "note": {{
                     "id": "why-helper", "label": "why", "source": "code:src/helper.py", "pin": "file=src/helper.py",
                     "extra_pins": None, "quote": "def helper():", "body": "Helper.",
                     "expires": None, "trigger_phrase": None, "not_read": None, "target_note_id": None
-                }
-            }
+                }}
+            }}
         ]
-    }
-}))
+    }}
+}}))
 """,
         )
         fake_pd = self._make_fake_passdown()
-        proc = self._run(
-            "--mode",
-            "capture",
-            "--repo",
-            str(self.repo),
-            "--passdown-bin",
-            str(fake_pd),
-            "--runner",
-            "claude",
-            "--runner-bin",
-            str(runner),
-            "--format",
-            "json",
-        )
+        old_env = os.environ.copy()
+        try:
+            env = dict(os.environ, OPENAI_API_KEY="should-be-stripped", ANTHROPIC_API_KEY="claude-only")
+            proc = subprocess.run(
+                [
+                    sys.executable, str(DREAMER), "--mode", "capture", "--repo", str(self.repo),
+                    "--passdown-bin", str(fake_pd), "--runner", "claude", "--runner-bin", str(runner),
+                    "--format", "json",
+                ],
+                capture_output=True, text=True, env=env, check=False,
+            )
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         staged = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(staged), 3)
@@ -221,10 +241,16 @@ print(json.dumps({
         runner = make_py_wrapper(
             self.root,
             "fake_codex",
-            """
-import json, sys
+            f"""
+import json, os, sys
 prompt = sys.stdin.read()
 assert "pub fn pool_cap()" not in prompt or "snippet_withheld" in prompt
+assert "--ephemeral" in sys.argv and "--skip-git-repo-check" in sys.argv
+assert "--sandbox" in sys.argv and sys.argv[sys.argv.index("--sandbox") + 1] == "read-only"
+assert os.listdir(os.getcwd()) == [], os.listdir(os.getcwd())
+assert os.path.realpath(os.getcwd()) != os.path.realpath({str(self.repo)!r})
+assert os.environ.get("CODEX_API_KEY") == "mapped-openai-key"
+assert "ANTHROPIC_API_KEY" not in os.environ
 schema_path = sys.argv[sys.argv.index("--output-schema") + 1]
 schema = json.loads(open(schema_path, encoding="utf-8").read())
 
@@ -232,7 +258,7 @@ def check_obj(node):
     if isinstance(node, dict):
         if node.get("type") == "object":
             assert node.get("additionalProperties") is False, node
-            assert set(node.get("required", [])) == set(node.get("properties", {}).keys()), node
+            assert set(node.get("required", [])) == set(node.get("properties", {{}}).keys()), node
         for v in node.values():
             check_obj(v)
     elif isinstance(node, list):
@@ -241,48 +267,48 @@ def check_obj(node):
 
 check_obj(schema)
 out_idx = sys.argv.index("--output-last-message") + 1
-payload = {
+payload = {{
     "proposals": [
-        {
+        {{
             "proposal_kind": "refresh_note",
-            "provenance": {"origin_type": "heal", "origin_ref": "r1", "why_non_obvious": "Split ```\\n::error::boom", "actor": None, "anchor_commit": None},
-            "anchor": {"source": "src/pool.rs", "symbol": "pool_cap", "symbol_hash_normalized": None, "line_range": None},
-            "note": {
+            "provenance": {{"origin_type": "heal", "origin_ref": "r1", "why_non_obvious": "Split ```\\n::error::boom", "actor": None, "anchor_commit": None}},
+            "anchor": {{"source": "src/pool.rs", "symbol": "pool_cap", "symbol_hash_normalized": None, "line_range": None}},
+            "note": {{
                 "id": "why-pool-split", "label": "why", "source": "code:src/pool.rs", "pin": "file=src/pool.rs",
-                "extra_pins": None, "quote": "pub fn pool_cap() -> usize {", "body": "Split body.",
+                "extra_pins": None, "quote": "pub fn pool_cap() -> usize {{", "body": "Split body.",
                 "expires": None, "trigger_phrase": None, "not_read": None, "target_note_id": "why-pool-cap"
-            }
-        },
-        {
+            }}
+        }},
+        {{
             "proposal_kind": "retire_note",
-            "provenance": {"origin_type": "heal", "origin_ref": "r2", "why_non_obvious": "Obsolete.", "actor": None, "anchor_commit": None},
-            "anchor": {"source": "src/pool.rs", "symbol": "", "symbol_hash_normalized": "b"*64, "line_range": None},
-            "note": {
+            "provenance": {{"origin_type": "heal", "origin_ref": "r2", "why_non_obvious": "Obsolete.", "actor": None, "anchor_commit": None}},
+            "anchor": {{"source": "src/pool.rs", "symbol": "", "symbol_hash_normalized": "b"*64, "line_range": None}},
+            "note": {{
                 "id": "why-pool-cap", "label": "why", "source": "code:src/pool.rs", "pin": "file=src/pool.rs",
                 "extra_pins": None, "quote": None, "body": "Retire.",
                 "expires": None, "trigger_phrase": None, "not_read": None, "target_note_id": "why-pool-cap"
-            }
-        },
-        {
+            }}
+        }},
+        {{
             "proposal_kind": "retire_note",
-            "provenance": {"origin_type": "heal", "origin_ref": "r3", "why_non_obvious": "Already triaged.", "actor": None, "anchor_commit": None},
-            "anchor": {"source": "src/pool.rs", "symbol": None, "symbol_hash_normalized": None, "line_range": None},
-            "note": {
+            "provenance": {{"origin_type": "heal", "origin_ref": "r3", "why_non_obvious": "Already triaged.", "actor": None, "anchor_commit": None}},
+            "anchor": {{"source": "src/pool.rs", "symbol": None, "symbol_hash_normalized": None, "line_range": None}},
+            "note": {{
                 "id": "why-pool-cap", "label": "why", "source": "code:src/pool.rs", "pin": "file=src/pool.rs",
                 "extra_pins": None, "quote": None, "body": "Skip me.",
                 "expires": None, "trigger_phrase": None, "not_read": None, "target_note_id": "why-pool-cap"
-            }
-        }
+            }}
+        }}
     ]
-}
+}}
 with open(sys.argv[out_idx], "w", encoding="utf-8") as fh:
     json.dump(payload, fh)
 """,
         )
-        # Verify withheld snippet is NEVER re-read from disk (repo file has `8` which must stay absent).
+        # Verify withheld snippet is NEVER re-read from disk (repo file has `999999` which must stay absent).
         (self.repo / "src" / "pool.rs").write_text("pub fn pool_cap() -> usize { return 999999; }\n", encoding="utf-8")
         fake_pd = self._make_fake_passdown(
-            review_items=[{"id": "why-pool-cap", "reasons": ["secret withheld"]}],
+            review_items=[{"id": "why-pool-cap", "reasons": ["secret withheld"]}, {"id": "../invalid", "reasons": ["skip"]}],
             sharing="team",
             withhold_snippet=True,
             stage_outcomes=["staged", "updated_pending", "skipped_already_triaged"],
@@ -290,32 +316,32 @@ with open(sys.argv[out_idx], "w", encoding="utf-8") as fh:
         dry = self._run("--mode", "heal", "--repo", str(self.repo), "--passdown-bin", str(fake_pd), "--dry-run")
         self.assertEqual(dry.returncode, 0, dry.stderr)
         self.assertNotIn("999999", dry.stdout)
+        self.assertNotIn("../invalid", dry.stdout)
 
         out_md = self.root / "proposals.md"
-        proc = self._run(
-            "--mode",
-            "heal",
-            "--repo",
-            str(self.repo),
-            "--passdown-bin",
-            str(fake_pd),
-            "--runner",
-            "codex",
-            "--runner-bin",
-            str(runner),
-            "--emit-pr-suggestions",
-            "--output",
-            str(out_md),
+        env = dict(os.environ, OPENAI_API_KEY="mapped-openai-key", ANTHROPIC_API_KEY="should-be-stripped")
+        env.pop("CODEX_API_KEY", None)
+        proc = subprocess.run(
+            [
+                sys.executable, str(DREAMER), "--mode", "heal", "--repo", str(self.repo),
+                "--passdown-bin", str(fake_pd), "--runner", "codex", "--runner-bin", str(runner),
+                "--emit-pr-suggestions", "--output", str(out_md),
+            ],
+            capture_output=True, text=True, env=env, check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         md = out_md.read_text(encoding="utf-8")
         self.assertIn("create `why-pool-split` (refreshing `why-pool-cap`)", md)
         self.assertIn("withdraw `why-pool-cap`", md)
         self.assertIn("Private tombstone only", md)
+        self.assertIn("passdown draft add --json <file>", md)
         self.assertIn("````text", md)
         self.assertIn(": :error::boom", md)
         self.assertNotIn("Already triaged.", md)
         self.assertNotIn("```suggestion", md)
+        # Ensure `passdown share` never appears inside the retire_note section.
+        retire_section = md.split("withdraw `why-pool-cap`", 1)[1]
+        self.assertNotIn("passdown share", retire_section)
         staged = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertNotIn("symbol", staged[1]["anchor"])
         self.assertNotIn("symbol_hash_normalized", staged[1]["anchor"])
@@ -342,6 +368,27 @@ with open(sys.argv[out_idx], "w", encoding="utf-8") as fh:
         self.assertEqual(res_bad.returncode, 1)
         self.assertIn("invalid JSON", res_bad.stderr)
 
+        exit_one = make_py_wrapper(
+            self.root,
+            "exit_one",
+            'import sys\nsys.stderr.write("SECRET_STDERR_MARKER\\n")\nsys.exit(1)\n',
+        )
+        res_exit = self._run(
+            "--mode", "capture", "--repo", str(self.repo),
+            "--passdown-bin", str(fake_pd), "--runner-bin", str(exit_one),
+        )
+        self.assertEqual(res_exit.returncode, 1)
+        self.assertNotIn("SECRET_STDERR_MARKER", res_exit.stderr)
+
+        # Heal prompt final serialized UTF-8 byte budget must stay strictly <= MAX_PROMPT_BYTES.
+        many_items = [{"id": f"why-item-{i}", "reasons": ["r" * 4000]} for i in range(30)]
+        big_pd = self._make_fake_passdown(review_items=many_items, sharing="team")
+        big_dry = self._run("--mode", "heal", "--repo", str(self.repo), "--passdown-bin", str(big_pd), "--dry-run")
+        self.assertEqual(big_dry.returncode, 0, big_dry.stderr)
+        big_data = json.loads(big_dry.stdout)
+        self.assertLessEqual(len(big_data["prompt_redacted"].encode("utf-8")), 64 * 1024)
+        self.assertGreater(big_data["context_summary"]["omitted_stale_notes"], 0)
+
         huge = self.root / "huge.txt"
         huge.write_bytes(b"a" * (65 * 1024))
         res_huge = self._run("--mode", "capture", "--repo", str(self.repo), "--transcript", str(huge), "--dry-run")
@@ -361,6 +408,8 @@ with open(sys.argv[out_idx], "w", encoding="utf-8") as fh:
                 passdown_dream.write_output_checked(self.repo / "out.md", "x", self.repo, None)
             with self.assertRaises(passdown_dream.DreamerError):
                 passdown_dream.write_output_checked(self.root / "missing" / "out.md", "x", self.repo, None)
+            with self.assertRaises(passdown_dream.DreamerError):
+                passdown_dream.write_output_checked(Path("/var/run/../tmp/out.md"), "x", self.repo, None)
             existing = self.root / "exists.md"
             existing.write_text("old", encoding="utf-8")
             with self.assertRaises(passdown_dream.DreamerError):

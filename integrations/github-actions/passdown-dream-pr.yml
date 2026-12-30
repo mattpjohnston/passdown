@@ -1,11 +1,12 @@
 name: Passdown Dream PR Suggestions (Opt-in)
 
 # Strictly opt-in, non-blocking outer-plane workflow.
-# Trust boundary: runs `integrations/dreamer/passdown_dream.py` exclusively from
-# the trusted base branch (`.passdown-trusted`) with `pull_request` (never
-# `pull_request_target`), never executes PR-head code with model API keys, uploads
-# proposals as an artifact instead of printing untrusted text to Actions logs,
-# and never commits to the repository or modifies `.passdown/notes/`.
+# Trust boundary: executes `integrations/dreamer/passdown_dream.py` exclusively
+# from the trusted base branch (`.passdown-trusted`) on `pull_request` (never
+# `pull_request_target`), exports only the selected provider's secret, runs the
+# model CLI in an empty isolated temp directory, keeps `.passdown-target`
+# read-only, and uploads proposals + JSON envelopes as a workflow artifact
+# instead of printing untrusted text to Actions logs.
 
 on:
   pull_request:
@@ -21,7 +22,7 @@ concurrency:
 
 env:
   # Select one provider CLI (`claude` or `codex`) and configure its matching secret
-  # (ANTHROPIC_API_KEY for claude, OPENAI_API_KEY for codex).
+  # (ANTHROPIC_API_KEY for claude, OPENAI_API_KEY mapped to CODEX_API_KEY for codex).
   DREAMER_PROVIDER: "claude"
   # Replace both placeholders with a verified release version and 64-hex SHA-256 digest.
   PASSDOWN_VERSION: "<PINNED_VERSION>"
@@ -82,62 +83,74 @@ jobs:
           install -m 0755 -- "$bin_path" "${install_dir}/passdown"
           echo "$install_dir" >> "$GITHUB_PATH"
 
-      - name: Verify configured provider CLI and secret
+      - name: Generate read-only PR proposal artifact (claude)
+        if: env.DREAMER_PROVIDER == 'claude'
         shell: bash
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -euo pipefail
-          case "$DREAMER_PROVIDER" in
-            claude)
-              if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
-                echo "error: ANTHROPIC_API_KEY secret is required when DREAMER_PROVIDER=claude" >&2
-                exit 1
-              fi
-              ;;
-            codex)
-              if [[ -z "${OPENAI_API_KEY:-}" ]]; then
-                echo "error: OPENAI_API_KEY secret is required when DREAMER_PROVIDER=codex" >&2
-                exit 1
-              fi
-              ;;
-            *)
-              echo "error: DREAMER_PROVIDER must be 'claude' or 'codex'" >&2
-              exit 1
-              ;;
-          esac
-          if ! command -v "$DREAMER_PROVIDER" >/dev/null 2>&1; then
-            echo "error: provider CLI '$DREAMER_PROVIDER' is not installed on this runner; install a pinned version before running the dreamer step" >&2
+          if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+            echo "error: ANTHROPIC_API_KEY secret is required when DREAMER_PROVIDER=claude" >&2
             exit 1
           fi
-
-      - name: Generate read-only PR proposal artifact
-        shell: bash
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: |
-          set -euo pipefail
+          if ! command -v claude >/dev/null 2>&1; then
+            echo "error: provider CLI 'claude' is not installed on this runner; install a pinned version first" >&2
+            exit 1
+          fi
           tmp_data="${RUNNER_TEMP}/passdown-dream-data"
-          out_dir="${RUNNER_TEMP}/passdown-dream-out"
-          out_md="${out_dir}/passdown-suggestions.md"
+          out_dir="${RUNNER_TEMP}/passdown-dream-artifacts"
+          out_md="${out_dir}/passdown-proposals.md"
           mkdir -p -- "$tmp_data" "$out_dir"
+          chmod -R a-w .passdown-target
+          trap 'chmod -R u+w .passdown-target 2>/dev/null || true' EXIT
           passdown init --repo .passdown-target --data-dir "$tmp_data"
-          # Execute only the trusted base checkout's dreamer script (never PR-head code).
           python3 .passdown-trusted/integrations/dreamer/passdown_dream.py \
             --mode heal \
-            --runner "$DREAMER_PROVIDER" \
+            --runner claude \
             --repo .passdown-target \
             --data-dir "$tmp_data" \
             --emit-pr-suggestions \
             --output "$out_md"
+          mkdir -p -- "${out_dir}/drafts"
+          find "$tmp_data" -path '*/state/drafts/*.json' -type f -exec cp -- {} "${out_dir}/drafts/" \;
 
-      - name: Upload proposal markdown artifact
-        if: ${{ hashFiles(format('{0}/passdown-dream-out/passdown-suggestions.md', runner.temp)) != '' }}
+      - name: Generate read-only PR proposal artifact (codex)
+        if: env.DREAMER_PROVIDER == 'codex'
+        shell: bash
+        env:
+          CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CODEX_API_KEY:-}" ]]; then
+            echo "error: OPENAI_API_KEY secret (mapped to CODEX_API_KEY) is required when DREAMER_PROVIDER=codex" >&2
+            exit 1
+          fi
+          if ! command -v codex >/dev/null 2>&1; then
+            echo "error: provider CLI 'codex' is not installed on this runner; install a pinned version first" >&2
+            exit 1
+          fi
+          tmp_data="${RUNNER_TEMP}/passdown-dream-data"
+          out_dir="${RUNNER_TEMP}/passdown-dream-artifacts"
+          out_md="${out_dir}/passdown-proposals.md"
+          mkdir -p -- "$tmp_data" "$out_dir"
+          chmod -R a-w .passdown-target
+          trap 'chmod -R u+w .passdown-target 2>/dev/null || true' EXIT
+          passdown init --repo .passdown-target --data-dir "$tmp_data"
+          python3 .passdown-trusted/integrations/dreamer/passdown_dream.py \
+            --mode heal \
+            --runner codex \
+            --repo .passdown-target \
+            --data-dir "$tmp_data" \
+            --emit-pr-suggestions \
+            --output "$out_md"
+          mkdir -p -- "${out_dir}/drafts"
+          find "$tmp_data" -path '*/state/drafts/*.json' -type f -exec cp -- {} "${out_dir}/drafts/" \;
+
+      - name: Upload proposal markdown and draft JSON envelopes
         uses: actions/upload-artifact@v4
         with:
           name: passdown-dream-proposals
-          path: ${{ runner.temp }}/passdown-dream-out/passdown-suggestions.md
+          path: ${{ runner.temp }}/passdown-dream-artifacts
           if-no-files-found: warn
           retention-days: 7

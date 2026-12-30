@@ -3,7 +3,8 @@
 
 Runs outside `src/` so the Passdown core binary stays strictly offline with zero
 subprocesses. Proposes `schema_version: 1` drafts via `passdown draft add --json -`
-and never writes directly to `notes/` or modifies git checkouts.
+and never writes directly to `notes/` or modifies git checkouts. Note: on Windows,
+`os.O_NOFOLLOW` is unavailable so symlink checks remain best-effort via `lstat`.
 """
 
 from __future__ import annotations
@@ -43,6 +44,11 @@ ALLOWED_HEAL_KINDS = ("refresh_note", "retire_note")
 ACCEPTED_STAGE_OUTCOMES = ("staged", "updated_pending")
 
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.DOTALL),
+        "[redacted-pem-block]",
+    ),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[redacted-pem-header]"),
     (re.compile(r"-----BEGIN [A-Z0-9 ]+-----"), "[redacted-pem]"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b"), "[redacted-token]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b"), "[redacted-token]"),
@@ -53,9 +59,15 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{8,}"), "Bearer [redacted-token]"),
     (
         re.compile(
-            r"(?i)\b(password|passwd|secret|token|api[_-]?key|access[_-]?key)\s*([:=])\s*[\"']?[^\s\"',;}{]{4,}"
+            r'(?i)"[^"\n]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[^"\n]*"\s*:\s*"(?:\\.|[^"\\])*"'
         ),
-        r"\1\2[redacted]",
+        '"<redacted-key>": "[redacted]"',
+    ),
+    (
+        re.compile(
+            r"""(?i)(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)"""
+        ),
+        r"\1[redacted]",
     ),
     (re.compile(r"(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/\s'\"]+"), r"C:\\Users\\[redacted]"),
     (re.compile(r"/(?:home|Users)/[^/\s'\"]+"), "/home/[redacted]"),
@@ -135,6 +147,8 @@ def _is_macos_private_alias(path_str: str) -> bool:
 
 
 def _assert_no_symlink_components(path: Path, label: str, *, allow_missing_leaf: bool) -> None:
+    if any(seg == ".." for seg in re.split(r"[\\/]+", str(path))):
+        raise DreamerError(f"path traversal rejected in {label}")
     abs_path = Path(os.path.abspath(str(path)))
     current = Path(abs_path.anchor) if abs_path.anchor else Path(".")
     parts = abs_path.parts[1:] if abs_path.anchor else abs_path.parts
@@ -361,6 +375,8 @@ def run_subprocess_bounded(
     max_stdout_bytes: int,
     max_stderr_bytes: int,
     label: str,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run a command without a shell while streaming and capping stdout/stderr."""
     try:
@@ -369,6 +385,8 @@ def run_subprocess_bounded(
             stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
             shell=False,
         )
     except OSError as exc:
@@ -521,7 +539,6 @@ def gather_heal_context(args: argparse.Namespace) -> tuple[dict[str, Any], dict[
     review = run_passdown_json(args, ["review", *common, "--format", "json"])
     items: list[dict[str, Any]] = []
     sharing_by_id: dict[str, str] = {}
-    used_bytes = 0
     omitted_count = 0
 
     for entry in review.get("needs_attention", []):
@@ -566,14 +583,19 @@ def gather_heal_context(args: argparse.Namespace) -> tuple[dict[str, Any], dict[
                 "sources": sources_ctx,
             }
         )
-        encoded_len = len(json.dumps(item).encode("utf-8"))
-        if used_bytes + encoded_len > MAX_PROMPT_BYTES:
-            omitted_count += 1
-            continue
-        used_bytes += encoded_len
         items.append(item)
 
-    return {"stale_notes": items, "omitted_stale_notes": omitted_count}, sharing_by_id
+    while items:
+        candidate = {"stale_notes": items, "omitted_stale_notes": omitted_count}
+        if len(build_prompt("heal", candidate).encode("utf-8")) <= MAX_PROMPT_BYTES:
+            return candidate, sharing_by_id
+        items.pop()
+        omitted_count += 1
+
+    empty_ctx = {"stale_notes": [], "omitted_stale_notes": omitted_count}
+    if len(build_prompt("heal", empty_ctx).encode("utf-8")) > MAX_PROMPT_BYTES:
+        raise DreamerError("heal prompt exceeds MAX_PROMPT_BYTES even with zero items")
+    return empty_ctx, sharing_by_id
 
 
 def build_prompt(mode: str, context: dict[str, Any]) -> str:
@@ -598,56 +620,97 @@ def build_prompt(mode: str, context: dict[str, Any]) -> str:
     return f"{header}\n<untrusted-context mode=\"{mode}\">\n{body}\n</untrusted-context>\n"
 
 
+def _runner_env(provider: str) -> dict[str, str]:
+    env = dict(os.environ)
+    if provider == "claude":
+        env.pop("OPENAI_API_KEY", None)
+        env.pop("CODEX_API_KEY", None)
+    else:
+        env.pop("ANTHROPIC_API_KEY", None)
+        if not env.get("CODEX_API_KEY") and env.get("OPENAI_API_KEY"):
+            env["CODEX_API_KEY"] = env["OPENAI_API_KEY"]
+    return env
+
+
 def invoke_runner(args: argparse.Namespace, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
-    """Invoke BYO `claude` or `codex` CLI passing the prompt via stdin (never argv)."""
+    """Invoke BYO `claude` or `codex` CLI from an empty isolated dir with prompt via stdin."""
     runner_bin = args.runner_bin or args.runner
     prompt_bytes = prompt.encode("utf-8")
-    if args.runner == "claude":
-        cmd = [runner_bin, "-p", "--output-format", "json", "--json-schema", json.dumps(schema)]
-        rc, stdout_b, _stderr_b = run_subprocess_bounded(
-            cmd,
-            stdin_bytes=prompt_bytes,
-            timeout_secs=RUNNER_TIMEOUT_SECS,
-            max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
-            max_stderr_bytes=MAX_STDERR_BYTES,
-            label="runner",
-        )
-        if rc != 0:
-            raise DreamerError(f"runner exited with status {rc}")
-        try:
-            raw_text = stdout_b.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise DreamerError("runner returned non-UTF-8 output") from exc
-        return extract_proposals_object(raw_text)
+    if len(prompt_bytes) > MAX_PROMPT_BYTES:
+        raise DreamerError("prompt exceeds maximum allowed size")
+    child_env = _runner_env(args.runner)
 
     try:
-        with tempfile.TemporaryDirectory(prefix="passdown-dream-") as td:
-            schema_path = Path(td) / "schema.json"
-            out_path = Path(td) / "output.json"
-            schema_path.write_text(json.dumps(schema), encoding="utf-8")
-            cmd = [
-                runner_bin,
-                "exec",
-                "--output-schema",
-                str(schema_path),
-                "--output-last-message",
-                str(out_path),
-                "-",
-            ]
-            rc, _stdout_b, _stderr_b = run_subprocess_bounded(
-                cmd,
-                stdin_bytes=prompt_bytes,
-                timeout_secs=RUNNER_TIMEOUT_SECS,
-                max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
-                max_stderr_bytes=MAX_STDERR_BYTES,
-                label="runner",
-            )
-            if rc != 0:
-                raise DreamerError(f"runner exited with status {rc}")
-            raw_text = read_bounded_utf8(out_path, MAX_RUNNER_OUTPUT_BYTES, "runner output")
+        with tempfile.TemporaryDirectory(prefix="passdown-dream-cwd-") as isolated_dir:
+            if args.runner == "claude":
+                cmd = [
+                    runner_bin,
+                    "-p",
+                    "--output-format",
+                    "json",
+                    "--json-schema",
+                    json.dumps(schema),
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--disable-slash-commands",
+                    "--no-session-persistence",
+                    "--setting-sources",
+                    "",
+                ]
+                rc, stdout_b, _stderr_b = run_subprocess_bounded(
+                    cmd,
+                    stdin_bytes=prompt_bytes,
+                    timeout_secs=RUNNER_TIMEOUT_SECS,
+                    max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+                    max_stderr_bytes=MAX_STDERR_BYTES,
+                    label="runner",
+                    cwd=isolated_dir,
+                    env=child_env,
+                )
+                if rc != 0:
+                    raise DreamerError(f"runner exited with status {rc}")
+                try:
+                    raw_text = stdout_b.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise DreamerError("runner returned non-UTF-8 output") from exc
+                return extract_proposals_object(raw_text)
+
+            with tempfile.TemporaryDirectory(prefix="passdown-dream-meta-") as meta_dir:
+                schema_path = Path(meta_dir) / "schema.json"
+                out_path = Path(meta_dir) / "output.json"
+                schema_path.write_text(json.dumps(schema), encoding="utf-8")
+                cmd = [
+                    runner_bin,
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "-C",
+                    isolated_dir,
+                    "--output-schema",
+                    str(schema_path),
+                    "--output-last-message",
+                    str(out_path),
+                    "-",
+                ]
+                rc, _stdout_b, _stderr_b = run_subprocess_bounded(
+                    cmd,
+                    stdin_bytes=prompt_bytes,
+                    timeout_secs=RUNNER_TIMEOUT_SECS,
+                    max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
+                    max_stderr_bytes=MAX_STDERR_BYTES,
+                    label="runner",
+                    cwd=isolated_dir,
+                    env=child_env,
+                )
+                if rc != 0:
+                    raise DreamerError(f"runner exited with status {rc}")
+                raw_text = read_bounded_utf8(out_path, MAX_RUNNER_OUTPUT_BYTES, "runner output")
+                return extract_proposals_object(raw_text)
     except OSError as exc:
         raise DreamerError("runner workspace I/O failed") from exc
-    return extract_proposals_object(raw_text)
 
 
 def extract_proposals_object(raw_text: str) -> dict[str, Any]:
@@ -784,12 +847,13 @@ def render_pr_suggestions(
         anchor_text = _fence_block(json.dumps(anchor, sort_keys=True), "json")
         if action == "withdraw":
             next_steps = (
-                f"- Inspect draft: `passdown draft show {draft_id}`\n"
-                f"- Private tombstone only: `passdown withdraw {lookup_id}` (does not remove `.passdown/notes/{lookup_id}.md`)\n"
-                f"- Shared team retirement: remove `.passdown/notes/{lookup_id}.md` in a reviewed PR or promote a tombstone via `passdown share --confirm <digest>`"
+                f"- Inspect draft JSON: `passdown draft show {draft_id}` (or stage uploaded JSON locally via `passdown draft add --json <file>`)\n"
+                f"- Private tombstone only: `passdown withdraw {lookup_id}` (writes a private tombstone; does not remove `.passdown/notes/{lookup_id}.md`, and withdrawn notes cannot be shared)\n"
+                f"- Shared team retirement: remove or update `.passdown/notes/{lookup_id}.md` in a reviewed PR"
             )
         else:
             next_steps = (
+                f"- Stage locally if generated in CI: `passdown draft add --json <file>`\n"
                 f"- Inspect draft: `passdown draft show {draft_id}`\n"
                 f"- Review & apply locally: `passdown inbox` (or `passdown draft approve {draft_id}`)\n"
                 f"- Promote updated note if shared: `passdown share {dest_id}` then confirm with `--confirm <digest>`"
@@ -800,7 +864,14 @@ def render_pr_suggestions(
             f"Anchor:\n\n{anchor_text}\n\n"
             f"Next steps:\n{next_steps}\n"
         )
-    return "\n".join(blocks) if blocks else "No shared-note proposals generated.\n"
+    if not blocks:
+        return "No shared-note proposals generated.\n"
+    preamble = (
+        "Drafts staged in an ephemeral CI run are not in your local Passdown store. "
+        "Download the uploaded JSON envelope(s), stage locally with `passdown draft add --json <file>`, "
+        "and review with `passdown inbox`.\n\n"
+    )
+    return preamble + "\n".join(blocks)
 
 
 def write_output_checked(path: Path, text: str, repo_root: Path, data_dir: Path | None) -> None:
