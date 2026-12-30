@@ -87,7 +87,7 @@ Pass `--data-dir <dir>` when using a custom data directory. See `integrations/sk
 | Command | Purpose |
 | --- | --- |
 | `passdown init` | Opt a git repository into Passdown without editing the checkout |
-| `passdown keep` | Scan fields for secrets/PII, verify quotes against sources, and save a private note (`--exit-code` pins `command:` sources on `how`/`handoff` notes to an offline git tree hash) |
+| `passdown keep` | Scan fields for secrets/PII, verify quotes against sources, and save a private note (`--symbol` anchors `.rs`/`.go` symbols in M1; `--exit-code` pins `command:` sources on `how`/`handoff` notes to an offline git tree hash) |
 | `passdown show <id-or-path>` | Offline truth check and render (`framed`, `plain`, `json`) |
 | `passdown search "<query>"` | Search non-withdrawn notes and truth-check matches |
 | `passdown wrong <id>` | Mark one note wrong so its answer stays hidden |
@@ -98,6 +98,8 @@ Pass `--data-dir <dir>` when using a custom data directory. See `integrations/sk
 | `passdown handover --from <owner>` | Preview SHA-256 digest to transfer (`--to <new-owner>`) or `--archive` notes across private, repo-shared, and optional external layers; apply only with `--confirm <digest>` |
 | `passdown agents-index` | Preview, `--check`, or `--write` the bounded team-shared `how`-note index in `AGENTS.md` (team layers only; private notes excluded) |
 | `passdown pr-check` | Offline unified-diff check against affected notes |
+| `passdown draft <subcmd>` | Stage (`add --json <path\|->`), `list`, `show`, `approve`, or `dismiss` `schema_version: 1` drafts in the private `<state-dir>/drafts` queue (`.rs`/`.go` `anchor.symbol` requires matching `anchor.source`/`note.source`, rejected on `retire_note`; path-free `--repo`/`--data-dir` errors) |
+| `passdown inbox` | List (`--list --format plain\|json`) or interactively triage staged drafts (`a`/`s`/`d`/`n`/`p`/`q`/`?`; non-TTY safe, `<untrusted-note>` framed, effective target on `retire_note`/split-ID `refresh_note`, stale-envelope conflict check, path-free errors) |
 | `passdown guard <subcmd>` | Add, test, check (reports `match_kind: "binary_diff"` in the guard's mode on binary diffs touching guarded paths: `block` fails, `warn` warns), promote (`promote <id> --guards-dir <dir>`), record (`--outcome <accepted\|overridden>` or `--reset`), or list syntax-aware guards |
 | `passdown setup-hooks` | Install or `--uninstall` hooks for `claude`, `agy`, or `codex` (supports `--data-dir <dir>` and `--timeout <1..600>`) |
 | `passdown status` | Inspect initialization, counts, corrupt files, events, and hook diagnostics |
@@ -140,3 +142,17 @@ Because `pr-check` evaluates notes from the base commit, any edit to a cited fil
 `passdown guard check` reports `match_kind: "binary_diff"` (with `"binary diff cannot be inspected offline: ..."`) on binary diffs touching guarded paths because binary content cannot be inspected offline; it uses the guard's own mode (`block` guards fail the check with exit `1`, while `warn` guards emit a warning and exit `0`).
 
 Protect `.github/workflows/passdown-pr-check.yml` with branch rulesets or CODEOWNERS review so a PR cannot weaken the check definition itself.
+
+## 10. Optional outer dreamer and non-blocking PR suggestions
+
+Passdown's core binary (`src/`) never calls an LLM or spawns subprocesses. For opt-in proposal drafting, use the stdlib Python 3 outer plane:
+
+```sh
+python3 integrations/dreamer/passdown_dream.py --mode capture --repo /path/to/repo --dry-run
+python3 integrations/dreamer/passdown_dream.py --mode heal --repo /path/to/repo --emit-pr-suggestions
+```
+
+- `--mode capture` gathers recent commits, optional redacted `--transcript`, and bounded live excerpts, runs BYO `claude` or `codex`, enforces `how`-only `trigger_phrase`, and pipes `schema_version: 1` envelopes into `passdown draft add --json -`.
+- `--mode heal` inspects `passdown review --format json` and `passdown reverify <id> --format json`, proposes `refresh_note`/`retire_note` drafts, and optionally emits read-only GitHub ```` ```suggestion ```` blocks for shared team notes without modifying files in git.
+- `integrations/github-actions/passdown-dream-pr.yml` provides a non-blocking (`continue-on-error: true`), opt-in PR workflow template requiring a BYO secret (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`).
+- Compatibility note: `v0.2.0` reads legacy `v0.1.x` notes unchanged; shared notes containing `[sources.symbol]` (`.rs`/`.go` only in M1) require `v0.2.0+` because `v0.1.3` uses `#[serde(deny_unknown_fields)]`.

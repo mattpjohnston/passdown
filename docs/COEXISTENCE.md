@@ -33,7 +33,7 @@ Review `MEMORY.md` periodically or whenever it nears 150 lines. Move any file-pa
 Passdown rejects these additions to preserve its small, offline, auditable design.
 
 1. No embedding databases, graph databases, or background daemons.
-2. No LLM calls, API keys, cloud accounts, or network access in `src/` (enforced by `scripts/check_no_network.sh`).
+2. No LLM calls, API keys, cloud accounts, or network access in `src/` (enforced by `scripts/check_no_network.sh`). Opt-in proposal drafting lives strictly outside `src/` in `integrations/dreamer/passdown_dream.py`, uses your own `claude`/`codex` CLI, stages untrusted drafts only via `passdown draft add --json -`, and never bypasses `passdown inbox` / `draft approve`.
 3. No unverified auto-memory prose dumps.
 4. No issue tracker, task graph, or sprint state (use dedicated task tools instead).
 5. No always-loaded codebase overviews or full `AGENTS.md` replacement (`agents-index` stays capped at 10 team-shared `how` notes).
