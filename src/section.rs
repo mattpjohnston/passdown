@@ -12,6 +12,53 @@ pub struct Section {
     pub sha256: String,
 }
 
+/// Parse a 1-indexed inclusive line selector (`<line>` or `<start>-<end>`).
+///
+/// # Errors
+///
+/// Returns a short static description when `raw` is malformed, zero-indexed, or
+/// reversed.
+pub fn parse_line_range(raw: &str) -> Result<(usize, usize), String> {
+    let invalid = || "expected <line> or <start>-<end> (1-indexed)".to_owned();
+    let (start_s, end_s) = match raw.split_once('-') {
+        Some((s, e)) => {
+            if e.contains('-') {
+                return Err(invalid());
+            }
+            (s, e)
+        }
+        None => (raw, raw),
+    };
+    if start_s.is_empty()
+        || end_s.is_empty()
+        || !start_s.bytes().all(|b| b.is_ascii_digit())
+        || !end_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let start = start_s.parse::<usize>().map_err(|_| invalid())?;
+    let end = end_s.parse::<usize>().map_err(|_| invalid())?;
+    if start == 0 || end == 0 || end < start {
+        return Err(invalid());
+    }
+    Ok((start, end))
+}
+
+/// Extract a 1-indexed inclusive line slice from LF-normalized text.
+///
+/// # Errors
+///
+/// Returns the total line count in `normalized` when `start..=end` is empty,
+/// reversed, or out of bounds.
+pub fn extract_line_range(normalized: &str, start: usize, end: usize) -> Result<String, usize> {
+    let lines: Vec<&str> = normalized.lines().collect();
+    if start == 0 || end < start || end > lines.len() {
+        return Err(lines.len());
+    }
+    let slice = lines.get(start - 1..end).ok_or(lines.len())?;
+    Ok(slice.join("\n"))
+}
+
 /// Normalize CRLF and bare CR line endings to LF.
 #[must_use]
 pub fn normalize_line_endings(text: &str) -> String {

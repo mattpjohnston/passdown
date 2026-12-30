@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use passdown::draft::{
-    approve_draft, dismiss_draft, list_drafts, load_draft, redact_if_sensitive, stage_draft,
-    ApproveAction, ApproveOutcome, DismissOutcome, DraftError, DraftId, DraftStatus,
-    ProposalEnvelope, StageOutcome, MAX_DRAFT_BYTES,
+    approve_draft, dismiss_draft_with_reason, list_drafts, load_draft, redact_if_sensitive,
+    stage_draft, ApproveAction, ApproveOutcome, DismissOutcome, DraftError, DraftId, DraftStatus,
+    ProposalEnvelope, StageOutcome, MAX_DISMISS_REASON_CHARS, MAX_DRAFT_BYTES,
 };
 use passdown::note::CalendarDate;
 use passdown::project::{
@@ -31,7 +31,7 @@ const DRAFT_USAGE_ADD: &str = "Usage: passdown draft add --json <path|-> [--repo
 const DRAFT_USAGE_LIST: &str = "Usage: passdown draft list [--status pending|approved|dismissed|all] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n";
 const DRAFT_USAGE_SHOW: &str = "Usage: passdown draft show [--repo <dir>] [--data-dir <dir>] [--format plain|json] [--] <draft_id>\n";
 const DRAFT_USAGE_APPROVE: &str = "Usage: passdown draft approve [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--format plain|json] [--] <draft_id>\n";
-const DRAFT_USAGE_DISMISS: &str = "Usage: passdown draft dismiss [--repo <dir>] [--data-dir <dir>] [--format plain|json] [--] <draft_id>\n";
+const DRAFT_USAGE_DISMISS: &str = "Usage: passdown draft dismiss [--reason <text>] [--repo <dir>] [--data-dir <dir>] [--format plain|json] [--] <draft_id>\n";
 
 pub(crate) fn print_draft_help() -> CliResult<()> {
     let mut out =
@@ -479,6 +479,7 @@ pub(super) fn parse_status_filter(raw: &str) -> CliResult<Option<DraftStatus>> {
 
 struct DraftIdArgs {
     draft_id: Option<String>,
+    reason: Option<String>,
     repo: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     today: Option<CalendarDate>,
@@ -486,7 +487,7 @@ struct DraftIdArgs {
 }
 
 fn run_draft_show(args: &[String]) -> CliResult<()> {
-    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft show", false)? else {
+    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft show", false, false)? else {
         return write_stdout(DRAFT_USAGE_SHOW);
     };
     let raw_id = parsed
@@ -544,7 +545,7 @@ pub(super) fn log_approved_draft_event(event_log: &EventLog, outcome: &ApproveOu
 }
 
 fn run_draft_approve(args: &[String]) -> CliResult<()> {
-    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft approve", true)? else {
+    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft approve", true, false)? else {
         return write_stdout(DRAFT_USAGE_APPROVE);
     };
     let raw_id = parsed
@@ -588,7 +589,7 @@ fn run_draft_approve(args: &[String]) -> CliResult<()> {
 }
 
 fn run_draft_dismiss(args: &[String]) -> CliResult<()> {
-    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft dismiss", false)? else {
+    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft dismiss", false, true)? else {
         return write_stdout(DRAFT_USAGE_DISMISS);
     };
     let raw_id = parsed
@@ -598,7 +599,24 @@ fn run_draft_dismiss(args: &[String]) -> CliResult<()> {
     let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
     let (_repo, _cfg, paths) =
         resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
-    let outcome = dismiss_draft(&paths.state_dir, raw_id).map_err(|e| draft_err(&e))?;
+    let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
+    let outcome = dismiss_draft_with_reason(&paths.state_dir, raw_id, parsed.reason.as_deref())
+        .map_err(|err| {
+            if let DraftError::SensitiveContent(ref summary) = err {
+                log_event_best_effort(
+                    &event_log,
+                    EventEntry::new(
+                        current_unix_secs(),
+                        EventKind::Skipped,
+                        None,
+                        None,
+                        Some("draft".to_owned()),
+                        format!("blocked sensitive draft dismiss reason: {summary}"),
+                    ),
+                );
+            }
+            draft_err(&err)
+        })?;
     let (label, draft) = match &outcome {
         DismissOutcome::Dismissed(d) => ("dismissed", d),
         DismissOutcome::AlreadyDismissed(d) => ("already_dismissed", d),
@@ -626,9 +644,11 @@ fn parse_draft_id_args(
     args: &[String],
     cmd_name: &str,
     allow_today: bool,
+    allow_reason: bool,
 ) -> CliResult<Parsed<DraftIdArgs>> {
     let mut parsed = DraftIdArgs {
         draft_id: None,
+        reason: None,
         repo: None,
         data_dir: None,
         today: None,
@@ -652,6 +672,13 @@ fn parse_draft_id_args(
             "--help" | "-h" => {
                 reject_inline_value(flag, inline)?;
                 return Ok(Parsed::Help);
+            }
+            "--reason" if allow_reason => {
+                if parsed.reason.is_some() {
+                    return Err(usage_err("cannot pass --reason more than once"));
+                }
+                parsed.reason =
+                    Some(take_draft_arg(args, &mut i, inline, "--reason", false)?.to_owned());
             }
             "--repo" => {
                 parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
@@ -709,6 +736,13 @@ fn render_draft_plain(draft: &ProposalEnvelope) -> String {
     let _ = writeln!(out, "proposal_kind: {}", draft.proposal_kind.as_str());
     let _ = writeln!(out, "trust_tier: {}", draft.trust_tier.as_str());
     let _ = writeln!(out, "status: {}", draft.status.as_str());
+    if let Some(reason) = &draft.dismiss_reason {
+        let _ = writeln!(
+            out,
+            "dismiss_reason: {}",
+            safe_line(reason, MAX_DISMISS_REASON_CHARS)
+        );
+    }
     let _ = writeln!(
         out,
         "created_at_utc: {}",
@@ -761,6 +795,12 @@ fn render_draft_plain(draft: &ProposalEnvelope) -> String {
         }
     }
     let _ = writeln!(out, "note_id: {}", safe_line(&draft.note.id, 64));
+    render_draft_note_fields(&mut out, draft);
+    out.push_str("</untrusted-note>\n");
+    out
+}
+
+fn render_draft_note_fields(out: &mut String, draft: &ProposalEnvelope) {
     let _ = writeln!(out, "label: {}", draft.note.label.as_str());
     let _ = writeln!(out, "source: {}", safe_line(&draft.note.source, 200));
     let _ = writeln!(out, "pin: {}", safe_line(&draft.note.pin, 200));
@@ -786,8 +826,6 @@ fn render_draft_plain(draft: &ProposalEnvelope) -> String {
     if !body.trim().is_empty() {
         let _ = writeln!(out, "body:\n{body}");
     }
-    out.push_str("</untrusted-note>\n");
-    out
 }
 
 pub(super) fn write_json_line<T: serde::Serialize>(value: &T) -> CliResult<()> {

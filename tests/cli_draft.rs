@@ -792,6 +792,7 @@ fn draft_fails_closed_on_tampered_stored_reads() -> Result<(), Box<dyn Error>> {
     clean["draft_id"] = json!("draft-tamper-check");
     clean["anchor"]["source"] = json!("src/cfg.rs");
     clean["anchor"]["symbol"] = json!("load_cfg");
+    clean["anchor"]["line_range"] = json!("1");
     clean["note"]["source"] = json!("code:src/cfg.rs");
     clean["note"]["pin"] = json!("file=src/cfg.rs");
     assert!(add_draft_stdin(&repo, &data, &clean, "2026-02-01")?
@@ -1270,5 +1271,187 @@ fn draft_approve_rolls_back_and_preserves_mode_on_write_failure() -> Result<(), 
         fs::metadata(&note_path)?.permissions().mode() & 0o7777,
         expected_retire_mode
     );
+    Ok(())
+}
+
+#[test]
+fn draft_dismiss_reason_persists_renders_and_fails_closed() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/lib.rs"), "pub fn entry() {}\n")?;
+
+    let payload = json!({
+        "schema_version": 1,
+        "draft_id": "draft-reason-test",
+        "proposal_kind": "new_note",
+        "provenance": { "origin_type": "review", "origin_ref": "r-1", "why_non_obvious": "Check." },
+        "anchor": { "source": "src/lib.rs" },
+        "note": {
+            "id": "why-reason-test", "label": "why", "source": "code:src/lib.rs",
+            "pin": "file=src/lib.rs", "quote": "pub fn entry() {}", "body": "Entry."
+        }
+    });
+    assert!(add_draft_stdin(&repo, &data, &payload, "2026-02-01")?
+        .status
+        .success());
+
+    // Secret, personal detail, and whitespace-only reasons fail closed without leaking.
+    let secret = synthetic_gh_token();
+    let email = "person@example.com";
+    for (reason, forbidden) in [
+        (format!("leaked {secret}"), Some(secret.as_str())),
+        (format!("ask {email}"), Some(email)),
+        ("   ".to_owned(), None),
+    ] {
+        let bad = draft_cmd(
+            &repo,
+            &data,
+            &["dismiss", "--reason", &reason, "--", "draft-reason-test"],
+        )?;
+        assert!(!bad.status.success());
+        if let Some(needle) = forbidden {
+            assert!(!String::from_utf8_lossy(&bad.stderr).contains(needle));
+        }
+    }
+    let events = common::read_events(&repo, &data)?;
+    assert!(events
+        .iter()
+        .any(|e| e.kind == passdown::store::EventKind::Skipped
+            && e.detail.contains("blocked sensitive draft dismiss reason")));
+
+    // Valid dismissal persists dismiss_reason and renders in draft show.
+    let dis = draft_cmd(
+        &repo,
+        &data,
+        &[
+            "dismiss",
+            "--reason",
+            "Covered by existing docs.",
+            "--format",
+            "json",
+            "--",
+            "draft-reason-test",
+        ],
+    )?;
+    assert!(dis.status.success());
+    let dis_json = parse_stdout_json(&dis.stdout)?;
+    assert_eq!(dis_json["outcome"], "dismissed");
+    assert_eq!(
+        dis_json["draft"]["dismiss_reason"],
+        "Covered by existing docs."
+    );
+
+    let show_plain = draft_cmd(&repo, &data, &["show", "--", "draft-reason-test"])?;
+    assert!(show_plain.status.success());
+    assert!(String::from_utf8_lossy(&show_plain.stdout)
+        .contains("dismiss_reason: Covered by existing docs."));
+
+    // Already dismissed with --reason rejected; bare dismiss stays idempotent.
+    let dup_reason = draft_cmd(
+        &repo,
+        &data,
+        &[
+            "dismiss",
+            "--reason",
+            "New reason",
+            "--",
+            "draft-reason-test",
+        ],
+    )?;
+    assert!(!dup_reason.status.success());
+
+    let bare_again = draft_cmd(
+        &repo,
+        &data,
+        &["dismiss", "--format", "json", "--", "draft-reason-test"],
+    )?;
+    assert!(bare_again.status.success());
+    let bare_json = parse_stdout_json(&bare_again.stdout)?;
+    assert_eq!(bare_json["outcome"], "already_dismissed");
+    assert_eq!(
+        bare_json["draft"]["dismiss_reason"],
+        "Covered by existing docs."
+    );
+    Ok(())
+}
+
+#[test]
+fn draft_anchor_line_range_validates_on_add_and_approve() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let source = "line one\nline two\nlet target = 42;\nline four\n";
+    write_file(&repo.join("src/range.rs"), source)?;
+
+    let mk_payload = |id: &str, note_id: &str, anchor_src: &str, line_range: &str| {
+        json!({
+            "schema_version": 1,
+            "draft_id": id,
+            "proposal_kind": "new_note",
+            "provenance": { "origin_type": "review", "origin_ref": "r-1", "why_non_obvious": "Check." },
+            "anchor": { "source": anchor_src, "line_range": line_range },
+            "note": {
+                "id": note_id, "label": "why", "source": "code:src/range.rs",
+                "pin": "file=src/range.rs", "quote": "let target = 42;", "body": "Target note."
+            }
+        })
+    };
+
+    // Malformed, out-of-bounds, quote-outside-range, and mismatched anchor.source fail on add.
+    for (id, anchor_src, range) in [
+        ("draft-lr-bad", "src/range.rs", "3-1"),
+        ("draft-lr-oob", "src/range.rs", "1-10"),
+        ("draft-lr-miss", "src/range.rs", "1-2"),
+        ("draft-lr-src", "src/other.rs", "3"),
+    ] {
+        let p = mk_payload(id, "why-lr", anchor_src, range);
+        let res = add_draft_stdin(&repo, &data, &p, "2026-02-01")?;
+        assert!(
+            !res.status.success(),
+            "expected failure for {id} ({anchor_src}, {range})"
+        );
+    }
+
+    // Rejected on retire_note and non-local sources.
+    seed_cache_note(&repo, &data)?;
+    let retire_lr = json!({
+        "schema_version": 1, "draft_id": "draft-lr-retire", "proposal_kind": "retire_note",
+        "provenance": { "origin_type": "audit", "origin_ref": "r-2", "why_non_obvious": "Old." },
+        "anchor": { "source": "src/cache.rs", "line_range": "1" },
+        "note": {
+            "id": "why-cache-ttl", "target_note_id": "why-cache-ttl", "label": "why",
+            "source": "code:src/cache.rs", "pin": "file=src/cache.rs", "body": "Retire."
+        }
+    });
+    assert!(!add_draft_stdin(&repo, &data, &retire_lr, "2026-02-01")?
+        .status
+        .success());
+
+    let ext_lr = json!({
+        "schema_version": 1, "draft_id": "draft-lr-ext", "proposal_kind": "new_note",
+        "provenance": { "origin_type": "audit", "origin_ref": "r-3", "why_non_obvious": "Docs." },
+        "anchor": { "source": "https://example.test/doc", "line_range": "1-2" },
+        "note": {
+            "id": "why-lr-ext", "label": "why", "source": "external:https://example.test/doc",
+            "pin": "document=https://example.test/doc", "quote": "example", "body": "Docs."
+        }
+    });
+    assert!(!add_draft_stdin(&repo, &data, &ext_lr, "2026-02-01")?
+        .status
+        .success());
+
+    // Valid single-line anchor passes add; moving quote outside line range fails approve.
+    let valid = mk_payload("draft-lr-ok", "why-lr-ok", "src/range.rs", "3");
+    assert!(add_draft_stdin(&repo, &data, &valid, "2026-02-01")?
+        .status
+        .success());
+    let moved = "line one\nlet target = 42;\nline three\nline four\n";
+    write_file(&repo.join("src/range.rs"), moved)?;
+    let approve_moved = draft_cmd(
+        &repo,
+        &data,
+        &["approve", "--today", "2026-02-01", "--", "draft-lr-ok"],
+    )?;
+    assert!(!approve_moved.status.success());
+    assert!(String::from_utf8_lossy(&approve_moved.stderr).contains("drifted"));
     Ok(())
 }

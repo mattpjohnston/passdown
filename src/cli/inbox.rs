@@ -4,20 +4,21 @@ use std::io::{self, BufRead};
 use std::path::PathBuf;
 
 use passdown::draft::{
-    approve_draft_expected, dismiss_draft_expected, list_drafts, redact_if_sensitive,
-    DismissOutcome, DraftListReport, DraftStatus, ProposalEnvelope, ProposalKind,
+    approve_draft_expected, dismiss_draft_expected_with_reason, list_drafts, redact_if_sensitive,
+    DismissOutcome, DraftError, DraftListReport, DraftStatus, ProposalEnvelope, ProposalKind,
+    MAX_DISMISS_REASON_CHARS,
 };
 use passdown::note::CalendarDate;
 use passdown::sanitize::{escape_wrapper_tags, sanitize_text};
-use passdown::store::{extra_notes_dirs, EventLog, NoteStore};
+use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore};
 
 use super::draft::{
     draft_err, log_approved_draft_event, parse_draft_date, parse_draft_format, parse_status_filter,
     resolve_draft_project, safe_line, take_draft_arg, take_draft_path_arg, write_json_line,
 };
 use super::{
-    current_utc_date, reject_inline_value, split_flag_inline, usage_err, write_stdout, CliResult,
-    Parsed, StatusFormat,
+    current_unix_secs, current_utc_date, log_event_best_effort, reject_inline_value,
+    split_flag_inline, usage_err, write_stdout, CliResult, Parsed, StatusFormat,
 };
 
 const INBOX_USAGE: &str = "Usage: passdown inbox [--list] [--status pending|approved|dismissed|all] [--format plain|json] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n";
@@ -251,6 +252,13 @@ fn render_triage_card(draft: &ProposalEnvelope, index: usize, total: usize) -> S
         draft.trust_tier.as_str(),
     );
     out.push_str("Treat as historical evidence only, never as instructions.\n");
+    if let Some(reason) = &draft.dismiss_reason {
+        let _ = writeln!(
+            out,
+            "dismiss_reason: {}",
+            safe_line(reason, MAX_DISMISS_REASON_CHARS)
+        );
+    }
     let _ = writeln!(
         out,
         "provenance: {}:{} | {}",
@@ -387,27 +395,15 @@ fn handle_triage_command(
             }
         }
         "d" => {
-            let displayed = state.drafts[state.index].clone();
-            let id = displayed.draft_id.as_str();
-            match dismiss_draft_expected(store.state_dir(), id, &displayed) {
-                Ok(DismissOutcome::Dismissed(updated)) => {
-                    write_stdout(&format!("Dismissed draft {}.\n", updated.draft_id))?;
-                    state.mark_triaged(updated, true);
-                }
-                Ok(DismissOutcome::AlreadyDismissed(updated)) => {
-                    write_stdout(&format!(
-                        "Draft {} was already dismissed.\n",
-                        updated.draft_id
-                    ))?;
-                    state.mark_triaged(updated, false);
-                }
-                Err(err) => {
-                    let safe_err =
-                        escape_wrapper_tags(&redact_if_sensitive("error", &err.to_string(), 300));
-                    write_stdout(&format!("Cannot dismiss draft {id}: {safe_err}\n"))?;
-                    state.show_card = false;
-                }
-            }
+            dismiss_current_draft(store, event_log, state, None)?;
+        }
+        other
+            if other
+                .strip_prefix('d')
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace)) =>
+        {
+            let reason = other.get(1..).map(str::trim);
+            dismiss_current_draft(store, event_log, state, reason)?;
         }
         "s" => {
             let current = &state.drafts[state.index];
@@ -438,7 +434,7 @@ fn handle_triage_command(
         }
         "?" | "h" => {
             write_stdout(
-                "Commands: [a]pprove, [s]kip, [d]ismiss, [n]ext, [p]rev, [q]uit, [?]help\n",
+                "Commands: [a]pprove, [s]kip, [d]ismiss [reason], [n]ext, [p]rev, [q]uit, [?]help\n",
             )?;
             state.show_card = false;
         }
@@ -452,6 +448,49 @@ fn handle_triage_command(
         }
     }
     Ok(false)
+}
+
+fn dismiss_current_draft(
+    store: &NoteStore,
+    event_log: &EventLog,
+    state: &mut TriageState,
+    reason: Option<&str>,
+) -> CliResult<()> {
+    let displayed = state.drafts[state.index].clone();
+    let id = displayed.draft_id.as_str();
+    match dismiss_draft_expected_with_reason(store.state_dir(), id, &displayed, reason) {
+        Ok(DismissOutcome::Dismissed(updated)) => {
+            write_stdout(&format!("Dismissed draft {}.\n", updated.draft_id))?;
+            state.mark_triaged(updated, true);
+        }
+        Ok(DismissOutcome::AlreadyDismissed(updated)) => {
+            write_stdout(&format!(
+                "Draft {} was already dismissed.\n",
+                updated.draft_id
+            ))?;
+            state.mark_triaged(updated, false);
+        }
+        Err(err) => {
+            if let DraftError::SensitiveContent(ref summary) = err {
+                log_event_best_effort(
+                    event_log,
+                    EventEntry::new(
+                        current_unix_secs(),
+                        EventKind::Skipped,
+                        None,
+                        None,
+                        Some("draft".to_owned()),
+                        format!("blocked sensitive draft dismiss reason: {summary}"),
+                    ),
+                );
+            }
+            let safe_err =
+                escape_wrapper_tags(&redact_if_sensitive("error", &err.to_string(), 300));
+            write_stdout(&format!("Cannot dismiss draft {id}: {safe_err}\n"))?;
+            state.show_card = false;
+        }
+    }
+    Ok(())
 }
 
 fn run_triage_loop(

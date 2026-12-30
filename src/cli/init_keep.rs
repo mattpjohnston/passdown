@@ -16,7 +16,7 @@ use passdown::sanitize::sanitize_single_line_capped;
 use passdown::secrets::{
     format_findings_summary, sanitize_or_redact_secret, scan_note, scan_text, Finding, Severity,
 };
-use passdown::section::{normalize_line_endings, sha256_hex};
+use passdown::section::{extract_line_range, normalize_line_endings, parse_line_range, sha256_hex};
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore, StoreError};
 use passdown::symbol::extract_symbol;
 use passdown::truth_check::{resolve_command_claim, MAX_SOURCE_BYTES};
@@ -424,7 +424,7 @@ fn resolve_keep_quotes(
         }));
     };
     let (normalized, file_sha256) = read_local_source_checked(repo_root, location)?;
-    let extracted = extract_line_range(&normalized, location, start, end)?;
+    let extracted = extract_line_range_checked(&normalized, location, start, end)?;
     let findings = scan_text("quotes[0]", &extracted);
     enforce_findings_policy(&findings, safe_raw_id, parsed.allow_personal, event_log)?;
     Ok((
@@ -437,24 +437,18 @@ fn resolve_keep_quotes(
     ))
 }
 
-fn extract_line_range(
+fn extract_line_range_checked(
     normalized: &str,
     location: &str,
     start: usize,
     end: usize,
 ) -> CliResult<String> {
-    let lines: Vec<&str> = normalized.lines().collect();
-    if start == 0 || end < start || end > lines.len() {
+    extract_line_range(normalized, start, end).map_err(|total_lines| {
         let display = sanitize_or_redact_secret("source", location, 160, "[redacted]");
-        return Err(usage_err(format!(
-            "--lines {start}-{end} is out of range for source {display} (file has {} lines)",
-            lines.len()
-        )));
-    }
-    let slice = lines
-        .get(start - 1..end)
-        .ok_or_else(|| usage_err(format!("--lines {start}-{end} is out of range")))?;
-    Ok(slice.join("\n"))
+        usage_err(format!(
+            "--lines {start}-{end} is out of range for source {display} (file has {total_lines} lines)"
+        ))
+    })
 }
 
 fn prepare_keep_sources(
@@ -1037,34 +1031,12 @@ fn apply_keep_option_arg(
 }
 
 fn parse_lines_arg(raw: &str) -> CliResult<(usize, usize)> {
-    let invalid = || {
+    parse_line_range(raw).map_err(|msg| {
         usage_err(format!(
-            "invalid --lines {:?}; expected <line> or <start>-<end> (1-indexed)",
+            "invalid --lines {:?}; {msg}",
             sanitize_or_redact_secret("lines", raw, 80, "[redacted]")
         ))
-    };
-    let (start_s, end_s) = match raw.split_once('-') {
-        Some((s, e)) => {
-            if e.contains('-') {
-                return Err(invalid());
-            }
-            (s, e)
-        }
-        None => (raw, raw),
-    };
-    if start_s.is_empty()
-        || end_s.is_empty()
-        || !start_s.bytes().all(|b| b.is_ascii_digit())
-        || !end_s.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(invalid());
-    }
-    let start = start_s.parse::<usize>().map_err(|_| invalid())?;
-    let end = end_s.parse::<usize>().map_err(|_| invalid())?;
-    if start == 0 || end == 0 || end < start {
-        return Err(invalid());
-    }
-    Ok((start, end))
+    })
 }
 
 fn parse_label_arg(raw: &str) -> CliResult<Label> {

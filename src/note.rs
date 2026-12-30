@@ -313,6 +313,17 @@ pub enum Status {
     Withdrawn,
 }
 
+impl Status {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Wrong => "wrong",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+}
+
 /// Sharing visibility level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -321,6 +332,17 @@ pub enum Sharing {
     Private,
     Team,
     Restricted,
+}
+
+impl Sharing {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Team => "team",
+            Self::Restricted => "restricted",
+        }
+    }
 }
 
 /// Kind of thing a note is pinned to.
@@ -335,6 +357,22 @@ pub enum PinKind {
     Command,
     Workflow,
     Branch,
+}
+
+impl PinKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+            Self::Glob => "glob",
+            Self::Document => "document",
+            Self::WebPage => "web_page",
+            Self::Command => "command",
+            Self::Workflow => "workflow",
+            Self::Branch => "branch",
+        }
+    }
 }
 
 /// Pin target describing when a note should surface.
@@ -353,6 +391,18 @@ pub enum SourceKind {
     Script,
     Command,
     External,
+}
+
+impl SourceKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Script => "script",
+            Self::Command => "command",
+            Self::External => "external",
+        }
+    }
 }
 
 /// Section anchor recorded when the note was created.

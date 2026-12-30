@@ -24,6 +24,7 @@ pub(crate) mod hooks_cmd;
 pub(crate) mod inbox;
 pub(crate) mod init_keep;
 pub(crate) mod query;
+pub(crate) mod scan;
 pub(crate) mod status_open;
 pub(crate) mod team;
 
