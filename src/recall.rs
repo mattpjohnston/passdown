@@ -355,6 +355,10 @@ fn collect_doc_stats<'a>(
         fallback_terms.insert(term.to_owned());
         best_char4.push((q_idx, term.to_owned(), jaccard));
     }
+    // Sort both lists by query index so floating-point score summation never
+    // depends on randomized HashMap iteration order.
+    exact_counts.sort_unstable_by_key(|&(q_idx, _)| q_idx);
+    best_char4.sort_unstable_by_key(|&(q_idx, _, _)| q_idx);
 
     CompactDocStats {
         note,
@@ -1119,7 +1123,63 @@ mod tests {
         assert_eq!(tied_hits.len(), MAX_FALLBACK_MATCHES);
         assert_eq!(tied_hits[0].note.header.id.as_str(), "alpha-tie");
         assert_eq!(tied_hits[1].note.header.id.as_str(), "mid-tie");
-        assert!((tied_hits[0].score - tied_hits[1].score).abs() < 1e-12);
+        assert_eq!(tied_hits[0].score.to_bits(), tied_hits[1].score.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn recall_mixed_exact_fuzzy_tie_break_is_deterministic(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Mixed exact + fuzzy identical bodies must produce bit-identical scores
+        // and deterministic note-ID tie-breaks across repeated randomized HashMap runs.
+        let mut mixed_tied = vec![
+            make_note(
+                "zeta-tie",
+                Label::Why,
+                Status::Active,
+                "",
+                "",
+                "",
+                "sharedalphax sharedbe sharedgamma",
+            )?,
+            make_note(
+                "mid-tie",
+                Label::Why,
+                Status::Active,
+                "",
+                "",
+                "",
+                "sharedalphax sharedbe sharedgamma",
+            )?,
+            make_note(
+                "alpha-tie",
+                Label::Why,
+                Status::Active,
+                "",
+                "",
+                "",
+                "sharedalphax sharedbe sharedgamma",
+            )?,
+        ];
+        for idx in 0..12 {
+            mixed_tied.push(make_note(
+                &format!("d{idx}"),
+                Label::Why,
+                Status::Active,
+                "",
+                "",
+                "",
+                &format!("othera{idx} otherb{idx} otherc{idx}"),
+            )?);
+        }
+        for _ in 0..25 {
+            let mixed_hits =
+                recall_blind_notes(&mixed_tied, "sharedalpha sharedbeta sharedgamma", 10);
+            assert_eq!(mixed_hits.len(), MAX_FALLBACK_MATCHES);
+            assert_eq!(mixed_hits[0].note.header.id.as_str(), "alpha-tie");
+            assert_eq!(mixed_hits[1].note.header.id.as_str(), "mid-tie");
+            assert_eq!(mixed_hits[0].score.to_bits(), mixed_hits[1].score.to_bits());
+        }
         Ok(())
     }
 
