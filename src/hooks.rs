@@ -4928,4 +4928,40 @@ mod tests {
         );
         assert_eq!(shell_targets.error_source, Some(MatchSource::ShellOutput));
     }
+
+    #[test]
+    fn classify_note_match_source_ignores_error_hit_without_error_source(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::note::{Label, PinKind};
+
+        let error_pin_note = mk_test_note(
+            "err-note",
+            Label::How,
+            PinKind::Command,
+            "ERR_SYNC_FAILED",
+            "Retry.",
+        )?;
+        let query = ExactMatchQuery {
+            errors: vec!["ERR_SYNC_FAILED".to_owned()],
+            ..ExactMatchQuery::default()
+        };
+        let without_source = ExtractedTargets {
+            error_source: None,
+            ..ExtractedTargets::default()
+        };
+        assert_eq!(
+            classify_note_match_source(&error_pin_note, &without_source, &query),
+            None
+        );
+
+        let with_source = ExtractedTargets {
+            error_source: Some(MatchSource::ShellOutput),
+            ..ExtractedTargets::default()
+        };
+        assert_eq!(
+            classify_note_match_source(&error_pin_note, &with_source, &query),
+            Some(MatchSource::ShellOutput)
+        );
+        Ok(())
+    }
 }

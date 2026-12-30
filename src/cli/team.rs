@@ -392,15 +392,13 @@ fn append_explicit_reverify_paths(
         } else {
             report.command_ready = false;
             report.notices.push(
-                "suggested command omitted because note text contains control characters or escape sequences"
+                "suggested command omitted because path contains control characters or escape sequences"
                     .to_owned(),
             );
         }
     }
     if let Some(mut follow_up) = report.follow_up.take() {
-        if follow_up.contains("passdown share ") {
-            follow_up.push_str(&suffix);
-        }
+        follow_up.push_str(&suffix);
         if sanitize_text(&follow_up) == follow_up {
             report.follow_up = Some(follow_up);
         } else {
