@@ -688,7 +688,8 @@ fn populate_local_source_analysis(
         analysis.section_found = Some(matches!(section_scope, SectionScope::Found(_, _)));
     }
 
-    let (sym_found, sym_window) = locate_symbol_window(source, &normalized, lines.len());
+    let (sym_found, sym_changed, sym_window) =
+        locate_symbol_window(source, &normalized, lines.len());
     analysis.symbol_found = sym_found;
 
     let search_range = match section_scope {
@@ -704,8 +705,8 @@ fn populate_local_source_analysis(
         section_scope,
         &source.quotes,
     );
-    let (win_start, win_end, scan_end) = match (quote_match, sym_window) {
-        (QuoteMatch::None, Some(win)) => win,
+    let (win_start, win_end, scan_end) = match (quote_match, sym_changed, sym_window) {
+        (_, true, Some(win)) | (QuoteMatch::None, _, Some(win)) => win,
         _ => raw_window,
     };
     analysis.quote_match = quote_match;
@@ -724,18 +725,24 @@ fn locate_symbol_window(
     source: &Source,
     normalized: &str,
     total_lines: usize,
-) -> (Option<bool>, Option<(usize, usize, usize)>) {
+) -> (Option<bool>, bool, Option<(usize, usize, usize)>) {
     let Some(sym_ref) = &source.symbol else {
-        return (None, None);
+        return (None, false, None);
     };
     match extract_symbol_exact(&source.location, normalized, &sym_ref.name) {
         Ok(sym) => {
+            let changed =
+                sym.sha256 != sym_ref.sha256 && sym.normalized_sha256 != sym_ref.normalized_sha256;
             let clamped_start = sym.start_line.min(total_lines).max(1);
             let clamped_end = sym.end_line.min(total_lines).max(clamped_start);
             let disp_end = clamped_end.min(clamped_start + MAX_SNIPPET_LINES - 1);
-            (Some(true), Some((clamped_start, disp_end, clamped_end)))
+            (
+                Some(true),
+                changed,
+                Some((clamped_start, disp_end, clamped_end)),
+            )
         }
-        Err(_) => (Some(false), None),
+        Err(_) => (Some(false), false, None),
     }
 }
 

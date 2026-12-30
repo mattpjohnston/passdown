@@ -58,7 +58,7 @@ Options for `keep`:
   --quote <text>                  Verbatim quote from source (repeatable)
   --lines <line>|<start>-<end>    Read verbatim quote lines (1-indexed) from local source
   --section <heading>             Markdown section heading containing the quote (.md/.markdown)
-  --symbol <name>                 Anchor to a code symbol (.rs, .go, .js/.ts/.mjs/.cjs, .py)
+  --symbol <name>                 Anchor to a code symbol (.rs or .go; other files use --quote/--lines/--section)
   --evidence <level>              measured (default), reported, or inferred
   --owner <name>                  Note owner (default: self)
   --author <name>                 Note author (default: agent)

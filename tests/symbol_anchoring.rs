@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::Instant;
 
 use passdown::note::{
     parse_note, serialize_note, CalendarDate, Evidence, Label, Note, NoteError, NoteHeader, NoteId,
@@ -161,6 +162,37 @@ fn check_at(repo_root: &Path, note: &Note) -> Result<Verdict, Box<dyn Error>> {
     .verdict)
 }
 
+fn assert_symbol_drift(
+    dir: &Path,
+    name: &str,
+    before: &str,
+    after: &str,
+    sym: &str,
+    expect_valid: bool,
+) -> TestResult {
+    let p = dir.join(name);
+    fs::write(&p, before)?;
+    let note = build_sample_note(
+        SourceKind::Code,
+        name,
+        &sha256_normalized(before),
+        Vec::new(),
+        Some(symbol_ref_from(name, before, sym)?),
+        Label::Why,
+    )?;
+    fs::write(&p, after)?;
+    let verdict = check_at(dir, &note)?;
+    if expect_valid {
+        assert_eq!(verdict, Verdict::Valid, "{name} {sym}");
+    } else {
+        assert!(
+            matches!(verdict, Verdict::PointersOnly { .. }),
+            "{name} {sym}"
+        );
+    }
+    Ok(())
+}
+
 fn split_shell_words(cmd: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut cur = String::new();
@@ -206,6 +238,29 @@ fn cmd_is_escaped_single(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -
 }
 
 #[test]
+fn unsupported_extensions_fail_closed_in_m1() {
+    for path in [
+        "app.py",
+        "mod.js",
+        "mod.ts",
+        "App.jsx",
+        "App.tsx",
+        "mod.mjs",
+        "mod.cjs",
+        "README.md",
+        "notes.txt",
+    ] {
+        assert!(
+            matches!(
+                extract_symbol(path, "def f():\n    pass\n", "f"),
+                Err(SymbolError::UnsupportedLanguage(_))
+            ),
+            "expected UnsupportedLanguage for {path}"
+        );
+    }
+}
+
+#[test]
 fn rust_lexer_handles_strings_chars_lifetimes_comments_mods_unions_and_raw_idents() -> TestResult {
     let src = r##"
 pub struct Foo { pub count: usize }
@@ -245,8 +300,10 @@ pub const fn compute(x: usize) -> usize { x + 1 }
 pub unsafe fn danger(x: usize) -> usize { x }
 "##;
 
-    let tricky = extract_symbol("src/lib.rs", src, "tricky")?;
-    assert!(tricky.raw_body.trim_end().ends_with('}'));
+    assert!(extract_symbol("src/lib.rs", src, "tricky")?
+        .raw_body
+        .trim_end()
+        .ends_with('}'));
     assert!(extract_symbol("src/lib.rs", src, "LIMIT")?
         .raw_body
         .ends_with("Foo { count: 42 };"));
@@ -294,7 +351,7 @@ pub unsafe fn danger(x: usize) -> usize { x }
 }
 
 #[test]
-fn go_extractor_handles_receivers_type_braces_asi_and_iota() -> TestResult {
+fn go_extractor_handles_receivers_type_braces_asi_iota_and_implicit_consts() -> TestResult {
     let go_src = r#"
 package srv
 
@@ -304,6 +361,11 @@ const (
     _ = iota
     ModeA
     ModeB
+)
+
+const (
+    Timeout = 30
+    RetryTimeout
 )
 
 const Flag = A |
@@ -350,240 +412,116 @@ func (r *Srv) Handle(raw string) string {
     assert!(extract_symbol("srv.go", go_src, "fakeRaw").is_err());
 
     let mode_b_before = extract_symbol("srv.go", go_src, "ModeB")?;
-    let go_shifted = go_src.replace("ModeA\n    ModeB", "ModeA\n    ModeInserted\n    ModeB");
-    let mode_b_after = extract_symbol("srv.go", &go_shifted, "ModeB")?;
+    let go_iota_shifted = go_src.replace("ModeA\n    ModeB", "ModeA\n    ModeInserted\n    ModeB");
     assert_ne!(
         mode_b_before.normalized_sha256,
-        mode_b_after.normalized_sha256
+        extract_symbol("srv.go", &go_iota_shifted, "ModeB")?.normalized_sha256
     );
-    Ok(())
-}
 
-#[test]
-fn jsts_extractor_handles_return_types_regexes_decorators_and_class_fields() -> TestResult {
-    let ts_src = r#"
-export interface Config { host: string; }
-export enum Kind { A, B }
-export namespace Ns { export const x = 1; }
-
-export type T = Pick<
-    Config,
-    "host"
->;
-
-export function retObj(): { a: number } {
-    return { a: 1 };
-}
-
-export const exprFn = function(): { ok: boolean } {
-    return { ok: true };
-};
-
-export const chain = (a: { x: boolean; y: boolean }) => a.x &&
-    a.y;
-
-export function regexOps(s: string): string {
-    const a = s.replace(/\//, "-");
-    const b = /}/g;
-    const c = /"/g;
-    return a + String(b) + String(c);
-}
-
-@sealed
-export class Worker {
-    field = compute(1);
-
-    @log
-    get() { return 1; }
-
-    m(): { a: number } {
-        return { a: 2 };
-    }
-}
-
-export function $afterRegex() { return 42; }
-"#;
-    for ext in ["ts", "js", "mjs", "cjs"] {
-        assert!(extract_symbol(&format!("mod.{ext}"), ts_src, "regexOps")?
-            .raw_body
-            .contains("String(c)"));
-    }
-    assert!(matches!(
-        extract_symbol("App.tsx", ts_src, "retObj"),
-        Err(SymbolError::UnsupportedLanguage(_))
-    ));
-    assert!(matches!(
-        extract_symbol("App.jsx", ts_src, "retObj"),
-        Err(SymbolError::UnsupportedLanguage(_))
-    ));
-    assert!(extract_symbol("mod.ts", ts_src, "retObj")?
-        .raw_body
-        .contains("return { a: 1 };"));
-    assert!(extract_symbol("mod.ts", ts_src, "exprFn")?
-        .raw_body
-        .contains("return { ok: true };"));
-    assert!(extract_symbol("mod.ts", ts_src, "T")?
-        .raw_body
-        .contains("\"host\""));
-    assert!(extract_symbol("mod.ts", ts_src, "chain")?
-        .raw_body
-        .contains("a.y"));
-    assert!(extract_symbol("mod.ts", ts_src, "Worker.m")?
-        .raw_body
-        .contains("return { a: 2 };"));
-    assert!(extract_symbol("mod.ts", ts_src, "Worker.get")?
-        .raw_body
-        .contains("return 1;"));
-    assert!(extract_symbol("mod.ts", ts_src, "Worker.get")?
-        .raw_body
-        .contains("@log"));
-    assert!(extract_symbol("mod.ts", ts_src, "Worker")?
-        .raw_body
-        .contains("@sealed"));
-    assert!(extract_symbol("mod.ts", ts_src, "Worker.compute").is_err());
-    assert_eq!(extract_symbol("mod.ts", ts_src, "Kind")?.name, "Kind");
-    assert_eq!(extract_symbol("mod.ts", ts_src, "Ns")?.name, "Ns");
-    assert!(extract_symbol("mod.ts", ts_src, "$afterRegex")?
-        .raw_body
-        .contains("42"));
-    Ok(())
-}
-
-#[test]
-fn python_extractor_handles_decorators_fstrings_and_backslash_continuations() -> TestResult {
-    let py_src = r#"
-class Service:
-    @requires_admin
-    def act(self, user):
-        msg = f"{user['#']}" # real comment
-        total = 1 + \
-2
-        return msg + str(total)
-"#;
-    let act = extract_symbol("app.py", py_src, "Service.act")?;
-    assert!(act.raw_body.contains("@requires_admin"));
-    assert!(act.raw_body.contains("return msg + str(total)"));
-    let no_dec = py_src.replace("    @requires_admin\n", "");
-    assert_ne!(
-        act.normalized_sha256,
-        extract_symbol("app.py", &no_dec, "Service.act")?.normalized_sha256
-    );
-    Ok(())
-}
-
-#[test]
-fn normalization_preserves_semantics_across_all_languages() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let assert_drift = |name: &str, before: &str, after: &str, sym: &str| -> TestResult {
-        let p = dir.path().join(name);
-        fs::write(&p, before)?;
-        let note = build_sample_note(
-            SourceKind::Code,
-            name,
-            &sha256_normalized(before),
-            Vec::new(),
-            Some(symbol_ref_from(name, before, sym)?),
-            Label::Why,
-        )?;
-        fs::write(&p, after)?;
-        assert!(
-            matches!(check_at(dir.path(), &note)?, Verdict::PointersOnly { .. }),
-            "{name} {sym}"
-        );
-        Ok(())
-    };
+    let implicit_before = "package p\nconst (\n\tA = 30\n\tB\n)\n";
+    let implicit_after = "package p\nconst (\n\tA = 60\n\tB\n)\n";
+    assert_symbol_drift(
+        dir.path(),
+        "imp.go",
+        implicit_before,
+        implicit_after,
+        "B",
+        false,
+    )?;
+    Ok(())
+}
 
-    assert_drift(
-        "dedent.py",
-        "def f(cond):\n    if cond:\n        save()\n",
-        "def f(cond):\n    if cond:\n        pass\n    save()\n",
+#[test]
+fn semantic_comments_and_directives_are_preserved_while_ordinary_comments_ignored() -> TestResult {
+    let dir = tempfile::tempdir()?;
+
+    // Rust doc-comments (///, /** */) invalidate while ordinary comments (//, ////, /**/) stay Valid.
+    assert_symbol_drift(
+        dir.path(),
+        "doc.rs",
+        "/// Doc v1\npub fn f() -> i32 { 1 }\n",
+        "/// Doc v2\npub fn f() -> i32 { 1 }\n",
         "f",
+        false,
     )?;
-    assert_drift(
-        "tup.py",
-        "def f():\n    return (x,)\n",
-        "def f():\n    return (x)\n",
+    assert_symbol_drift(
+        dir.path(),
+        "block_doc.rs",
+        "/** Block doc v1 */\npub fn f() -> i32 { 1 }\n",
+        "/** Block doc v2 */\npub fn f() -> i32 { 1 }\n",
         "f",
+        false,
     )?;
-    assert_drift(
+    assert_symbol_drift(
+        dir.path(),
+        "ord.rs",
+        "pub fn f() -> i32 {\n    // note a\n    //// four slashes\n    /**/ 1\n}\n",
+        "pub fn f() -> i32 {\n    // note b\n    //// changed\n    /**/ 1\n}\n",
+        "f",
+        true,
+    )?;
+    assert_eq!(
+        normalize_symbol_body(SymbolLang::Rust, "/// doc\nfn f() { // hi\n 1 }"),
+        "/// doc fn f() { 1 }"
+    );
+
+    // Go //go: directives invalidate while ordinary // comments stay Valid.
+    assert_symbol_drift(
+        dir.path(),
+        "embed.go",
+        "package p\n//go:embed a.txt\nvar data string\n",
+        "package p\n//go:embed b.txt\nvar data string\n",
+        "data",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_ord.go",
+        "package p\nfunc f() int {\n\t// ordinary a\n\treturn 1\n}\n",
+        "package p\nfunc f() int {\n\t// ordinary b\n\treturn 1\n}\n",
+        "f",
+        true,
+    )?;
+
+    // Rust #[cfg] attribute change and trailing-comma / Go ASI preservation.
+    assert_symbol_drift(
+        dir.path(),
+        "cfg.rs",
+        "#[cfg(unix)]\npub fn f() -> usize { 1 }\n",
+        "#[cfg(windows)]\npub fn f() -> usize { 1 }\n",
+        "f",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
         "tup.rs",
         "fn f() { let _ = (1,); }\n",
         "fn f() { let _ = (1); }\n",
         "f",
+        false,
     )?;
-    assert_drift(
-        "hole.js",
-        "function f() { return [,]; }\n",
-        "function f() { return []; }\n",
-        "f",
-    )?;
-    assert_drift(
-        "asi.js",
-        "function f(x) {\n  return x\n}\n",
-        "function f(x) {\n  return\n  x\n}\n",
-        "f",
-    )?;
-    assert_drift(
-        "asi_cmt.js",
-        "function f(x) {\n  return /* c */ x\n}\n",
-        "function f(x) {\n  return /*\n*/ x\n}\n",
-        "f",
-    )?;
-    assert_drift(
+    assert_symbol_drift(
+        dir.path(),
         "asi.go",
         "func f() int {\n\treturn g()\n}\n",
         "func f() int {\n\treturn\n\tg()\n}\n",
         "f",
+        false,
     )?;
-
-    assert_eq!(
-        normalize_symbol_body(SymbolLang::Python, "def f():\n    # c\n\n    x  =  1\n"),
-        normalize_symbol_body(SymbolLang::Python, "def f():\n    x = 1\n")
-    );
+    assert_symbol_drift(
+        dir.path(),
+        "asi_cmt.go",
+        "func f() int {\n\treturn /* c */ g()\n}\n",
+        "func f() int {\n\treturn /*\n*/ g()\n}\n",
+        "f",
+        false,
+    )?;
     Ok(())
 }
 
 #[test]
-fn b2_b3_b4_and_nb_regressions_fail_closed_safely() -> TestResult {
-    let dir = tempfile::tempdir()?;
-
-    // B3: regex literal replacement string change degrades to PointersOnly.
-    let rx_before = "function r(s) { return s.replace(/\\//, \"-\"); }\n";
-    let rx_after = "function r(s) { return s.replace(/\\//, \"_\"); }\n";
-    fs::write(dir.path().join("rx.js"), rx_before)?;
-    let rx_note = build_sample_note(
-        SourceKind::Code,
-        "rx.js",
-        &sha256_normalized(rx_before),
-        Vec::new(),
-        Some(symbol_ref_from("rx.js", rx_before, "r")?),
-        Label::Why,
-    )?;
-    fs::write(dir.path().join("rx.js"), rx_after)?;
-    assert!(matches!(
-        check_at(dir.path(), &rx_note)?,
-        Verdict::PointersOnly { .. }
-    ));
-
-    // NB1: Rust #[cfg(...)] change degrades to PointersOnly.
-    let cfg_before = "#[cfg(unix)]\npub fn f() -> usize { 1 }\n";
-    let cfg_after = "#[cfg(windows)]\npub fn f() -> usize { 1 }\n";
-    fs::write(dir.path().join("cfg.rs"), cfg_before)?;
-    let cfg_note = build_sample_note(
-        SourceKind::Code,
-        "cfg.rs",
-        &sha256_normalized(cfg_before),
-        Vec::new(),
-        Some(symbol_ref_from("cfg.rs", cfg_before, "f")?),
-        Label::Why,
-    )?;
-    fs::write(dir.path().join("cfg.rs"), cfg_after)?;
-    assert!(matches!(
-        check_at(dir.path(), &cfg_note)?,
-        Verdict::PointersOnly { .. }
-    ));
-
-    // NB3: Deleted top-level `f` must NOT silently match `Unrelated::f`.
+fn exact_matching_script_warning_and_sha256_fast_path() -> TestResult {
     let exact_src = "pub fn f() {}\npub struct Unrelated;\nimpl Unrelated { pub fn f() {} }\n";
     assert!(matches!(
         extract_symbol_exact(
@@ -598,20 +536,21 @@ fn b2_b3_b4_and_nb_regressions_fail_closed_safely() -> TestResult {
         "f"
     );
 
-    // NB9: Script `how` note emits "script changed since" when other lines change.
-    let script_before = "def keep_me():\n    return 1\ndef other():\n    return 2\n";
-    fs::write(dir.path().join("job.py"), script_before)?;
+    let dir = tempfile::tempdir()?;
+    let script_before =
+        "package main\nfunc keep() int { return 1 }\nfunc other() int { return 2 }\n";
+    fs::write(dir.path().join("job.go"), script_before)?;
     let script_note = build_sample_note(
         SourceKind::Script,
-        "job.py",
+        "job.go",
         &sha256_normalized(script_before),
         Vec::new(),
-        Some(symbol_ref_from("job.py", script_before, "keep_me")?),
+        Some(symbol_ref_from("job.go", script_before, "keep")?),
         Label::How,
     )?;
     fs::write(
-        dir.path().join("job.py"),
-        "def keep_me():\n    return 1\ndef other():\n    return 3\n",
+        dir.path().join("job.go"),
+        "package main\nfunc keep() int { return 1 }\nfunc other() int { return 3 }\n",
     )?;
     assert_eq!(
         check_at(dir.path(), &script_note)?,
@@ -620,7 +559,25 @@ fn b2_b3_b4_and_nb_regressions_fail_closed_safely() -> TestResult {
         }
     );
 
-    // B4: 60,000 nested `mod a{` fails closed with ParseLimitExceeded (no stack overflow).
+    // Raw sha256 fast path still validates when normalized_sha256 is untouched.
+    let rs_src = "pub fn fast() -> i32 { 7 }\n";
+    fs::write(dir.path().join("fast.rs"), rs_src)?;
+    let mut fast_ref = symbol_ref_from("fast.rs", rs_src, "fast")?;
+    fast_ref.normalized_sha256 = "0".repeat(64);
+    let fast_note = build_sample_note(
+        SourceKind::Code,
+        "fast.rs",
+        &sha256_normalized(rs_src),
+        Vec::new(),
+        Some(fast_ref),
+        Label::Why,
+    )?;
+    assert_eq!(check_at(dir.path(), &fast_note)?, Verdict::Valid);
+    Ok(())
+}
+
+#[test]
+fn b4_depth_huge_names_and_adversarial_linear_budget() -> TestResult {
     let deep_rust = format!(
         "{}fn x(){}{}",
         "mod a{".repeat(60_000),
@@ -631,28 +588,44 @@ fn b2_b3_b4_and_nb_regressions_fail_closed_safely() -> TestResult {
         extract_symbol("deep.rs", &deep_rust, "x"),
         Err(SymbolError::ParseLimitExceeded(_))
     ));
-    // B4: 6,000 nested Python `def`s returns ParseLimitExceeded cleanly.
-    let mut deep_py = String::new();
-    for lvl in 0..6_000usize {
-        deep_py.push_str(&" ".repeat(lvl));
-        let _ = writeln!(deep_py, "def f{lvl}():");
-    }
+
+    // 256 KB adversarial Rust and Go files with huge names complete quickly and cap names at 128 bytes.
+    let huge_name = "a".repeat(256 * 1024);
+    let huge_rs = format!("pub mod {huge_name} {{ pub fn inside() {{}} }}\npub fn ok() {{}}\n");
+    let start_rs = Instant::now();
+    let rs_syms = list_symbols("huge.rs", &huge_rs)?;
+    assert!(start_rs.elapsed().as_secs_f64() < 1.0);
+    assert!(rs_syms.iter().all(|s| s.qualified_name.len() <= 128));
+    assert_eq!(extract_symbol("huge.rs", &huge_rs, "ok")?.name, "ok");
     assert!(matches!(
-        list_symbols("deep.py", &deep_py),
-        Err(SymbolError::ParseLimitExceeded(_))
+        extract_symbol("huge.rs", &huge_rs, "inside"),
+        Err(SymbolError::NotFound(_))
     ));
+
+    let huge_go = format!("package p\nfunc (r *{huge_name}) Handle() {{}}\nfunc ok() {{}}\n");
+    let start_go = Instant::now();
+    let go_syms = list_symbols("huge.go", &huge_go)?;
+    assert!(start_go.elapsed().as_secs_f64() < 1.0);
+    assert!(go_syms.iter().all(|s| s.qualified_name.len() <= 128));
+    assert_eq!(extract_symbol("huge.go", &huge_go, "ok")?.name, "ok");
+
+    // 256 KB repeated unclosed angle brackets / generic noise completes quickly.
+    let adv_rs = format!("{}pub fn tail() {{}}", "fn g<".repeat(50_000));
+    let start_adv = Instant::now();
+    let _ = extract_symbol("adv.rs", &adv_rs, "tail");
+    assert!(start_adv.elapsed().as_secs_f64() < 1.0);
     Ok(())
 }
 
 #[test]
-fn b4_deeply_nested_source_fails_closed_in_show_pr_check_and_hooks() -> TestResult {
+fn b4_deep_and_huge_name_sources_exit_zero_in_show_pr_check_and_hooks() -> TestResult {
     let repo = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     init_git_repo(repo.path())?;
     let deep_rs = repo.path().join("deep.rs");
     fs::write(&deep_rs, "pub fn target() -> usize { 1 }\n")?;
     run_ok(&["init"], data.path(), repo.path())?;
-    let saved = run_ok(
+    let id = extract_saved_id(&run_ok(
         &[
             "keep",
             "--label",
@@ -668,8 +641,21 @@ fn b4_deeply_nested_source_fails_closed_in_show_pr_check_and_hooks() -> TestResu
         ],
         data.path(),
         repo.path(),
-    )?;
-    let id = extract_saved_id(&saved)?;
+    )?)?;
+
+    let huge_mod = format!(
+        "pub mod {} {{ pub fn target() {{}} }}\n",
+        "m".repeat(500 * 1024)
+    );
+    fs::write(&deep_rs, &huge_mod)?;
+    let show_huge: serde_json::Value = serde_json::from_str(&run_ok(
+        &["show", "--format", "json", "--today", "2026-12-30", &id],
+        data.path(),
+        repo.path(),
+    )?)?;
+    assert_eq!(show_huge["verdict"], "pointers_only");
+    assert_claude_hooks_exit_zero(data.path(), repo.path(), &deep_rs)?;
+
     let deep = format!(
         "{}pub fn target(){}{}",
         "mod a{".repeat(60_000),
@@ -677,7 +663,6 @@ fn b4_deeply_nested_source_fails_closed_in_show_pr_check_and_hooks() -> TestResu
         "}".repeat(60_000)
     );
     fs::write(&deep_rs, deep)?;
-
     let show_json: serde_json::Value = serde_json::from_str(&run_ok(
         &["show", "--format", "json", "--today", "2026-12-30", &id],
         data.path(),
@@ -704,9 +689,16 @@ fn b4_deeply_nested_source_fails_closed_in_show_pr_check_and_hooks() -> TestResu
     )?;
     let pr_json: serde_json::Value = serde_json::from_slice(&pr_out.stdout)?;
     assert_eq!(pr_json["broken_count"], 1);
+    assert_claude_hooks_exit_zero(data.path(), repo.path(), &deep_rs)
+}
 
-    let cwd_s = repo.path().to_string_lossy();
-    let file_s = deep_rs.to_string_lossy();
+fn assert_claude_hooks_exit_zero(
+    data_dir: &Path,
+    repo_root: &Path,
+    file_path: &Path,
+) -> TestResult {
+    let cwd_s = repo_root.to_string_lossy();
+    let file_s = file_path.to_string_lossy();
     for (event, payload) in [
         (
             "SessionStart",
@@ -731,12 +723,12 @@ fn b4_deeply_nested_source_fails_closed_in_show_pr_check_and_hooks() -> TestResu
                 "claude",
                 event,
                 "--data-dir",
-                &data.path().to_string_lossy(),
+                &data_dir.to_string_lossy(),
                 "--today",
                 "2026-12-30",
             ],
-            data.path(),
-            repo.path(),
+            data_dir,
+            repo_root,
             &payload.to_string(),
         )?;
         assert!(
@@ -753,6 +745,7 @@ fn verify_reverify_round_trip(
     repo: &Path,
     note_id: &str,
     expect_quote_flag: bool,
+    min_start_line: u64,
 ) -> TestResult {
     let rev_json: serde_json::Value = serde_json::from_str(&run_ok(
         &[
@@ -771,12 +764,10 @@ fn verify_reverify_round_trip(
     let start_line = rev_json["sources"][0]["current_snippet"]["start_line"]
         .as_u64()
         .unwrap_or(0);
-    if !expect_quote_flag {
-        assert!(
-            start_line > 10,
-            "snippet should center on symbol, got {start_line}"
-        );
-    }
+    assert!(
+        start_line >= min_start_line,
+        "snippet should center on changed symbol (>= {min_start_line}), got {start_line}: {rev_json}"
+    );
     let suggested = rev_json["suggested_command"].as_str().unwrap_or_default();
     assert!(suggested.contains("--symbol"), "suggested={suggested}");
     if !expect_quote_flag {
@@ -808,7 +799,7 @@ fn verify_reverify_round_trip(
 }
 
 #[test]
-fn b5_reverify_round_trip_for_symbol_only_and_symbol_plus_quote() -> TestResult {
+fn b5_reverify_round_trip_centers_snippet_on_changed_symbol() -> TestResult {
     let repo = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     init_git_repo(repo.path())?;
@@ -820,7 +811,7 @@ fn b5_reverify_round_trip_for_symbol_only_and_symbol_plus_quote() -> TestResult 
     });
     fs::write(
         &lib_rs,
-        format!("{padding}pub fn target() -> i32 {{ 1 }}\npub fn companion() -> i32 {{ 2 }}\n"),
+        format!("pub fn companion() -> i32 {{ 2 }}\n{padding}pub fn target() -> i32 {{ 1 }}\n"),
     )?;
     run_ok(&["init"], data.path(), repo.path())?;
 
@@ -853,7 +844,7 @@ fn b5_reverify_round_trip_for_symbol_only_and_symbol_plus_quote() -> TestResult 
             "--quote",
             "pub fn companion() -> i32 { 2 }",
             "--body",
-            "target with companion",
+            "target with unchanged companion quote",
             "--today",
             "2026-12-30",
         ],
@@ -861,17 +852,17 @@ fn b5_reverify_round_trip_for_symbol_only_and_symbol_plus_quote() -> TestResult 
         repo.path(),
     )?)?;
 
+    // Unchanged quote sits on line 1; changed symbol sits on line 17.
     fs::write(
         &lib_rs,
-        format!("{padding}pub fn target() -> i32 {{ 9 }}\npub fn companion() -> i32 {{ 2 }}\n"),
+        format!("pub fn companion() -> i32 {{ 2 }}\n{padding}pub fn target() -> i32 {{ 9 }}\n"),
     )?;
-    for (note_id, expect_quote_flag) in [(&sym_id, false), (&combo_id, true)] {
-        verify_reverify_round_trip(data.path(), repo.path(), note_id, expect_quote_flag)?;
-    }
-    // Missing symbol sets command_ready=false while preserving --symbol and omitting --lines.
+    verify_reverify_round_trip(data.path(), repo.path(), &sym_id, false, 15)?;
+    verify_reverify_round_trip(data.path(), repo.path(), &combo_id, true, 15)?;
+
     fs::write(
         &lib_rs,
-        format!("{padding}pub fn renamed() -> i32 {{ 9 }}\n"),
+        format!("pub fn companion() -> i32 {{ 2 }}\n{padding}pub fn renamed() -> i32 {{ 9 }}\n"),
     )?;
     let missing_rev: serde_json::Value = serde_json::from_str(&run_ok(
         &[
@@ -895,7 +886,7 @@ fn b5_reverify_round_trip_for_symbol_only_and_symbol_plus_quote() -> TestResult 
 }
 
 #[test]
-fn invalid_names_unsupported_lang_and_secret_redaction() -> TestResult {
+fn invalid_names_and_secret_redaction() -> TestResult {
     let secret = ["gh", "p_", "a1b2c3d4e5f6g7h8i9j0k1l2"].concat();
     let err = extract_symbol("src/lib.rs", "fn ok() {}", &secret)
         .err()
@@ -909,10 +900,6 @@ fn invalid_names_unsupported_lang_and_secret_redaction() -> TestResult {
             Err(SymbolError::InvalidName(_))
         ));
     }
-    assert!(matches!(
-        extract_symbol("README.md", "# Title\n", "Title"),
-        Err(SymbolError::UnsupportedLanguage(_))
-    ));
     Ok(())
 }
 
@@ -1025,7 +1012,10 @@ fn cli_keep_symbol_end_to_end_drift_lifecycle() -> TestResult {
         "pub fn alpha(x: i32) -> i32 {\n    x + 1\n}\n\npub fn beta() -> i32 {\n    999\n}\n",
     )?;
     assert_eq!(show()?["verdict"], "valid");
-    fs::write(&lib_rs, "pub fn alpha(x: i32) -> i32 {\n    // comment\n    x   +   1\n}\n\npub fn beta() -> i32 {\n    999\n}\n")?;
+    fs::write(
+        &lib_rs,
+        "pub fn alpha(x: i32) -> i32 {\n    // comment\n    x   +   1\n}\n\npub fn beta() -> i32 {\n    999\n}\n",
+    )?;
     assert_eq!(show()?["verdict"], "valid");
     fs::write(
         &lib_rs,
