@@ -436,6 +436,36 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
         self.assertEqual(parsed_legacy["tool_calls"], {})
         self.assertEqual(parsed_legacy["tool_sequence"], [])
 
+        claude_legacy_no_type = json.dumps({
+            "is_error": False,
+            "num_turns": 1,
+            "duration_ms": 400,
+            "duration_api_ms": 350,
+            "total_cost_usd": 0.01,
+            "usage": {"input_tokens": 3, "output_tokens": 4},
+            "modelUsage": {"claude-legacy-no-type": {}},
+        })
+        parsed_legacy_no_type = runner._parse_agent_json("claude", claude_legacy_no_type)
+        self.assertFalse(parsed_legacy_no_type["is_error"])
+        self.assertIsNone(parsed_legacy_no_type["error"])
+        self.assertEqual(parsed_legacy_no_type["num_turns"], 1)
+        self.assertEqual(parsed_legacy_no_type["model"], "claude-legacy-no-type")
+
+        for agent in ("claude", "codex"):
+            parsed_empty = runner._parse_agent_json(agent, "   \n")
+            self.assertFalse(parsed_empty["is_error"])
+            self.assertEqual(parsed_empty["error"], f"empty {agent} json output")
+
+        parsed_lone_init = runner._parse_agent_json(
+            "claude",
+            json.dumps({"type": "system", "subtype": "init"}),
+        )
+        self.assertFalse(parsed_lone_init["is_error"])
+        self.assertEqual(
+            parsed_lone_init["error"],
+            "missing result event in claude stream-json output",
+        )
+
         claude_no_result = "\n".join(
             [
                 json.dumps({"type": "system", "subtype": "init"}),
@@ -616,6 +646,15 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "time.sleep(10)\n"
                 ),
             )
+            empty_exit_0 = make_stub("stub_empty_ok.py", "pass\n")
+            empty_exit_1 = make_stub(
+                "stub_empty_fail.py",
+                "import sys\nprint('EMPTY_STDOUT_STDERR_MARKER', file=sys.stderr)\nsys.exit(1)\n",
+            )
+            claude_lone_init = make_stub(
+                "stub_claude_lone_init.py",
+                "import json\nprint(json.dumps({'type': 'system', 'subtype': 'init'}))\n",
+            )
 
             with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}):
                 codex_rec = runner.run_single(
@@ -693,6 +732,49 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             self.assertTrue(timeout_rec["is_error"])
             self.assertEqual(timeout_rec["tool_calls"], {"Read": 1})
             self.assertEqual(timeout_rec["tool_sequence"], ["Read"])
+
+            for agent in ("claude", "codex"):
+                with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}):
+                    empty_ok_rec = runner.run_single(
+                        task,
+                        "raw",
+                        agent=agent,
+                        trial=1,
+                        agent_bin=empty_exit_0,
+                        passdown_bin="/bin/false",
+                        model=None,
+                        timeout_s=10,
+                    )
+                    empty_fail_rec = runner.run_single(
+                        task,
+                        "raw",
+                        agent=agent,
+                        trial=1,
+                        agent_bin=empty_exit_1,
+                        passdown_bin="/bin/false",
+                        model=None,
+                        timeout_s=10,
+                    )
+                self.assertTrue(empty_ok_rec["is_error"])
+                self.assertEqual(empty_ok_rec["error"], f"empty {agent} json output")
+                self.assertTrue(empty_fail_rec["is_error"])
+                self.assertEqual(empty_fail_rec["error"], "exit 1: EMPTY_STDOUT_STDERR_MARKER")
+
+            lone_init_rec = runner.run_single(
+                task,
+                "raw",
+                agent="claude",
+                trial=1,
+                agent_bin=claude_lone_init,
+                passdown_bin="/bin/false",
+                model=None,
+                timeout_s=10,
+            )
+            self.assertTrue(lone_init_rec["is_error"])
+            self.assertEqual(
+                lone_init_rec["error"],
+                "missing result event in claude stream-json output",
+            )
 
     def test_dry_run_pilot_and_sanitize_home_paths(self) -> None:
         buf = io.StringIO()

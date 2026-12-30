@@ -209,6 +209,7 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
     }
     text = stdout.strip()
     if not text:
+        out["error"] = f"empty {agent} json output"
         return out
     if agent == "claude":
         events: list[dict[str, Any]]
@@ -217,11 +218,10 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             single = None
         if isinstance(single, dict):
-            if single.get("type") == "assistant":
-                events = [single]
-            else:
+            if single.get("type") in (None, "result"):
                 _apply_claude_result(out, single)
                 return out
+            events = [single]
         else:
             events = []
             for line in text.splitlines():

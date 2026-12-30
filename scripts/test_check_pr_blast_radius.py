@@ -90,6 +90,11 @@ class SensitivePathMatchingTests(unittest.TestCase):
             "src/truth_check.rs",
             "src/store.rs",
             "src/open_hub.rs",
+            "src/note.rs",
+            "src/project.rs",
+            "src/cli/mod.rs",
+            "src/cli/team.rs",
+            "src/cli/hooks_cmd.rs",
             "scripts/check",
             "scripts/check-arch",
             "scripts/check_no_network.sh",
@@ -107,6 +112,7 @@ class SensitivePathMatchingTests(unittest.TestCase):
             "./deny.toml",
             "./src/hooks.rs",
             r"src\secrets.rs",
+            r"src\cli\mod.rs",
             r"scripts\no-network-clippy\clippy.toml",
             r"packaging\homebrew\render-tap.py",
         ]
@@ -121,6 +127,8 @@ class SensitivePathMatchingTests(unittest.TestCase):
             "src/section.rs",
             "src/my_secrets.rs",
             "src/secrets.rs.bak",
+            "src/cli/mod.rs.bak",
+            "src/my_note.rs",
             "docs/src/secrets.rs",
             "my_deny.toml",
             "nested/my_deny.toml",
@@ -151,6 +159,9 @@ class EvaluateBlastRadiusTests(unittest.TestCase):
             "Blast radius: safe, level 45, unit test.",
             "Blast radius: safe, level 50, unit test.",
             "Blast radius: verified in review.",
+            "Blast radius: checked, level 4.",
+            "Blast radius: checked, level 4, .",
+            "Blast radius: checked, level 4,   ",
         ]:
             with self.subTest(body=body):
                 result = checker.evaluate_blast_radius(["deny.toml"], body)
@@ -169,7 +180,6 @@ class EvaluateBlastRadiusTests(unittest.TestCase):
     def test_sensitive_change_accepts_level_4_and_level_5(self) -> None:
         for body in [
             "Blast radius: deny.toml allows only used licenses, level 4, cargo deny check.",
-            "Blast radius: checked, level 4.",
             "Blast radius: checked, level 5, verified.",
             "Blast-radius: verified live installer checksum failure path, level 5, manual run.",
         ]:

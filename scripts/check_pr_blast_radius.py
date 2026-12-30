@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SENSITIVE_PATH_PATTERN = (
-    r"^src/(secrets|share|handover|hooks|hook_input|guards|mcp|sanitize|truth_check|store|open_hub)\.rs$|"
+    r"^src/(secrets|share|handover|hooks|hook_input|guards|mcp|sanitize|truth_check|store|open_hub|note|project)\.rs$|"
+    r"^src/cli/.*\.rs$|"
     r"^scripts/(check|check-arch|check_no_network\.sh|check_pr_blast_radius\.py)$|"
     r"^scripts/no-network-clippy/|"
     r"^packaging/install\.(sh|ps1)$|"
@@ -21,7 +22,7 @@ SENSITIVE_PATH_PATTERN = (
     r"^\.github/workflows/(release|ci|blast-radius)\.yml$|"
     r"(^|/)deny\.toml$"
 )
-BLAST_RADIUS_PATTERN = r"blast[- ]radius.{0,200}?\blevel\s*[45]\b"
+BLAST_RADIUS_PATTERN = r"blast[- ]radius[^\n]{0,200}?\blevel\s*[45]\b\s*[,;:]\s*[^\s.,;:]"
 UNPROVEN_PATTERN = r"unproven"
 
 SENSITIVE_PATH_RE = re.compile(SENSITIVE_PATH_PATTERN, re.IGNORECASE)
@@ -153,7 +154,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for path in result.sensitive_files:
         sys.stderr.write(f"  - {path}\n")
     sys.stderr.write(
-        'Add a line matching "Blast radius: <safety fact>, level 4" (or level 5) '
+        'Add a line matching "Blast radius: <safety fact>, level 4, <proof command>" (or level 5) '
         'and remove "unproven" once verified.\n',
     )
     return 1
