@@ -757,6 +757,34 @@ impl NoteStore {
         Ok(note)
     }
 
+    pub(crate) fn write_tombstone_locked(
+        &self,
+        lock: &ProjectLock,
+        tombstone: &Note,
+    ) -> Result<PathBuf, StoreError> {
+        self.assert_lock_matches(lock)?;
+        ensure_not_symlink_dir(&self.notes_dir, "notes directory")?;
+        if tombstone.header.status != Status::Withdrawn {
+            return Err(StoreError::InvalidPath(
+                "expected withdrawn tombstone note".to_owned(),
+            ));
+        }
+        let path = self.note_path(&tombstone.header.id);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(StoreError::InvalidPath(format!(
+                    "refusing non-regular or symlinked note file {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+        write_verified_note(&path, tombstone)?;
+        Ok(path)
+    }
+
     pub(crate) fn shared_override_status(
         id: &NoteId,
         extra_notes_dirs: &[PathBuf],
@@ -1156,7 +1184,7 @@ fn write_verified_note(path: &Path, note: &Note) -> Result<(), StoreError> {
     write_atomic_private(path, serialized.as_bytes())
 }
 
-fn normalize_status_reason(reason: Option<String>) -> Option<String> {
+pub(crate) fn normalize_status_reason(reason: Option<String>) -> Option<String> {
     let raw = reason?;
     let cleaned = sanitize_single_line(&raw);
     let trimmed = cleaned.trim();

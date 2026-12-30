@@ -628,18 +628,31 @@ fn draft_fails_closed_on_sensitive_inputs_and_cli_diagnostics() -> Result<(), Bo
     let email = "alice@example.com";
     let home = "/home/alice/secret-repo";
 
-    // Invalid CLI flag/date/draft_id containing personal details must redact email.
-    for args in [
-        vec!["show", "--", email],
-        vec!["approve", "draft-test", "--today", email],
-        vec!["list", "--status", &format!("--{email}")],
-    ] {
+    // Invalid CLI flag/date/draft_id containing personal details or secrets must redact them,
+    // including `--`-prefixed values passed to flags or as unknown flags.
+    let synthetic_key = ["sk-ant-", "api03-1234567890abcdefghijklmnop"].concat();
+    let flag_key = format!("--{synthetic_key}");
+    let flag_home = format!("--{home}");
+    let flag_email = format!("--{email}");
+    let cli_redaction_cases: [(Vec<&str>, &str); 6] = [
+        (vec!["show", "--", email], email),
+        (vec!["approve", "draft-test", "--today", email], email),
+        (vec!["list", "--status", &flag_email], email),
+        (vec!["list", "--status", &flag_home], home),
+        (vec!["list", "--status", &flag_key], &synthetic_key),
+        (vec!["list", &flag_home], home),
+    ];
+    for (args, needle) in cli_redaction_cases {
         let out = draft_cmd(&repo, &data, &args)?;
         assert!(!out.status.success(), "expected failure for {args:?}");
-        let err = String::from_utf8_lossy(&out.stderr);
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(
-            !err.contains(email) && err.contains("[redacted]"),
-            "leaked PII for {args:?}: {err}"
+            !combined.contains(needle),
+            "leaked sensitive value for {args:?}: {combined}"
         );
     }
 
@@ -1245,11 +1258,17 @@ fn draft_approve_rolls_back_and_preserves_mode_on_write_failure() -> Result<(), 
             "source": "code:src/cache.rs", "pin": "file=src/cache.rs", "body": "Retire."
         }
     });
+    let expected_retire_mode =
+        if fs::set_permissions(&note_path, fs::Permissions::from_mode(0o1600)).is_ok() {
+            0o1600
+        } else {
+            0o400
+        };
     approve_expecting_readonly_failure(&repo, &data, &ddir, &retire_p, "draft-rb-retire")?;
     assert_eq!(fs::read(&note_path)?, orig_bytes);
     assert_eq!(
-        fs::metadata(&note_path)?.permissions().mode() & 0o777,
-        0o400
+        fs::metadata(&note_path)?.permissions().mode() & 0o7777,
+        expected_retire_mode
     );
     Ok(())
 }

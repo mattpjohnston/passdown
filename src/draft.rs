@@ -524,7 +524,7 @@ pub fn stage_draft(
             let target_id = resolve_target_note_id(&staged.note)?;
             let target_note = verify_target_exists(store, extra_dirs, &target_id)?;
             let reason = build_retire_reason(&staged);
-            scan_constructed_note_fail_closed(&preview_retire_tombstone(&target_note, &reason))?;
+            scan_constructed_note_fail_closed(&build_retire_tombstone(&target_note, reason))?;
             ground_retire_target(&target_note, repo_root, today)
         }
     };
@@ -681,13 +681,8 @@ pub fn approve_draft(
         ApproveMutation::Replace(note) => {
             store.replace_note_locked(&lock, note)?;
         }
-        ApproveMutation::Withdraw { target_id, reason } => {
-            store.withdraw_note_layered_locked(
-                &lock,
-                target_id,
-                Some(reason.clone()),
-                extra_dirs,
-            )?;
+        ApproveMutation::Withdraw(tombstone) => {
+            store.write_tombstone_locked(&lock, tombstone)?;
         }
     }
 
@@ -743,7 +738,7 @@ pub fn dismiss_draft(state_dir: &Path, raw_id: &str) -> Result<DismissOutcome, D
 enum ApproveMutation {
     Save(Note),
     Replace(Note),
-    Withdraw { target_id: NoteId, reason: String },
+    Withdraw(Note),
 }
 
 struct ApprovePlan {
@@ -802,8 +797,9 @@ fn prepare_approve_plan(
             };
             Ok(ApprovePlan {
                 applied_note_id: match &mutation {
-                    ApproveMutation::Save(n) | ApproveMutation::Replace(n) => n.header.id.clone(),
-                    ApproveMutation::Withdraw { target_id: id, .. } => id.clone(),
+                    ApproveMutation::Save(n)
+                    | ApproveMutation::Replace(n)
+                    | ApproveMutation::Withdraw(n) => n.header.id.clone(),
                 },
                 action,
                 grounding,
@@ -815,12 +811,13 @@ fn prepare_approve_plan(
             let target_note = verify_target_exists(store, extra_dirs, &target_id)?;
             let grounding = ground_retire_target(&target_note, repo_root, today);
             let reason = build_retire_reason(draft);
-            scan_constructed_note_fail_closed(&preview_retire_tombstone(&target_note, &reason))?;
+            let tombstone = build_retire_tombstone(&target_note, reason);
+            scan_constructed_note_fail_closed(&tombstone)?;
             Ok(ApprovePlan {
-                applied_note_id: target_id.clone(),
+                applied_note_id: target_id,
                 action: ApproveAction::Withdrawn,
                 grounding,
-                mutation: ApproveMutation::Withdraw { target_id, reason },
+                mutation: ApproveMutation::Withdraw(tombstone),
             })
         }
     }
@@ -852,7 +849,7 @@ fn verify_source_hash_matches_staged(
     Ok(())
 }
 
-fn preview_retire_tombstone(target: &Note, reason: &str) -> Note {
+fn build_retire_tombstone(target: &Note, reason: String) -> Note {
     let mut tombstone = target.clone();
     tombstone.header.status = Status::Withdrawn;
     tombstone.body.clear();
@@ -862,7 +859,7 @@ fn preview_retire_tombstone(target: &Note, reason: &str) -> Note {
         source.quotes.clear();
         source.section = None;
     }
-    tombstone.header.status_reason = Some(reason.to_owned());
+    tombstone.header.status_reason = crate::store::normalize_status_reason(Some(reason));
     tombstone
 }
 
@@ -879,7 +876,7 @@ fn build_retire_reason(draft: &ProposalEnvelope) -> String {
 struct SavedNoteState {
     bytes: Vec<u8>,
     #[cfg(unix)]
-    mode: u32,
+    permissions: fs::Permissions,
 }
 
 struct NoteFileSnapshot {
@@ -894,10 +891,7 @@ fn snapshot_note_file(path: &Path) -> Result<NoteFileSnapshot, DraftError> {
         ),
         Ok(meta) => {
             #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode() & 0o777
-            };
+            let permissions = meta.permissions();
             #[cfg(not(unix))]
             let _ = meta;
             let file = File::open(path)?;
@@ -908,7 +902,7 @@ fn snapshot_note_file(path: &Path) -> Result<NoteFileSnapshot, DraftError> {
                 state: Some(SavedNoteState {
                     bytes,
                     #[cfg(unix)]
-                    mode,
+                    permissions,
                 }),
             })
         }
@@ -925,10 +919,7 @@ fn restore_note_snapshot(snapshot: &NoteFileSnapshot) -> Result<(), DraftError> 
         Some(old) => {
             write_atomic_private(&snapshot.path, &old.bytes)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&snapshot.path, fs::Permissions::from_mode(old.mode))?;
-            }
+            fs::set_permissions(&snapshot.path, old.permissions.clone())?;
             Ok(())
         }
         None => match fs::remove_file(&snapshot.path) {
@@ -1744,5 +1735,130 @@ fn safe_error_text(raw: &str) -> String {
         sanitize_single_line_capped(raw, 200)
     } else {
         "redacted (sensitive content detected)".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_shared_note() -> Result<Note, NoteError> {
+        Ok(Note {
+            header: NoteHeader {
+                id: NoteId::parse("why-shared")?,
+                label: Label::Why,
+                evidence: Evidence::Measured,
+                owner: "clean-owner".to_owned(),
+                author: "agent".to_owned(),
+                status: Status::Active,
+                status_reason: None,
+                sharing: Sharing::Team,
+                created: CalendarDate::new(2026, 2, 1)?,
+                last_worked_on: None,
+                expires: None,
+                links: Vec::new(),
+                trigger_phrases: Vec::new(),
+                not_read: Vec::new(),
+                pinned_to: vec![PinTarget {
+                    kind: PinKind::File,
+                    value: "src/lib.rs".to_owned(),
+                }],
+                sources: vec![Source {
+                    kind: SourceKind::Code,
+                    location: "src/lib.rs".to_owned(),
+                    version: None,
+                    file_sha256: Some(sha256_hex(b"pub fn entry() {}\n")),
+                    quotes: vec!["pub fn entry() {}".to_owned()],
+                    section: None,
+                    command_claim: None,
+                }],
+            },
+            body: "Shared rationale.".to_owned(),
+        })
+    }
+
+    fn sample_retire_draft() -> ProposalEnvelope {
+        ProposalEnvelope {
+            schema_version: DRAFT_SCHEMA_VERSION,
+            draft_id: "draft-retire-noreload".to_owned(),
+            proposal_kind: ProposalKind::RetireNote,
+            trust_tier: TrustTier::UntrustedDraft,
+            status: DraftStatus::Pending,
+            created_at_utc: "2026-02-01T00:00:00Z".to_owned(),
+            triage_elapsed_s: None,
+            provenance: DraftProvenance {
+                origin_type: "audit".to_owned(),
+                origin_ref: "a-1".to_owned(),
+                why_non_obvious: "Obsolete.".to_owned(),
+                actor: None,
+                anchor_commit: None,
+            },
+            anchor: DraftAnchor {
+                source: "src/lib.rs".to_owned(),
+                symbol: None,
+                symbol_hash_normalized: None,
+                line_range: None,
+            },
+            grounding: None,
+            note: DraftNoteSpec {
+                id: "why-shared".to_owned(),
+                label: Label::Why,
+                source: "code:src/lib.rs".to_owned(),
+                pin: "file=src/lib.rs".to_owned(),
+                extra_pins: Vec::new(),
+                quote: None,
+                body: "Retire.".to_owned(),
+                expires: None,
+                trigger_phrase: None,
+                not_read: Vec::new(),
+                target_note_id: Some("why-shared".to_owned()),
+            },
+        }
+    }
+
+    #[test]
+    fn retire_plan_writes_scanned_tombstone_without_reloading_shared_layer(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        let shared_notes = repo.join(".passdown").join("notes");
+        let notes_dir = tmp.path().join("notes");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&shared_notes)?;
+        fs::create_dir_all(&notes_dir)?;
+        create_private_dir(&state_dir)?;
+        let src_path = repo.join("src/lib.rs");
+        fs::create_dir_all(src_path.parent().ok_or("missing parent")?)?;
+        fs::write(&src_path, "pub fn entry() {}\n")?;
+
+        let serialized = crate::note::serialize_note(&sample_shared_note()?)?;
+        let shared_file = shared_notes.join("why-shared.md");
+        fs::write(&shared_file, &serialized)?;
+
+        let store = NoteStore::new(notes_dir.clone(), state_dir.clone());
+        let extra = vec![shared_notes];
+        let plan = prepare_approve_plan(
+            &sample_retire_draft(),
+            &repo,
+            &store,
+            &extra,
+            CalendarDate::new(2026, 2, 2)?,
+        )?;
+
+        // Mutate the shared layer file after `prepare_approve_plan` scanned the tombstone.
+        let tampered = serialized.replace("clean-owner", "alice@example.com");
+        fs::write(&shared_file, tampered)?;
+
+        let lock = ProjectLock::acquire(&state_dir, DRAFT_LOCK_TIMEOUT)?;
+        match plan.mutation {
+            ApproveMutation::Withdraw(tombstone) => {
+                store.write_tombstone_locked(&lock, &tombstone)?;
+            }
+            _ => return Err("expected withdraw mutation".into()),
+        }
+        let persisted = fs::read_to_string(notes_dir.join("why-shared.md"))?;
+        assert!(persisted.contains("clean-owner"), "{persisted}");
+        assert!(!persisted.contains("alice@example.com"), "{persisted}");
+        Ok(())
     }
 }

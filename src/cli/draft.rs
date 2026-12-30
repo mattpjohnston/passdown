@@ -58,7 +58,7 @@ pub(crate) fn run_draft(args: &[String]) -> CliResult<()> {
             "dismiss" => run_draft_dismiss(rest),
             other => Err(usage_err(format!(
                 "unknown `draft` subcommand {:?}; expected add, list, show, approve, or dismiss",
-                redact_if_sensitive("subcommand", other, 80)
+                redact_cli_arg("subcommand", other, 80)
             ))),
         },
         [] => Err(usage_err(
@@ -77,7 +77,7 @@ fn print_draft_subcommand_help(sub: &str) -> CliResult<()> {
         other => {
             return Err(usage_err(format!(
                 "unknown `draft` subcommand {:?}; expected add, list, show, approve, or dismiss",
-                redact_if_sensitive("subcommand", other, 80)
+                redact_cli_arg("subcommand", other, 80)
             )));
         }
     };
@@ -94,10 +94,24 @@ fn draft_err(err: &DraftError) -> CliError {
     }
 }
 
+fn redact_cli_arg(field: &str, raw: &str, max_chars: usize) -> String {
+    let primary = redact_if_sensitive(field, raw, max_chars);
+    let stripped = raw.trim_start_matches('-');
+    if primary == "[redacted]"
+        || (!stripped.is_empty()
+            && stripped != raw
+            && redact_if_sensitive(field, stripped, max_chars) == "[redacted]")
+    {
+        "[redacted]".to_owned()
+    } else {
+        primary
+    }
+}
+
 fn unknown_draft_arg_err(subcmd: &str, arg: &str) -> CliError {
     usage_err(format!(
         "unknown argument {:?} for `passdown {subcmd}`",
-        redact_if_sensitive("arg", arg, 80)
+        redact_cli_arg("arg", arg, 80)
     ))
 }
 
@@ -107,7 +121,7 @@ fn parse_draft_format(raw: &str, cmd_name: &str) -> CliResult<StatusFormat> {
         "json" => Ok(StatusFormat::Json),
         other => Err(usage_err(format!(
             "invalid --format {:?} for `passdown {cmd_name}`; expected plain or json",
-            redact_if_sensitive("format", other, 120)
+            redact_cli_arg("format", other, 120)
         ))),
     }
 }
@@ -128,16 +142,9 @@ fn take_draft_arg<'a>(
         .map(String::as_str)
         .ok_or_else(|| usage_err(format!("missing value for {flag}")))?;
     if val.starts_with('-') && !(allow_single_dash && val == "-") {
-        let safe = redact_if_sensitive("arg", val, 120);
-        return Err(usage_err(if safe == "[redacted]" {
-            format!(
-                "missing value for {flag} (got flag-like value \"[redacted]\"; use `{flag}=<value>` if intentional)"
-            )
-        } else {
-            format!(
-                "missing value for {flag} (got flag-like value {safe:?}; use `{flag}={safe}` if intentional)"
-            )
-        }));
+        return Err(usage_err(format!(
+            "missing value for {flag} (got flag-like value; use `{flag}=<value>` if intentional)"
+        )));
     }
     Ok(val)
 }
@@ -146,7 +153,7 @@ fn parse_draft_date(raw: &str) -> CliResult<CalendarDate> {
     raw.parse().map_err(|_| {
         usage_err(format!(
             "invalid date {:?}; expected YYYY-MM-DD",
-            redact_if_sensitive("date", raw, 160)
+            redact_cli_arg("date", raw, 160)
         ))
     })
 }
@@ -273,7 +280,7 @@ fn read_draft_json_input(source: &str) -> CliResult<Vec<u8>> {
         });
     }
     let path = Path::new(source);
-    let display = redact_if_sensitive("path", source, 160);
+    let display = redact_cli_arg("path", source, 160);
     let file = File::open(path)
         .map_err(|err| io_err(format!("failed to open draft JSON {display}: {err}")))?;
     read_bounded(file, MAX_DRAFT_BYTES).map_err(|err| match err {
@@ -435,7 +442,7 @@ fn parse_status_filter(raw: &str) -> CliResult<Option<DraftStatus>> {
         "all" => Ok(None),
         other => Err(usage_err(format!(
             "invalid --status {:?}; expected pending, approved, dismissed, or all",
-            redact_if_sensitive("status", other, 80)
+            redact_cli_arg("status", other, 80)
         ))),
     }
 }
