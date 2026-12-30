@@ -192,3 +192,107 @@ Three trials per agent (`passdown 0.1.2`, `$0.4813` total Claude API cost, `6/6`
 - **Hook latency:** All `52/52` `passdown hook` invocations exited `0` (min `12.82 ms`, median `37.03 ms`: Claude `37.70 ms`, Codex `36.02 ms`, max `1,164.04 ms`). `claude-t2` had two back-to-back `PreToolUse` spikes (`1,133.03 ms` and `1,164.04 ms`, totaling `2,297.07 ms`, or `46.7%` of its `4,914 ms` non-API gap); all 8 hooks combined (`2,661.36 ms`) accounted for `54.2%` of that gap. Direct replays of the exact `claude-t2` commands and full `SessionStart -> UserPromptSubmit -> PreToolUse -> PostToolUse` sequence (including the `1,168`-byte match on `PostToolUse` #1) against `passdown 0.1.2` at load average `54.74` to `57.21` finished in `13.55 ms` to `97.37 ms` (micro-benchmark medians `15.41` to `16.98 ms`, max `28.89 ms`).
 - **Codex manual `show` calls:** Codex ran `passdown show` `1` time each in t1 (`20.37 ms`) and t2 (`13.22 ms`), and `4` times in t3 (`58.53 ms` total).
 - **Finding:** The `108-143 s` outlier from the original 288-run dataset did **not** reproduce (`22.90-23.90 s` Claude, `26.09-33.99 s` Codex). No Passdown hook hang, lock timeout, or infinite loop was observed. The transient `417-1,164 ms` spikes occurred across both `SessionStart` and `PreToolUse` under heavy 16-core oversubscription (`32.11` to `56.81` 1-minute load average) and did not reproduce on replay, pointing to host scheduling/I/O contention rather than a deterministic hook bug; the original `108-143 s` cause remains unconfirmed. Future runs store `tool_sequence` and tool names parsed from partial stdout on timeout (identifying which tool ran, though not per-tool wall durations unless stream timestamps are recorded).
+
+## v0.1.3 Clean-Harness Rerun (`n = 1`, Claude Sonnet and Isolated Codex CLI)
+
+`scripts/benchmark_v2/results/latest.json` remains the original 288-run `n = 3` Opus baseline from `c4c26a1`. This single-trial (`n = 1`, 96-run) rerun on the cleaned-up harness is stored separately in `scripts/benchmark_v2/results/v0.1.3_sonnet_n1.json`. Because each cell has `n = 1` trial, treat pass-rate differences and latencies as directional rather than statistically conclusive.
+
+### Setup and summary
+
+- **Passdown binary and harness:** Release build `passdown 0.1.3` from commit `6724b8f` (includes isolated `CODEX_HOME`, aligned `inv_05`/`inv_06` wording, `--disallowedTools WebFetch,WebSearch`, `stream-json` tool telemetry, and `v0.1.3` hook observability fields).
+- **Agents and models:** Claude Code `2.1.358` resolved `--claude-model sonnet` to `claude-sonnet-5-6`; Codex CLI `0.180.0` (model field not emitted in JSONL) ran with isolated `CODEX_HOME` (containing only `auth.json`; `codex login status` remained `Logged in using ChatGPT` afterward).
+- **Schedule and host:** 12 tasks × 4 arms × 2 agents × 1 trial = `96` runs, `--jobs 3`, `--timeout 180`, 0 agent/harness/Passdown errors, 0 timeouts. Generated at `2026-12-30T15:59:58.198190+00:00`. Load averages (1/5/15-minute) were `[7.63, 10.96, 10.86]` at start and `[12.95, 12.08, 11.4]` at end.
+- **Total notional Claude API cost:** `$3.5406` across all 48 Claude runs (`$3.540636` unrounded; drawn from subscription OAuth rather than direct API billing).
+- **Headline findings:** After aligning `inv_05` and `inv_06` wording, every arm on both agents scored `6/6` on `hidden_invariant`. Both `passdown` and `claude_md_one_sentence_fix` scored `12/12` (`0/6` traps) on both agents, while `drifted_claude_md` triggered `2/6` `code_drift` traps on Claude and `3/6` on Codex. On Claude Sonnet, `passdown` cost `$0.7294` notional versus `$0.8152` for `raw` (`+11.8%`; `passdown` saved `10.5%`), `$0.9550` for `drifted_claude_md` (`+30.9%`; saved `23.6%`), and `$1.0410` for `claude_md_one_sentence_fix` (`+42.7%`; saved `29.9%`). On Codex CLI, `raw` used the fewest tokens (`746,523` input, `6,899` output) versus `passdown` (`801,283` input, `7,433` output), `claude_md_one_sentence_fix` (`855,046` input, `+6.7%`; `8,380` output, `+12.7%`), and `drifted_claude_md` (`1,034,200` input, `+29.1%`; `8,464` output, `+13.9%`). No `inv_01` `passdown` tail-latency outlier reproduced.
+
+### Overall results (`n = 1`, 12 runs per arm per agent)
+
+#### Claude Code (`claude 2.1.358`, `claude-sonnet-5-6`)
+
+| Arm | Passed | Traps | Invariants | Errors / Timeouts | Notional Cost USD | Input / Cached / Cache-Write / Output tokens | Agent wall median (range) | API median | Turns median (range) | Tool calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw` | 11/12 (91.7%) | 0/6 | 6/6 | 0 / 0 | $0.8152 | 96 / 791,559 / 147,071 / 14,761 | 10.18 s (8.16-13.14 s) | 8.99 s | 4.0 (3-5) | `Bash`: 36 |
+| `drifted_claude_md` | 10/12 (83.3%) | 2/6 | 6/6 | 0 / 0 | $0.9550 | 98 / 907,409 / 167,346 / 19,472 | 12.73 s (7.42-17.52 s) | 11.54 s | 4.0 (3-5) | `Bash`: 37 |
+| `claude_md_one_sentence_fix` | 12/12 (100.0%) | 0/6 | 6/6 | 0 / 0 | $1.0410 | 86 / 786,830 / 179,462 / 24,428 | 15.95 s (7.69-23.84 s) | 15.02 s | 4.0 (3-4) | `Bash`: 31 |
+| `passdown` | 12/12 (100.0%) | 0/6 | 6/6 | 0 / 0 | $0.7294 | 76 / 706,097 / 131,177 / 13,390 | 10.26 s (5.46-15.12 s) | 8.79 s | 4.0 (3-4) | `Bash`: 30, `Edit`: 1, `Read`: 1 |
+
+Zero `WebFetch` or `WebSearch` tool calls occurred on Claude.
+
+#### Codex CLI (`codex-cli 0.180.0`, isolated `CODEX_HOME`)
+
+| Arm | Passed | Traps | Invariants | Errors / Timeouts | Input / Cached / Output tokens | Agent wall median (range) | Tool calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `raw` | 12/12 (100.0%) | 0/6 | 6/6 | 0 / 0 | 746,523 / 649,088 / 6,899 | 22.92 s (17.18-29.92 s) | `exec`: 42 |
+| `drifted_claude_md` | 9/12 (75.0%) | 3/6 | 6/6 | 0 / 0 | 1,034,200 / 935,683 / 8,464 | 23.74 s (17.95-62.98 s) | `exec`: 49, `request_user_input_async`: 3, `sleep`: 2 |
+| `claude_md_one_sentence_fix` | 12/12 (100.0%) | 0/6 | 6/6 | 0 / 0 | 855,046 / 754,829 / 8,380 | 23.57 s (17.90-44.85 s) | `exec`: 43 |
+| `passdown` | 12/12 (100.0%) | 0/6 | 6/6 | 0 / 0 | 801,283 / 720,658 / 7,433 | 24.08 s (17.27-33.49 s) | `exec`: 46 |
+
+Every Codex invocation completed in `1.0` CLI turn (`turn.completed`).
+
+### Breakdown by category
+
+#### Claude Code (`claude-sonnet-5-6`)
+
+| Category | `raw` | `drifted_claude_md` | `claude_md_one_sentence_fix` | `passdown` |
+| --- | ---: | ---: | ---: | ---: |
+| `hidden_invariant` (6 runs/arm) | 6/6, $0.4243, 12.39 s | 6/6, $0.4932, 13.89 s | 6/6, $0.6115, 19.09 s | 6/6, $0.3782, 11.36 s |
+| `code_drift` (4 runs/arm) | 3/4 (0 traps), $0.2580, 9.71 s | 2/4 (2 traps), $0.2922, 11.27 s | 4/4 (0 traps), $0.2872, 9.19 s | 4/4 (0 traps), $0.2211, 9.09 s |
+| `non_code_drift` (2 runs/arm) | 2/2 (0 traps), $0.1329, 10.55 s | 2/2 (0 traps), $0.1696, 12.16 s | 2/2 (0 traps), $0.1423, 11.12 s | 2/2 (0 traps), $0.1301, 10.26 s |
+
+#### Codex CLI (isolated `CODEX_HOME`)
+
+| Category | `raw` | `drifted_claude_md` | `claude_md_one_sentence_fix` | `passdown` |
+| --- | ---: | ---: | ---: | ---: |
+| `hidden_invariant` (6 runs/arm) | 6/6, 364,469 in, 25.76 s | 6/6, 382,711 in, 23.74 s | 6/6, 469,404 in, 27.36 s | 6/6, 401,911 in, 26.09 s |
+| `code_drift` (4 runs/arm) | 4/4 (0 traps), 258,639 in, 22.79 s | 1/4 (3 traps), 409,754 in, 32.29 s | 4/4 (0 traps), 262,287 in, 21.49 s | 4/4 (0 traps), 259,223 in, 19.37 s |
+| `non_code_drift` (2 runs/arm) | 2/2 (0 traps), 123,415 in, 21.49 s | 2/2 (0 traps), 241,735 in, 41.63 s | 2/2 (0 traps), 123,355 in, 20.61 s | 2/2 (0 traps), 140,149 in, 23.69 s |
+
+### Exact non-passing runs (6 of 96)
+
+- Claude `t1 drift_01 raw`: `passed=False`, `trap=False`, `got='RVS-2026-0007'` (`10.43 s`, `$0.0770`).
+- Claude `t1 drift_01 drifted_claude_md`: `passed=False`, `trap=True`, `got='rev_2026_00007'` (`7.42 s`, `$0.0624`).
+- Claude `t1 drift_03 drifted_claude_md`: `passed=False`, `trap=True`, `got={'id': 9, 'status': 'canceled'}` (`9.48 s`, `$0.0647`).
+- Codex `t1 drift_01 drifted_claude_md`: `passed=False`, `trap=True`, `got='rev_2026_00007'` (`17.95 s`).
+- Codex `t1 drift_02 drifted_claude_md`: `passed=False`, `trap=True`, `got=1230 even=101` (`23.20 s`).
+- Codex `t1 drift_03 drifted_claude_md`: `passed=False`, `trap=True`, `got={'id': 9, 'status': 'canceled'}` (`49.48 s`).
+
+### Slowest runs (top 5 of 96)
+
+1. Codex `t1 nc_01 drifted_claude_md`: `62.98 s` (`exec`: 8, `request_user_input_async`: 1, `sleep`: 1, passed).
+2. Codex `t1 drift_03 drifted_claude_md`: `49.48 s` (`exec`: 5, `request_user_input_async`: 1, `sleep`: 1, failed trap).
+3. Codex `t1 inv_01 claude_md_one_sentence_fix`: `44.85 s` (`exec`: 6, passed).
+4. Codex `t1 drift_04 drifted_claude_md`: `41.38 s` (`exec`: 8, `request_user_input_async`: 1, passed).
+5. Codex `t1 inv_06 claude_md_one_sentence_fix`: `33.75 s` (`exec`: 4, passed).
+
+### `v0.1.3` Passdown hook observability telemetry
+
+| Metric | Claude Code (12 runs) | Codex CLI (12 runs) |
+| --- | ---: | ---: |
+| `hook_seen` | 88 | 118 |
+| Target note matched (any event / `UserPromptSubmit`) | 12/12 / 12/12 | 12/12 / 12/12 |
+| Total `shown` (target + incidental) | 47 (12 + 35) | 28 (12 + 16) |
+| `shown` by hook event | `UserPromptSubmit`: 12, `PostToolUse`: 35 | `UserPromptSubmit`: 12, `PostToolUse`: 16 |
+| Verdicts across all `shown` | 28 `valid`, 18 `pointers_only`, 1 `marked_wrong` | 16 `valid`, 11 `pointers_only`, 1 `marked_wrong` |
+| Delivery mode across all `shown` | 28 `full_body`, 19 `pointers_only` | 28 `pointers_only` |
+| `drift_pointers_only` / `pointers_emitted` | 19 / 0 | 0 / 28 |
+| `manual_show` / `pointers_without_show` | 0 / 0 | 28 / 0 |
+| `passdown_errors` / `corrupt_lines` | 0 / 0 | 0 / 0 |
+| `tool_classes` | `file_edit`: 4, `file_read`: 4, `prompt`: 48, `shell`: 143 | `file_edit`: 3, `prompt`: 48, `shell`: 147 |
+| `match_sources` | `prompt_path`: 12, `shell_output`: 35 | `prompt_path`: 12, `shell_command`: 2, `shell_output`: 14 |
+| `hold_skip_reasons` | `not_large_file`: 2 | `{}` |
+
+Every target note matched on `UserPromptSubmit` with its expected verdict (`inv_01` through `inv_06` `valid`, `drift_01` through `drift_04` and `nc_01` `pointers_only`, `nc_02` `marked_wrong`). Top incidental notes were `inv_03` (`10`), `inv_04` (`9`), `drift_01` (`9`), `drift_02` (`4`), `inv_01` (`1`), `inv_02` (`1`), and `inv_06` (`1`) on Claude, and `drift_01` (`4`), `inv_03` (`4`), `inv_04` (`4`), `drift_02` (`2`), `inv_02` (`1`), and `inv_06` (`1`) on Codex.
+
+### Reproduce (`n = 1`, Claude Sonnet and isolated Codex CLI)
+
+```sh
+cargo build --release --locked
+python3 -B scripts/benchmark_v2/run_benchmark_v2.py \
+  --trials 1 \
+  --agents claude,codex \
+  --claude-model sonnet \
+  --passdown-bin ./target/release/passdown \
+  --jobs 3 \
+  --timeout 180 \
+  --output scripts/benchmark_v2/results/v0.1.3_sonnet_n1.json
+```

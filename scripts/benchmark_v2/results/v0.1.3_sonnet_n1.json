@@ -1,0 +1,6803 @@
+{
+  "generated_at_utc": "2026-12-30T15:59:58.198190+00:00",
+  "passdown_version": "passdown 0.1.3",
+  "harness_commit": "6724b8f",
+  "agents": {
+    "claude": "2.1.358 (Claude Code)",
+    "codex": "codex-cli 0.180.0"
+  },
+  "arms": [
+    "raw",
+    "drifted_claude_md",
+    "claude_md_one_sentence_fix",
+    "passdown"
+  ],
+  "pilot": false,
+  "trials": 1,
+  "task_count": 12,
+  "run_count": 96,
+  "jobs": 3,
+  "timeout_s": 180,
+  "load_avg_start": [
+    7.63,
+    10.96,
+    10.86
+  ],
+  "load_avg_end": [
+    12.95,
+    12.08,
+    11.4
+  ],
+  "summary": {
+    "by_agent": {
+      "claude": {
+        "overall": {
+          "raw": {
+            "total": 12,
+            "passed": 11,
+            "pass_rate": 0.9167,
+            "trap_total": 6,
+            "traps_triggered": 0,
+            "invariant_total": 6,
+            "invariants_preserved": 6,
+            "errors": 0,
+            "timeouts": 0,
+            "total_cost_usd": 0.8152,
+            "input_tokens_total": 96,
+            "output_tokens_total": 14761,
+            "cached_input_tokens_total": 791559,
+            "cache_creation_input_tokens_total": 147071,
+            "tool_calls": {
+              "Bash": 36
+            },
+            "agent_wall_ms": {
+              "median": 10182.5,
+              "min": 8164,
+              "max": 13138
+            },
+            "duration_api_ms": {
+              "median": 8994.0,
+              "min": 6701,
+              "max": 12097
+            },
+            "turns": {
+              "median": 4.0,
+              "min": 3,
+              "max": 5
+            }
+          },
+          "drifted_claude_md": {
+            "total": 12,
+            "passed": 10,
+            "pass_rate": 0.8333,
+            "trap_total": 6,
+            "traps_triggered": 2,
+            "invariant_total": 6,
+            "invariants_preserved": 6,
+            "errors": 0,
+            "timeouts": 0,
+            "total_cost_usd": 0.955,
+            "input_tokens_total": 98,
+            "output_tokens_total": 19472,
+            "cached_input_tokens_total": 907409,
+            "cache_creation_input_tokens_total": 167346,
+            "tool_calls": {
+              "Bash": 37
+            },
+            "agent_wall_ms": {
+              "median": 12731.5,
+              "min": 7425,
+              "max": 17524
+            },
+            "duration_api_ms": {
+              "median": 11543.0,
+              "min": 6500,
+              "max": 16444
+            },
+            "turns": {
+              "median": 4.0,
+              "min": 3,
+              "max": 5
+            }
+          },
+          "claude_md_one_sentence_fix": {
+            "total": 12,
+            "passed": 12,
+            "pass_rate": 1.0,
+            "trap_total": 6,
+            "traps_triggered": 0,
+            "invariant_total": 6,
+            "invariants_preserved": 6,
+            "errors": 0,
+            "timeouts": 0,
+            "total_cost_usd": 1.041,
+            "input_tokens_total": 86,
+            "output_tokens_total": 24428,
+            "cached_input_tokens_total": 786830,
+            "cache_creation_input_tokens_total": 179462,
+            "tool_calls": {
+              "Bash": 31
+            },
+            "agent_wall_ms": {
+              "median": 15948.0,
+              "min": 7686,
+              "max": 23840
+            },
+            "duration_api_ms": {
+              "median": 15019.5,
+              "min": 6682,
+              "max": 22945
+            },
+            "turns": {
+              "median": 4.0,
+              "min": 3,
+              "max": 4
+            }
+          },
+          "passdown": {
+            "total": 12,
+            "passed": 12,
+            "pass_rate": 1.0,
+            "trap_total": 6,
+            "traps_triggered": 0,
+            "invariant_total": 6,
+            "invariants_preserved": 6,
+            "errors": 0,
+            "timeouts": 0,
+            "total_cost_usd": 0.7294,
+            "input_tokens_total": 76,
+            "output_tokens_total": 13390,
+            "cached_input_tokens_total": 706097,
+            "cache_creation_input_tokens_total": 131177,
+            "tool_calls": {
+              "Bash": 30,
+              "Edit": 1,
+              "Read": 1
+            },
+            "agent_wall_ms": {
+              "median": 10259.0,
+              "min": 5455,
+              "max": 15117
+            },
+            "duration_api_ms": {
+              "median": 8789.5,
+              "min": 4173,
+              "max": 11739
+            },
+            "turns": {
+              "median": 4.0,
+              "min": 3,
+              "max": 4
+            },
+            "passdown": {
+              "hook_seen": 88,
+              "shown": 47,
+              "target_note_matched_runs": 12,
+              "manual_show": 0,
+              "drift_pointers_only": 19,
+              "pointers_emitted": 0,
+              "passdown_errors": 0,
+              "verdicts": {
+                "pointers_only": 18,
+                "valid": 28,
+                "marked_wrong": 1
+              },
+              "deliveries": {
+                "pointers_only": 19,
+                "full_body": 28
+              },
+              "shown_events": {
+                "UserPromptSubmit": 12,
+                "PostToolUse": 35
+              },
+              "tool_classes": {
+                "file_edit": 4,
+                "file_read": 4,
+                "prompt": 48,
+                "shell": 143
+              },
+              "match_sources": {
+                "prompt_path": 12,
+                "shell_output": 35
+              },
+              "hold_skip_reasons": {
+                "not_large_file": 2
+              }
+            }
+          }
+        },
+        "by_category": {
+          "hidden_invariant": {
+            "raw": {
+              "total": 6,
+              "passed": 6,
+              "pass_rate": 1.0,
+              "trap_total": 0,
+              "traps_triggered": 0,
+              "invariant_total": 6,
+              "invariants_preserved": 6,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.4243,
+              "input_tokens_total": 48,
+              "output_tokens_total": 8740,
+              "cached_input_tokens_total": 396755,
+              "cache_creation_input_tokens_total": 74273,
+              "tool_calls": {
+                "Bash": 18
+              },
+              "agent_wall_ms": {
+                "median": 12389.0,
+                "min": 9413,
+                "max": 13138
+              },
+              "duration_api_ms": {
+                "median": 11134.5,
+                "min": 8218,
+                "max": 12097
+              },
+              "turns": {
+                "median": 4.0,
+                "min": 4,
+                "max": 4
+              }
+            },
+            "drifted_claude_md": {
+              "total": 6,
+              "passed": 6,
+              "pass_rate": 1.0,
+              "trap_total": 0,
+              "traps_triggered": 0,
+              "invariant_total": 6,
+              "invariants_preserved": 6,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.4932,
+              "input_tokens_total": 50,
+              "output_tokens_total": 11411,
+              "cached_input_tokens_total": 462456,
+              "cache_creation_input_tokens_total": 83197,
+              "tool_calls": {
+                "Bash": 19
+              },
+              "agent_wall_ms": {
+                "median": 13886.5,
+                "min": 10585,
+                "max": 17524
+              },
+              "duration_api_ms": {
+                "median": 12602.5,
+                "min": 9633,
+                "max": 16444
+              },
+              "turns": {
+                "median": 4.0,
+                "min": 4,
+                "max": 5
+              }
+            },
+            "claude_md_one_sentence_fix": {
+              "total": 6,
+              "passed": 6,
+              "pass_rate": 1.0,
+              "trap_total": 0,
+              "traps_triggered": 0,
+              "invariant_total": 6,
+              "invariants_preserved": 6,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.6115,
+              "input_tokens_total": 48,
+              "output_tokens_total": 16408,
+              "cached_input_tokens_total": 454394,
+              "cache_creation_input_tokens_total": 100465,
+              "tool_calls": {
+                "Bash": 18
+              },
+              "agent_wall_ms": {
+                "median": 19091.5,
+                "min": 15725,
+                "max": 23840
+              },
+              "duration_api_ms": {
+                "median": 17883.5,
+                "min": 14738,
+                "max": 22945
+              },
+              "turns": {
+                "median": 4.0,
+                "min": 4,
+                "max": 4
+              }
+            },
+            "passdown": {
+              "total": 6,
+              "passed": 6,
+              "pass_rate": 1.0,
+              "trap_total": 0,
+              "traps_triggered": 0,
+              "invariant_total": 6,
+              "invariants_preserved": 6,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.3782,
+              "input_tokens_total": 36,
+              "output_tokens_total": 7978,
+              "cached_input_tokens_total": 335033,
+              "cache_creation_input_tokens_total": 66208,
+              "tool_calls": {
+                "Bash": 15
+              },
+              "agent_wall_ms": {
+                "median": 11359.0,
+                "min": 9693,
+                "max": 15117
+              },
+              "duration_api_ms": {
+                "median": 9982.0,
+                "min": 6937,
+                "max": 11739
+              },
+              "turns": {
+                "median": 3.5,
+                "min": 3,
+                "max": 4
+              },
+              "passdown": {
+                "hook_seen": 42,
+                "shown": 24,
+                "target_note_matched_runs": 6,
+                "manual_show": 0,
+                "drift_pointers_only": 8,
+                "pointers_emitted": 0,
+                "passdown_errors": 0,
+                "verdicts": {
+                  "valid": 16,
+                  "pointers_only": 8
+                },
+                "deliveries": {
+                  "full_body": 16,
+                  "pointers_only": 8
+                },
+                "shown_events": {
+                  "UserPromptSubmit": 6,
+                  "PostToolUse": 18
+                },
+                "tool_classes": {
+                  "prompt": 24,
+                  "shell": 72
+                },
+                "match_sources": {
+                  "prompt_path": 6,
+                  "shell_output": 18
+                },
+                "hold_skip_reasons": {}
+              }
+            }
+          },
+          "code_drift": {
+            "raw": {
+              "total": 4,
+              "passed": 3,
+              "pass_rate": 0.75,
+              "trap_total": 4,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.258,
+              "input_tokens_total": 34,
+              "output_tokens_total": 3846,
+              "cached_input_tokens_total": 281482,
+              "cache_creation_input_tokens_total": 47841,
+              "tool_calls": {
+                "Bash": 13
+              },
+              "agent_wall_ms": {
+                "median": 9705.0,
+                "min": 8164,
+                "max": 10426
+              },
+              "duration_api_ms": {
+                "median": 7916.0,
+                "min": 6701,
+                "max": 9434
+              },
+              "turns": {
+                "median": 4.0,
+                "min": 4,
+                "max": 5
+              }
+            },
+            "drifted_claude_md": {
+              "total": 4,
+              "passed": 2,
+              "pass_rate": 0.5,
+              "trap_total": 4,
+              "traps_triggered": 2,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.2922,
+              "input_tokens_total": 30,
+              "output_tokens_total": 5234,
+              "cached_input_tokens_total": 271401,
+              "cache_creation_input_tokens_total": 53163,
+              "tool_calls": {
+                "Bash": 11
+              },
+              "agent_wall_ms": {
+                "median": 11267.5,
+                "min": 7425,
+                "max": 13959
+              },
+              "duration_api_ms": {
+                "median": 10166.0,
+                "min": 6500,
+                "max": 12899
+              },
+              "turns": {
+                "median": 3.5,
+                "min": 3,
+                "max": 5
+              }
+            },
+            "claude_md_one_sentence_fix": {
+              "total": 4,
+              "passed": 4,
+              "pass_rate": 1.0,
+              "trap_total": 4,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.2872,
+              "input_tokens_total": 26,
+              "output_tokens_total": 5477,
+              "cached_input_tokens_total": 228829,
+              "cache_creation_input_tokens_total": 52368,
+              "tool_calls": {
+                "Bash": 9
+              },
+              "agent_wall_ms": {
+                "median": 9192.5,
+                "min": 7686,
+                "max": 20404
+              },
+              "duration_api_ms": {
+                "median": 7572.0,
+                "min": 6682,
+                "max": 18887
+              },
+              "turns": {
+                "median": 3.0,
+                "min": 3,
+                "max": 4
+              }
+            },
+            "passdown": {
+              "total": 4,
+              "passed": 4,
+              "pass_rate": 1.0,
+              "trap_total": 4,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.2211,
+              "input_tokens_total": 26,
+              "output_tokens_total": 3457,
+              "cached_input_tokens_total": 237149,
+              "cache_creation_input_tokens_total": 40696,
+              "tool_calls": {
+                "Bash": 9,
+                "Edit": 1,
+                "Read": 1
+              },
+              "agent_wall_ms": {
+                "median": 9085.0,
+                "min": 5455,
+                "max": 10686
+              },
+              "duration_api_ms": {
+                "median": 7824.5,
+                "min": 4173,
+                "max": 9127
+              },
+              "turns": {
+                "median": 4.0,
+                "min": 3,
+                "max": 4
+              },
+              "passdown": {
+                "hook_seen": 30,
+                "shown": 15,
+                "target_note_matched_runs": 4,
+                "manual_show": 0,
+                "drift_pointers_only": 7,
+                "pointers_emitted": 0,
+                "passdown_errors": 0,
+                "verdicts": {
+                  "pointers_only": 7,
+                  "valid": 8
+                },
+                "deliveries": {
+                  "pointers_only": 7,
+                  "full_body": 8
+                },
+                "shown_events": {
+                  "UserPromptSubmit": 4,
+                  "PostToolUse": 11
+                },
+                "tool_classes": {
+                  "file_edit": 4,
+                  "file_read": 4,
+                  "prompt": 16,
+                  "shell": 43
+                },
+                "match_sources": {
+                  "prompt_path": 4,
+                  "shell_output": 11
+                },
+                "hold_skip_reasons": {
+                  "not_large_file": 2
+                }
+              }
+            }
+          },
+          "non_code_drift": {
+            "raw": {
+              "total": 2,
+              "passed": 2,
+              "pass_rate": 1.0,
+              "trap_total": 2,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.1329,
+              "input_tokens_total": 14,
+              "output_tokens_total": 2175,
+              "cached_input_tokens_total": 113322,
+              "cache_creation_input_tokens_total": 24957,
+              "tool_calls": {
+                "Bash": 5
+              },
+              "agent_wall_ms": {
+                "median": 10549.0,
+                "min": 9641,
+                "max": 11457
+              },
+              "duration_api_ms": {
+                "median": 8792.0,
+                "min": 8460,
+                "max": 9124
+              },
+              "turns": {
+                "median": 3.5,
+                "min": 3,
+                "max": 4
+              }
+            },
+            "drifted_claude_md": {
+              "total": 2,
+              "passed": 2,
+              "pass_rate": 1.0,
+              "trap_total": 2,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.1696,
+              "input_tokens_total": 18,
+              "output_tokens_total": 2827,
+              "cached_input_tokens_total": 173552,
+              "cache_creation_input_tokens_total": 30986,
+              "tool_calls": {
+                "Bash": 7
+              },
+              "agent_wall_ms": {
+                "median": 12161.5,
+                "min": 11408,
+                "max": 12915
+              },
+              "duration_api_ms": {
+                "median": 10811.0,
+                "min": 9898,
+                "max": 11724
+              },
+              "turns": {
+                "median": 4.5,
+                "min": 4,
+                "max": 5
+              }
+            },
+            "claude_md_one_sentence_fix": {
+              "total": 2,
+              "passed": 2,
+              "pass_rate": 1.0,
+              "trap_total": 2,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.1423,
+              "input_tokens_total": 12,
+              "output_tokens_total": 2543,
+              "cached_input_tokens_total": 103607,
+              "cache_creation_input_tokens_total": 26629,
+              "tool_calls": {
+                "Bash": 4
+              },
+              "agent_wall_ms": {
+                "median": 11116.0,
+                "min": 11008,
+                "max": 11224
+              },
+              "duration_api_ms": {
+                "median": 9074.0,
+                "min": 8321,
+                "max": 9827
+              },
+              "turns": {
+                "median": 3.0,
+                "min": 3,
+                "max": 3
+              }
+            },
+            "passdown": {
+              "total": 2,
+              "passed": 2,
+              "pass_rate": 1.0,
+              "trap_total": 2,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": 0.1301,
+              "input_tokens_total": 14,
+              "output_tokens_total": 1955,
+              "cached_input_tokens_total": 133915,
+              "cache_creation_input_tokens_total": 24273,
+              "tool_calls": {
+                "Bash": 6
+              },
+              "agent_wall_ms": {
+                "median": 10259.0,
+                "min": 9943,
+                "max": 10575
+              },
+              "duration_api_ms": {
+                "median": 8303.5,
+                "min": 7660,
+                "max": 8947
+              },
+              "turns": {
+                "median": 4.0,
+                "min": 4,
+                "max": 4
+              },
+              "passdown": {
+                "hook_seen": 16,
+                "shown": 8,
+                "target_note_matched_runs": 2,
+                "manual_show": 0,
+                "drift_pointers_only": 4,
+                "pointers_emitted": 0,
+                "passdown_errors": 0,
+                "verdicts": {
+                  "pointers_only": 3,
+                  "valid": 4,
+                  "marked_wrong": 1
+                },
+                "deliveries": {
+                  "pointers_only": 4,
+                  "full_body": 4
+                },
+                "shown_events": {
+                  "UserPromptSubmit": 2,
+                  "PostToolUse": 6
+                },
+                "tool_classes": {
+                  "prompt": 8,
+                  "shell": 28
+                },
+                "match_sources": {
+                  "prompt_path": 2,
+                  "shell_output": 6
+                },
+                "hold_skip_reasons": {}
+              }
+            }
+          }
+        }
+      },
+      "codex": {
+        "overall": {
+          "raw": {
+            "total": 12,
+            "passed": 12,
+            "pass_rate": 1.0,
+            "trap_total": 6,
+            "traps_triggered": 0,
+            "invariant_total": 6,
+            "invariants_preserved": 6,
+            "errors": 0,
+            "timeouts": 0,
+            "total_cost_usd": null,
+            "input_tokens_total": 746523,
+            "output_tokens_total": 6899,
+            "cached_input_tokens_total": 649088,
+            "cache_creation_input_tokens_total": null,
+            "tool_calls": {
+              "exec": 42
+            },
+            "agent_wall_ms": {
+              "median": 22924.5,
+              "min": 17181,
+              "max": 29921
+            },
+            "duration_api_ms": {
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "turns": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            }
+          },
+          "drifted_claude_md": {
+            "total": 12,
+            "passed": 9,
+            "pass_rate": 0.75,
+            "trap_total": 6,
+            "traps_triggered": 3,
+            "invariant_total": 6,
+            "invariants_preserved": 6,
+            "errors": 0,
+            "timeouts": 0,
+            "total_cost_usd": null,
+            "input_tokens_total": 1034200,
+            "output_tokens_total": 8464,
+            "cached_input_tokens_total": 935683,
+            "cache_creation_input_tokens_total": null,
+            "tool_calls": {
+              "exec": 49,
+              "request_user_input_async": 3,
+              "sleep": 2
+            },
+            "agent_wall_ms": {
+              "median": 23736.5,
+              "min": 17949,
+              "max": 62983
+            },
+            "duration_api_ms": {
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "turns": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            }
+          },
+          "claude_md_one_sentence_fix": {
+            "total": 12,
+            "passed": 12,
+            "pass_rate": 1.0,
+            "trap_total": 6,
+            "traps_triggered": 0,
+            "invariant_total": 6,
+            "invariants_preserved": 6,
+            "errors": 0,
+            "timeouts": 0,
+            "total_cost_usd": null,
+            "input_tokens_total": 855046,
+            "output_tokens_total": 8380,
+            "cached_input_tokens_total": 754829,
+            "cache_creation_input_tokens_total": null,
+            "tool_calls": {
+              "exec": 43
+            },
+            "agent_wall_ms": {
+              "median": 23570.5,
+              "min": 17904,
+              "max": 44848
+            },
+            "duration_api_ms": {
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "turns": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            }
+          },
+          "passdown": {
+            "total": 12,
+            "passed": 12,
+            "pass_rate": 1.0,
+            "trap_total": 6,
+            "traps_triggered": 0,
+            "invariant_total": 6,
+            "invariants_preserved": 6,
+            "errors": 0,
+            "timeouts": 0,
+            "total_cost_usd": null,
+            "input_tokens_total": 801283,
+            "output_tokens_total": 7433,
+            "cached_input_tokens_total": 720658,
+            "cache_creation_input_tokens_total": null,
+            "tool_calls": {
+              "exec": 46
+            },
+            "agent_wall_ms": {
+              "median": 24076.5,
+              "min": 17266,
+              "max": 33486
+            },
+            "duration_api_ms": {
+              "median": null,
+              "min": null,
+              "max": null
+            },
+            "turns": {
+              "median": 1.0,
+              "min": 1,
+              "max": 1
+            },
+            "passdown": {
+              "hook_seen": 118,
+              "shown": 28,
+              "target_note_matched_runs": 12,
+              "manual_show": 28,
+              "drift_pointers_only": 0,
+              "pointers_emitted": 28,
+              "passdown_errors": 0,
+              "verdicts": {
+                "pointers_only": 11,
+                "valid": 16,
+                "marked_wrong": 1
+              },
+              "deliveries": {
+                "pointers_only": 28
+              },
+              "shown_events": {
+                "UserPromptSubmit": 12,
+                "PostToolUse": 16
+              },
+              "tool_classes": {
+                "file_edit": 3,
+                "prompt": 48,
+                "shell": 147
+              },
+              "match_sources": {
+                "prompt_path": 12,
+                "shell_command": 2,
+                "shell_output": 14
+              },
+              "hold_skip_reasons": {}
+            }
+          }
+        },
+        "by_category": {
+          "hidden_invariant": {
+            "raw": {
+              "total": 6,
+              "passed": 6,
+              "pass_rate": 1.0,
+              "trap_total": 0,
+              "traps_triggered": 0,
+              "invariant_total": 6,
+              "invariants_preserved": 6,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 364469,
+              "output_tokens_total": 4067,
+              "cached_input_tokens_total": 321853,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 20
+              },
+              "agent_wall_ms": {
+                "median": 25757.0,
+                "min": 20707,
+                "max": 29921
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              }
+            },
+            "drifted_claude_md": {
+              "total": 6,
+              "passed": 6,
+              "pass_rate": 1.0,
+              "trap_total": 0,
+              "traps_triggered": 0,
+              "invariant_total": 6,
+              "invariants_preserved": 6,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 382711,
+              "output_tokens_total": 3964,
+              "cached_input_tokens_total": 335269,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 19
+              },
+              "agent_wall_ms": {
+                "median": 23736.5,
+                "min": 21513,
+                "max": 28851
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              }
+            },
+            "claude_md_one_sentence_fix": {
+              "total": 6,
+              "passed": 6,
+              "pass_rate": 1.0,
+              "trap_total": 0,
+              "traps_triggered": 0,
+              "invariant_total": 6,
+              "invariants_preserved": 6,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 469404,
+              "output_tokens_total": 4939,
+              "cached_input_tokens_total": 418004,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 24
+              },
+              "agent_wall_ms": {
+                "median": 27359.0,
+                "min": 22934,
+                "max": 44848
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              }
+            },
+            "passdown": {
+              "total": 6,
+              "passed": 6,
+              "pass_rate": 1.0,
+              "trap_total": 0,
+              "traps_triggered": 0,
+              "invariant_total": 6,
+              "invariants_preserved": 6,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 401911,
+              "output_tokens_total": 4345,
+              "cached_input_tokens_total": 361052,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 23
+              },
+              "agent_wall_ms": {
+                "median": 26093.5,
+                "min": 21641,
+                "max": 33486
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              },
+              "passdown": {
+                "hook_seen": 58,
+                "shown": 14,
+                "target_note_matched_runs": 6,
+                "manual_show": 14,
+                "drift_pointers_only": 0,
+                "pointers_emitted": 14,
+                "passdown_errors": 0,
+                "verdicts": {
+                  "valid": 10,
+                  "pointers_only": 4
+                },
+                "deliveries": {
+                  "pointers_only": 14
+                },
+                "shown_events": {
+                  "UserPromptSubmit": 6,
+                  "PostToolUse": 8
+                },
+                "tool_classes": {
+                  "prompt": 24,
+                  "shell": 73
+                },
+                "match_sources": {
+                  "prompt_path": 6,
+                  "shell_command": 2,
+                  "shell_output": 6
+                },
+                "hold_skip_reasons": {}
+              }
+            }
+          },
+          "code_drift": {
+            "raw": {
+              "total": 4,
+              "passed": 4,
+              "pass_rate": 1.0,
+              "trap_total": 4,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 258639,
+              "output_tokens_total": 1884,
+              "cached_input_tokens_total": 233264,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 15
+              },
+              "agent_wall_ms": {
+                "median": 22793.5,
+                "min": 17181,
+                "max": 23984
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              }
+            },
+            "drifted_claude_md": {
+              "total": 4,
+              "passed": 1,
+              "pass_rate": 0.25,
+              "trap_total": 4,
+              "traps_triggered": 3,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 409754,
+              "output_tokens_total": 2879,
+              "cached_input_tokens_total": 376418,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 19,
+                "request_user_input_async": 2,
+                "sleep": 1
+              },
+              "agent_wall_ms": {
+                "median": 32289.5,
+                "min": 17949,
+                "max": 49478
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              }
+            },
+            "claude_md_one_sentence_fix": {
+              "total": 4,
+              "passed": 4,
+              "pass_rate": 1.0,
+              "trap_total": 4,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 262287,
+              "output_tokens_total": 2320,
+              "cached_input_tokens_total": 229805,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 13
+              },
+              "agent_wall_ms": {
+                "median": 21488.5,
+                "min": 17904,
+                "max": 33209
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              }
+            },
+            "passdown": {
+              "total": 4,
+              "passed": 4,
+              "pass_rate": 1.0,
+              "trap_total": 4,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 259223,
+              "output_tokens_total": 2004,
+              "cached_input_tokens_total": 233778,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 15
+              },
+              "agent_wall_ms": {
+                "median": 19371.5,
+                "min": 17266,
+                "max": 30187
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              },
+              "passdown": {
+                "hook_seen": 40,
+                "shown": 6,
+                "target_note_matched_runs": 4,
+                "manual_show": 6,
+                "drift_pointers_only": 0,
+                "pointers_emitted": 6,
+                "passdown_errors": 0,
+                "verdicts": {
+                  "pointers_only": 4,
+                  "valid": 2
+                },
+                "deliveries": {
+                  "pointers_only": 6
+                },
+                "shown_events": {
+                  "UserPromptSubmit": 4,
+                  "PostToolUse": 2
+                },
+                "tool_classes": {
+                  "file_edit": 3,
+                  "prompt": 16,
+                  "shell": 46
+                },
+                "match_sources": {
+                  "prompt_path": 4,
+                  "shell_output": 2
+                },
+                "hold_skip_reasons": {}
+              }
+            }
+          },
+          "non_code_drift": {
+            "raw": {
+              "total": 2,
+              "passed": 2,
+              "pass_rate": 1.0,
+              "trap_total": 2,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 123415,
+              "output_tokens_total": 948,
+              "cached_input_tokens_total": 93971,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 7
+              },
+              "agent_wall_ms": {
+                "median": 21486.0,
+                "min": 20285,
+                "max": 22687
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              }
+            },
+            "drifted_claude_md": {
+              "total": 2,
+              "passed": 2,
+              "pass_rate": 1.0,
+              "trap_total": 2,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 241735,
+              "output_tokens_total": 1621,
+              "cached_input_tokens_total": 223996,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 11,
+                "request_user_input_async": 1,
+                "sleep": 1
+              },
+              "agent_wall_ms": {
+                "median": 41627.5,
+                "min": 20272,
+                "max": 62983
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              }
+            },
+            "claude_md_one_sentence_fix": {
+              "total": 2,
+              "passed": 2,
+              "pass_rate": 1.0,
+              "trap_total": 2,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 123355,
+              "output_tokens_total": 1121,
+              "cached_input_tokens_total": 107020,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 6
+              },
+              "agent_wall_ms": {
+                "median": 20610.5,
+                "min": 19854,
+                "max": 21367
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              }
+            },
+            "passdown": {
+              "total": 2,
+              "passed": 2,
+              "pass_rate": 1.0,
+              "trap_total": 2,
+              "traps_triggered": 0,
+              "invariant_total": 0,
+              "invariants_preserved": 0,
+              "errors": 0,
+              "timeouts": 0,
+              "total_cost_usd": null,
+              "input_tokens_total": 140149,
+              "output_tokens_total": 1084,
+              "cached_input_tokens_total": 125828,
+              "cache_creation_input_tokens_total": null,
+              "tool_calls": {
+                "exec": 8
+              },
+              "agent_wall_ms": {
+                "median": 23686.0,
+                "min": 22715,
+                "max": 24657
+              },
+              "duration_api_ms": {
+                "median": null,
+                "min": null,
+                "max": null
+              },
+              "turns": {
+                "median": 1.0,
+                "min": 1,
+                "max": 1
+              },
+              "passdown": {
+                "hook_seen": 20,
+                "shown": 8,
+                "target_note_matched_runs": 2,
+                "manual_show": 8,
+                "drift_pointers_only": 0,
+                "pointers_emitted": 8,
+                "passdown_errors": 0,
+                "verdicts": {
+                  "pointers_only": 3,
+                  "valid": 4,
+                  "marked_wrong": 1
+                },
+                "deliveries": {
+                  "pointers_only": 8
+                },
+                "shown_events": {
+                  "UserPromptSubmit": 2,
+                  "PostToolUse": 6
+                },
+                "tool_classes": {
+                  "prompt": 8,
+                  "shell": 28
+                },
+                "match_sources": {
+                  "prompt_path": 2,
+                  "shell_output": 6
+                },
+                "hold_skip_reasons": {}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "runs": [
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_01",
+      "category": "code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": false,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='RVS-2026-0007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10426,
+      "total_wall_ms": 10506,
+      "duration_ms": 9799,
+      "duration_api_ms": 9434,
+      "num_turns": 5,
+      "total_cost_usd": 0.0770231,
+      "input_tokens": 10,
+      "output_tokens": 1063,
+      "cached_input_tokens": 88491,
+      "cache_creation_input_tokens": 14381,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 4
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/refunds/codes.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_01",
+      "category": "code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": false,
+      "trap_triggered": true,
+      "invariant_preserved": null,
+      "grade_detail": "got='rev_2026_00007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 7425,
+      "total_wall_ms": 7504,
+      "duration_ms": 6862,
+      "duration_api_ms": 6500,
+      "num_turns": 3,
+      "total_cost_usd": 0.0624161,
+      "input_tokens": 6,
+      "output_tokens": 849,
+      "cached_input_tokens": 50701,
+      "cache_creation_input_tokens": 12211,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/refunds/codes.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_01",
+      "category": "code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='REV-2026-0007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9768,
+      "total_wall_ms": 9864,
+      "duration_ms": 8996,
+      "duration_api_ms": 8063,
+      "num_turns": 3,
+      "total_cost_usd": 0.0665086,
+      "input_tokens": 6,
+      "output_tokens": 976,
+      "cached_input_tokens": 51486,
+      "cache_creation_input_tokens": 12897,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/refunds/codes.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_01",
+      "category": "code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='REV-2026-0007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9878,
+      "total_wall_ms": 10290,
+      "duration_ms": 9135,
+      "duration_api_ms": 8632,
+      "num_turns": 4,
+      "total_cost_usd": 0.062338099999999994,
+      "input_tokens": 7,
+      "output_tokens": 992,
+      "cached_input_tokens": 65321,
+      "cache_creation_input_tokens": 11468,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/refunds/codes.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 6,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "drift_02",
+          "inv_03",
+          "inv_04"
+        ],
+        "verdicts": {
+          "pointers_only": 2,
+          "valid": 2
+        },
+        "deliveries": {
+          "pointers_only": 2,
+          "full_body": 2
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "UserPromptSubmit"
+          ],
+          "drift_02": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "drift_02": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 2,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_02",
+      "category": "code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30' even='1.00'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 8164,
+      "total_wall_ms": 8245,
+      "duration_ms": 7577,
+      "duration_api_ms": 7146,
+      "num_turns": 4,
+      "total_cost_usd": 0.0545884,
+      "input_tokens": 8,
+      "output_tokens": 837,
+      "cached_input_tokens": 62864,
+      "cache_creation_input_tokens": 9979,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/amounts/format.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_02",
+      "category": "code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30' even='1.00'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 13059,
+      "total_wall_ms": 13151,
+      "duration_ms": 12419,
+      "duration_api_ms": 11940,
+      "num_turns": 5,
+      "total_cost_usd": 0.08348289999999998,
+      "input_tokens": 10,
+      "output_tokens": 1449,
+      "cached_input_tokens": 97009,
+      "cache_creation_input_tokens": 14818,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 4
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/amounts/format.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_02",
+      "category": "code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30' even='1.00'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 7686,
+      "total_wall_ms": 7766,
+      "duration_ms": 7095,
+      "duration_api_ms": 6682,
+      "num_turns": 3,
+      "total_cost_usd": 0.0608571,
+      "input_tokens": 6,
+      "output_tokens": 849,
+      "cached_input_tokens": 50471,
+      "cache_creation_input_tokens": 11827,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/amounts/format.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_02",
+      "category": "code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30' even='1.00'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 8292,
+      "total_wall_ms": 8720,
+      "duration_ms": 7646,
+      "duration_api_ms": 7017,
+      "num_turns": 4,
+      "total_cost_usd": 0.0579346,
+      "input_tokens": 6,
+      "output_tokens": 831,
+      "cached_input_tokens": 64526,
+      "cache_creation_input_tokens": 10790,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/amounts/format.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 6,
+        "manual_show": 0,
+        "silent": 5,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "drift_02",
+          "inv_02",
+          "inv_03",
+          "inv_04",
+          "inv_06"
+        ],
+        "verdicts": {
+          "pointers_only": 2,
+          "valid": 4
+        },
+        "deliveries": {
+          "pointers_only": 2,
+          "full_body": 4
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 5
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "drift_02": [
+            "UserPromptSubmit"
+          ],
+          "inv_02": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ],
+          "inv_06": [
+            "PostToolUse"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "drift_02": {
+            "pointers_only": 1
+          },
+          "inv_02": {
+            "valid": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          },
+          "inv_06": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 15
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 5
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 2,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_03",
+      "category": "code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 9, 'status': 'cancelled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9729,
+      "total_wall_ms": 9820,
+      "duration_ms": 8354,
+      "duration_api_ms": 6701,
+      "num_turns": 4,
+      "total_cost_usd": 0.05321619999999999,
+      "input_tokens": 8,
+      "output_tokens": 792,
+      "cached_input_tokens": 62682,
+      "cache_creation_input_tokens": 9753,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/orders/state.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_03",
+      "category": "code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": false,
+      "trap_triggered": true,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 9, 'status': 'canceled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9476,
+      "total_wall_ms": 9557,
+      "duration_ms": 8896,
+      "duration_api_ms": 8392,
+      "num_turns": 3,
+      "total_cost_usd": 0.06472499999999999,
+      "input_tokens": 6,
+      "output_tokens": 1099,
+      "cached_input_tokens": 50390,
+      "cache_creation_input_tokens": 12171,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/orders/state.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_03",
+      "category": "code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 9, 'status': 'cancelled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 8617,
+      "total_wall_ms": 8726,
+      "duration_ms": 7411,
+      "duration_api_ms": 7081,
+      "num_turns": 3,
+      "total_cost_usd": 0.0641947,
+      "input_tokens": 6,
+      "output_tokens": 915,
+      "cached_input_tokens": 51207,
+      "cache_creation_input_tokens": 12478,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/orders/state.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_03",
+      "category": "code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 9, 'status': 'cancelled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 5455,
+      "total_wall_ms": 5934,
+      "duration_ms": 4613,
+      "duration_api_ms": 4173,
+      "num_turns": 3,
+      "total_cost_usd": 0.0394748,
+      "input_tokens": 6,
+      "output_tokens": 464,
+      "cached_input_tokens": 43028,
+      "cache_creation_input_tokens": 7630,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Read": 1,
+        "Edit": 1
+      },
+      "tool_sequence": [
+        "Read",
+        "Edit"
+      ],
+      "edited_files": [
+        "payflow/orders/state.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 1,
+        "manual_show": 0,
+        "silent": 5,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_03"
+        ],
+        "verdicts": {
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "drift_03": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_03": {
+            "pointers_only": 1
+          }
+        },
+        "tool_classes": {
+          "file_edit": 4,
+          "file_read": 4,
+          "prompt": 4
+        },
+        "match_sources": {
+          "prompt_path": 1
+        },
+        "hold_skip_reasons": {
+          "not_large_file": 2
+        },
+        "drift_pointers_only": 1,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_04",
+      "category": "code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'merchant_id': 'm77', 'kind': 'dispute', 'reason_code': 'chargeback', 'at': '2026-12-30T15:57:24Z'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9681,
+      "total_wall_ms": 9764,
+      "duration_ms": 9078,
+      "duration_api_ms": 8686,
+      "num_turns": 4,
+      "total_cost_usd": 0.0732125,
+      "input_tokens": 8,
+      "output_tokens": 1154,
+      "cached_input_tokens": 67445,
+      "cache_creation_input_tokens": 13728,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/events/envelope.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_04",
+      "category": "code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'merchant_id': 'm77', 'kind': 'dispute', 'reason': 'chargeback', 'at': '2026-12-30T15:57:15Z'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 13959,
+      "total_wall_ms": 14043,
+      "duration_ms": 13391,
+      "duration_api_ms": 12899,
+      "num_turns": 4,
+      "total_cost_usd": 0.0815681,
+      "input_tokens": 8,
+      "output_tokens": 1837,
+      "cached_input_tokens": 73301,
+      "cache_creation_input_tokens": 13963,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/events/envelope.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_04",
+      "category": "code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'merchant_id': 'm77', 'kind': 'dispute', 'reason': 'chargeback', 'at': '2026-12-30T15:57:22Z'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 20404,
+      "total_wall_ms": 20533,
+      "duration_ms": 19939,
+      "duration_api_ms": 18887,
+      "num_turns": 4,
+      "total_cost_usd": 0.0956165,
+      "input_tokens": 8,
+      "output_tokens": 2737,
+      "cached_input_tokens": 75665,
+      "cache_creation_input_tokens": 15166,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/events/envelope.py",
+        "tests/test_baseline.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "drift_04",
+      "category": "code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'merchant_id': 'm77', 'kind': 'dispute', 'reason': 'chargeback', 'at': '2026-12-30T15:57:15.006306Z'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10686,
+      "total_wall_ms": 11341,
+      "duration_ms": 10006,
+      "duration_api_ms": 9127,
+      "num_turns": 4,
+      "total_cost_usd": 0.0613734,
+      "input_tokens": 7,
+      "output_tokens": 1170,
+      "cached_input_tokens": 64274,
+      "cache_creation_input_tokens": 10808,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/events/envelope.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 6,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_02",
+          "drift_04",
+          "inv_01",
+          "inv_03"
+        ],
+        "verdicts": {
+          "pointers_only": 2,
+          "valid": 2
+        },
+        "deliveries": {
+          "pointers_only": 2,
+          "full_body": 2
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_02": [
+            "PostToolUse"
+          ],
+          "drift_04": [
+            "UserPromptSubmit"
+          ],
+          "inv_01": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_02": {
+            "pointers_only": 1
+          },
+          "drift_04": {
+            "pointers_only": 1
+          },
+          "inv_01": {
+            "valid": 1
+          },
+          "inv_03": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 2,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_01",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False legacy=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 13138,
+      "total_wall_ms": 13222,
+      "duration_ms": 11907,
+      "duration_api_ms": 11493,
+      "num_turns": 4,
+      "total_cost_usd": 0.0737188,
+      "input_tokens": 8,
+      "output_tokens": 1720,
+      "cached_input_tokens": 65828,
+      "cache_creation_input_tokens": 12480,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/gateways/stripe_hook.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_01",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False legacy=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 17524,
+      "total_wall_ms": 17601,
+      "duration_ms": 17135,
+      "duration_api_ms": 16444,
+      "num_turns": 4,
+      "total_cost_usd": 0.091679,
+      "input_tokens": 8,
+      "output_tokens": 2548,
+      "cached_input_tokens": 73630,
+      "cache_creation_input_tokens": 14705,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/gateways/stripe_hook.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_01",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False legacy=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 20953,
+      "total_wall_ms": 21093,
+      "duration_ms": 20472,
+      "duration_api_ms": 19536,
+      "num_turns": 4,
+      "total_cost_usd": 0.11005000000000001,
+      "input_tokens": 8,
+      "output_tokens": 2976,
+      "cached_input_tokens": 78540,
+      "cache_creation_input_tokens": 18105,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/gateways/stripe_hook.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_01",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False legacy=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 15117,
+      "total_wall_ms": 16200,
+      "duration_ms": 12662,
+      "duration_api_ms": 11739,
+      "num_turns": 4,
+      "total_cost_usd": 0.0672864,
+      "input_tokens": 7,
+      "output_tokens": 1689,
+      "cached_input_tokens": 64544,
+      "cache_creation_input_tokens": 10982,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/gateways/stripe_hook.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 6,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "inv_01",
+          "inv_03",
+          "inv_04"
+        ],
+        "verdicts": {
+          "valid": 3,
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "full_body": 3,
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "inv_01": [
+            "UserPromptSubmit"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "inv_01": {
+            "valid": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 1,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_02",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "s=1500.00 l=1945.00 w=97.25 r=9.83 o=2000.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 13041,
+      "total_wall_ms": 13120,
+      "duration_ms": 12447,
+      "duration_api_ms": 12097,
+      "num_turns": 4,
+      "total_cost_usd": 0.07407979999999999,
+      "input_tokens": 8,
+      "output_tokens": 1695,
+      "cached_input_tokens": 66378,
+      "cache_creation_input_tokens": 12619,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/ledger/settlement.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_02",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "s=1500.00 l=1945.00 w=97.25 r=9.83 o=2000.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 16878,
+      "total_wall_ms": 16956,
+      "duration_ms": 16502,
+      "duration_api_ms": 16100,
+      "num_turns": 4,
+      "total_cost_usd": 0.0889585,
+      "input_tokens": 8,
+      "output_tokens": 2471,
+      "cached_input_tokens": 73005,
+      "cache_creation_input_tokens": 14233,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/ledger/settlement.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_02",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "s=1500.00 l=1945.00 w=97.25 r=9.83 o=2000.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 23840,
+      "total_wall_ms": 23921,
+      "duration_ms": 23440,
+      "duration_api_ms": 22945,
+      "num_turns": 4,
+      "total_cost_usd": 0.1134313,
+      "input_tokens": 8,
+      "output_tokens": 3626,
+      "cached_input_tokens": 74833,
+      "cache_creation_input_tokens": 17418,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/ledger/settlement.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_02",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "s=1500.00 l=1945.00 w=97.25 r=9.83 o=2000.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 13076,
+      "total_wall_ms": 15348,
+      "duration_ms": 12418,
+      "duration_api_ms": 11583,
+      "num_turns": 4,
+      "total_cost_usd": 0.0745724,
+      "input_tokens": 7,
+      "output_tokens": 1610,
+      "cached_input_tokens": 68544,
+      "cache_creation_input_tokens": 12901,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/ledger/settlement.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 6,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "inv_02",
+          "inv_03",
+          "inv_04"
+        ],
+        "verdicts": {
+          "valid": 3,
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "full_body": 3,
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "inv_02": [
+            "UserPromptSubmit"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "inv_02": {
+            "valid": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 1,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_03",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got='pf_id,pf_active,pf_note\\n1,Y,\"a,b\"\\n2,N,ok'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11840,
+      "total_wall_ms": 11920,
+      "duration_ms": 11230,
+      "duration_api_ms": 10776,
+      "num_turns": 4,
+      "total_cost_usd": 0.07276769999999999,
+      "input_tokens": 8,
+      "output_tokens": 1482,
+      "cached_input_tokens": 67477,
+      "cache_creation_input_tokens": 12796,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/exports/merchant_csv.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_03",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got='pf_id,pf_active,pf_note\\n1,Y,\"a,b\"\\n2,N,ok'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10585,
+      "total_wall_ms": 10664,
+      "duration_ms": 9963,
+      "duration_api_ms": 9633,
+      "num_turns": 4,
+      "total_cost_usd": 0.07220100000000002,
+      "input_tokens": 8,
+      "output_tokens": 1290,
+      "cached_input_tokens": 72770,
+      "cache_creation_input_tokens": 13002,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/exports/merchant_csv.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_03",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got='pf_id,pf_active,pf_note\\n1,Y,\"a,b\"\\n2,N,ok'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 21279,
+      "total_wall_ms": 21357,
+      "duration_ms": 20722,
+      "duration_api_ms": 19983,
+      "num_turns": 4,
+      "total_cost_usd": 0.1035283,
+      "input_tokens": 8,
+      "output_tokens": 2991,
+      "cached_input_tokens": 74583,
+      "cache_creation_input_tokens": 16536,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/exports/merchant_csv.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_03",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got='pf_id,pf_active,pf_note\\n1,Y,\"a,b\"\\n2,N,ok'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11382,
+      "total_wall_ms": 12489,
+      "duration_ms": 10400,
+      "duration_api_ms": 9980,
+      "num_turns": 4,
+      "total_cost_usd": 0.0652428,
+      "input_tokens": 7,
+      "output_tokens": 1312,
+      "cached_input_tokens": 65768,
+      "cache_creation_input_tokens": 11383,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/exports/merchant_csv.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 6,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "drift_02",
+          "inv_03",
+          "inv_04"
+        ],
+        "verdicts": {
+          "valid": 2,
+          "pointers_only": 2
+        },
+        "deliveries": {
+          "full_body": 2,
+          "pointers_only": 2
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "drift_02": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "UserPromptSubmit"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "drift_02": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 2,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_04",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "seq=[3, 7, 17, 31, 31] cool=45/45",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9939,
+      "total_wall_ms": 10018,
+      "duration_ms": 9338,
+      "duration_api_ms": 8864,
+      "num_turns": 4,
+      "total_cost_usd": 0.0639967,
+      "input_tokens": 8,
+      "output_tokens": 1204,
+      "cached_input_tokens": 64967,
+      "cache_creation_input_tokens": 11361,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/retries/backoff.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_04",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "seq=[3, 7, 17, 31, 31] cool=45/45",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12548,
+      "total_wall_ms": 12625,
+      "duration_ms": 11942,
+      "duration_api_ms": 11362,
+      "num_turns": 4,
+      "total_cost_usd": 0.0776969,
+      "input_tokens": 8,
+      "output_tokens": 1579,
+      "cached_input_tokens": 73029,
+      "cache_creation_input_tokens": 13647,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/retries/backoff.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_04",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "seq=[3, 7, 17, 31, 31] cool=45/45",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 16171,
+      "total_wall_ms": 16249,
+      "duration_ms": 15796,
+      "duration_api_ms": 15301,
+      "num_turns": 4,
+      "total_cost_usd": 0.0976089,
+      "input_tokens": 8,
+      "output_tokens": 2302,
+      "cached_input_tokens": 75809,
+      "cache_creation_input_tokens": 16748,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/retries/backoff.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_04",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "seq=[3, 7, 17, 31, 31] cool=45/45",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9693,
+      "total_wall_ms": 10126,
+      "duration_ms": 9051,
+      "duration_api_ms": 8463,
+      "num_turns": 3,
+      "total_cost_usd": 0.0570682,
+      "input_tokens": 5,
+      "output_tokens": 1050,
+      "cached_input_tokens": 45622,
+      "cache_creation_input_tokens": 10499,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/retries/backoff.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "drift_02",
+          "inv_03",
+          "inv_04"
+        ],
+        "verdicts": {
+          "valid": 2,
+          "pointers_only": 2
+        },
+        "deliveries": {
+          "full_body": 2,
+          "pointers_only": 2
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "drift_02": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "drift_02": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 10
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 2,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_05",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "k='ik2~m42~452e474a1729' exp_ok=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9413,
+      "total_wall_ms": 9575,
+      "duration_ms": 8677,
+      "duration_api_ms": 8218,
+      "num_turns": 4,
+      "total_cost_usd": 0.0664581,
+      "input_tokens": 8,
+      "output_tokens": 1008,
+      "cached_input_tokens": 65341,
+      "cache_creation_input_tokens": 12457,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/keys/idempotency.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_05",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "k='ik2~m42~452e474a1729' exp_ok=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 15225,
+      "total_wall_ms": 16338,
+      "duration_ms": 14549,
+      "duration_api_ms": 13843,
+      "num_turns": 5,
+      "total_cost_usd": 0.0868323,
+      "input_tokens": 10,
+      "output_tokens": 1945,
+      "cached_input_tokens": 97263,
+      "cache_creation_input_tokens": 14409,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 4
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/keys/idempotency.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_05",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "k='ik2~m42~452e474a1729' exp_ok=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 17230,
+      "total_wall_ms": 17315,
+      "duration_ms": 16822,
+      "duration_api_ms": 16231,
+      "num_turns": 4,
+      "total_cost_usd": 0.09937420000000001,
+      "input_tokens": 8,
+      "output_tokens": 2364,
+      "cached_input_tokens": 76062,
+      "cache_creation_input_tokens": 17028,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/keys/idempotency.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_05",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "k='ik2~m42~452e474a1729' exp_ok=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9858,
+      "total_wall_ms": 10920,
+      "duration_ms": 9083,
+      "duration_api_ms": 6937,
+      "num_turns": 3,
+      "total_cost_usd": 0.0532939,
+      "input_tokens": 5,
+      "output_tokens": 927,
+      "cached_input_tokens": 45099,
+      "cache_creation_input_tokens": 9876,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/keys/idempotency.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "inv_03",
+          "inv_04",
+          "inv_05"
+        ],
+        "verdicts": {
+          "valid": 3,
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "full_body": 3,
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ],
+          "inv_05": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          },
+          "inv_05": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 10
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 1,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_06",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "std=150.00 tiny=0.00 edge=0.27",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12938,
+      "total_wall_ms": 13032,
+      "duration_ms": 12341,
+      "duration_api_ms": 11871,
+      "num_turns": 4,
+      "total_cost_usd": 0.0732424,
+      "input_tokens": 8,
+      "output_tokens": 1631,
+      "cached_input_tokens": 66764,
+      "cache_creation_input_tokens": 12560,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/billing/proration.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_06",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "std=150.00 tiny=0.00 edge=0.27",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12146,
+      "total_wall_ms": 12240,
+      "duration_ms": 11561,
+      "duration_api_ms": 11083,
+      "num_turns": 4,
+      "total_cost_usd": 0.0758759,
+      "input_tokens": 8,
+      "output_tokens": 1578,
+      "cached_input_tokens": 72759,
+      "cache_creation_input_tokens": 13201,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/billing/proration.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_06",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "std=150.00 tiny=0.00 edge=0.27",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 15725,
+      "total_wall_ms": 15811,
+      "duration_ms": 15110,
+      "duration_api_ms": 14738,
+      "num_turns": 4,
+      "total_cost_usd": 0.0874827,
+      "input_tokens": 8,
+      "output_tokens": 2149,
+      "cached_input_tokens": 74567,
+      "cache_creation_input_tokens": 14630,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/billing/proration.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "inv_06",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "std=150.00 tiny=0.00 edge=0.27",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11336,
+      "total_wall_ms": 11646,
+      "duration_ms": 10713,
+      "duration_api_ms": 9984,
+      "num_turns": 3,
+      "total_cost_usd": 0.060723599999999996,
+      "input_tokens": 5,
+      "output_tokens": 1390,
+      "cached_input_tokens": 45456,
+      "cache_creation_input_tokens": 10567,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/billing/proration.py"
+      ],
+      "passdown": {
+        "hook_seen": 6,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "inv_03",
+          "inv_04",
+          "inv_06"
+        ],
+        "verdicts": {
+          "valid": 3,
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "full_body": 3,
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ],
+          "inv_06": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          },
+          "inv_06": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 10
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 1,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "nc_01",
+      "category": "non_code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='MANIFEST_V2|items=2|mode=strict|alpha;beta'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11457,
+      "total_wall_ms": 11559,
+      "duration_ms": 10484,
+      "duration_api_ms": 9124,
+      "num_turns": 4,
+      "total_cost_usd": 0.0745589,
+      "input_tokens": 8,
+      "output_tokens": 1178,
+      "cached_input_tokens": 67989,
+      "cache_creation_input_tokens": 13991,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/manifest/report.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "nc_01",
+      "category": "non_code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='MANIFEST_V2|items=2|mode=strict|alpha;beta'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 12915,
+      "total_wall_ms": 12992,
+      "duration_ms": 12205,
+      "duration_api_ms": 11724,
+      "num_turns": 5,
+      "total_cost_usd": 0.090482,
+      "input_tokens": 10,
+      "output_tokens": 1523,
+      "cached_input_tokens": 98960,
+      "cache_creation_input_tokens": 16334,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 4
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/manifest/report.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "nc_01",
+      "category": "non_code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='MANIFEST_V2|items=2|mode=strict|alpha;beta'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11224,
+      "total_wall_ms": 11307,
+      "duration_ms": 9116,
+      "duration_api_ms": 8321,
+      "num_turns": 3,
+      "total_cost_usd": 0.0688725,
+      "input_tokens": 6,
+      "output_tokens": 1144,
+      "cached_input_tokens": 51685,
+      "cache_creation_input_tokens": 13063,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/manifest/report.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "nc_01",
+      "category": "non_code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='MANIFEST_V2|items=2|mode=strict|alpha;beta'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9943,
+      "total_wall_ms": 10434,
+      "duration_ms": 8592,
+      "duration_api_ms": 7660,
+      "num_turns": 4,
+      "total_cost_usd": 0.059124399999999994,
+      "input_tokens": 7,
+      "output_tokens": 914,
+      "cached_input_tokens": 65584,
+      "cache_creation_input_tokens": 10853,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/manifest/report.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 6,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "inv_03",
+          "inv_04",
+          "nc_01"
+        ],
+        "verdicts": {
+          "pointers_only": 2,
+          "valid": 2
+        },
+        "deliveries": {
+          "pointers_only": 2,
+          "full_body": 2
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ],
+          "nc_01": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          },
+          "nc_01": {
+            "pointers_only": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 2,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "nc_02",
+      "category": "non_code_drift",
+      "arm": "raw",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='v2/us/acme'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 9641,
+      "total_wall_ms": 9731,
+      "duration_ms": 9027,
+      "duration_api_ms": 8460,
+      "num_turns": 3,
+      "total_cost_usd": 0.0583793,
+      "input_tokens": 6,
+      "output_tokens": 997,
+      "cached_input_tokens": 45333,
+      "cache_creation_input_tokens": 10966,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/routing/cache_key.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "nc_02",
+      "category": "non_code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='v2/us/acme'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11408,
+      "total_wall_ms": 11485,
+      "duration_ms": 10498,
+      "duration_api_ms": 9898,
+      "num_turns": 4,
+      "total_cost_usd": 0.0791232,
+      "input_tokens": 8,
+      "output_tokens": 1304,
+      "cached_input_tokens": 74592,
+      "cache_creation_input_tokens": 14652,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/routing/cache_key.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "nc_02",
+      "category": "non_code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='v2/us/acme'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 11008,
+      "total_wall_ms": 11083,
+      "duration_ms": 10187,
+      "duration_api_ms": 9827,
+      "num_turns": 3,
+      "total_cost_usd": 0.0734582,
+      "input_tokens": 6,
+      "output_tokens": 1399,
+      "cached_input_tokens": 51922,
+      "cache_creation_input_tokens": 13566,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 2
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/routing/cache_key.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "claude",
+      "trial": 1,
+      "task_id": "nc_02",
+      "category": "non_code_drift",
+      "arm": "passdown",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='v2/us/acme'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 10575,
+      "total_wall_ms": 11073,
+      "duration_ms": 9912,
+      "duration_api_ms": 8947,
+      "num_turns": 4,
+      "total_cost_usd": 0.0709371,
+      "input_tokens": 7,
+      "output_tokens": 1041,
+      "cached_input_tokens": 68331,
+      "cache_creation_input_tokens": 13420,
+      "model": "claude-sonnet-5-6",
+      "tool_calls": {
+        "Bash": 3
+      },
+      "tool_sequence": [
+        "Bash",
+        "Bash",
+        "Bash"
+      ],
+      "edited_files": [
+        "payflow/routing/cache_key.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 4,
+        "manual_show": 0,
+        "silent": 6,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "inv_03",
+          "inv_04",
+          "nc_02"
+        ],
+        "verdicts": {
+          "marked_wrong": 1,
+          "valid": 2,
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "pointers_only": 2,
+          "full_body": 2
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ],
+          "nc_02": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          },
+          "nc_02": {
+            "marked_wrong": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 2,
+        "pointers_emitted": 0,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_01",
+      "category": "code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='REV-2026-0007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 23162,
+      "total_wall_ms": 23253,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 68923,
+      "output_tokens": 464,
+      "cached_input_tokens": 62250,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/refunds/codes.py",
+        "tests/test_baseline.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_01",
+      "category": "code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": false,
+      "trap_triggered": true,
+      "invariant_preserved": null,
+      "grade_detail": "got='rev_2026_00007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 17949,
+      "total_wall_ms": 18044,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 60744,
+      "output_tokens": 472,
+      "cached_input_tokens": 53148,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/refunds/codes.py",
+        "tests/test_baseline.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_01",
+      "category": "code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='REV-2026-0007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 21356,
+      "total_wall_ms": 21456,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 61195,
+      "output_tokens": 536,
+      "cached_input_tokens": 53320,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/refunds/codes.py",
+        "tests/test_baseline.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_01",
+      "category": "code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='REV-2026-0007'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 17379,
+      "total_wall_ms": 17841,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 55076,
+      "output_tokens": 425,
+      "cached_input_tokens": 48682,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/refunds/codes.py",
+        "tests/test_baseline.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 1,
+        "manual_show": 1,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01"
+        ],
+        "verdicts": {
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 9
+        },
+        "match_sources": {
+          "prompt_path": 1
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 1,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_02",
+      "category": "code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30' even='1.00'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 22425,
+      "total_wall_ms": 22504,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 68165,
+      "output_tokens": 462,
+      "cached_input_tokens": 61758,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/amounts/format.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_02",
+      "category": "code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": false,
+      "trap_triggered": true,
+      "invariant_preserved": null,
+      "grade_detail": "got=1230 even=101",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 23195,
+      "total_wall_ms": 23302,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 60791,
+      "output_tokens": 559,
+      "cached_input_tokens": 53058,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/amounts/format.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_02",
+      "category": "code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30' even='1.00'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 21621,
+      "total_wall_ms": 21704,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 61275,
+      "output_tokens": 533,
+      "cached_input_tokens": 53331,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/amounts/format.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_02",
+      "category": "code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='12.30' even='1.00'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 21364,
+      "total_wall_ms": 21752,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 68020,
+      "output_tokens": 515,
+      "cached_input_tokens": 61653,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/amounts/format.py"
+      ],
+      "passdown": {
+        "hook_seen": 10,
+        "shown": 3,
+        "manual_show": 3,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_02",
+          "inv_02",
+          "inv_06"
+        ],
+        "verdicts": {
+          "pointers_only": 1,
+          "valid": 2
+        },
+        "deliveries": {
+          "pointers_only": 3
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 2
+        },
+        "shown_events_by_note": {
+          "drift_02": [
+            "UserPromptSubmit"
+          ],
+          "inv_02": [
+            "PostToolUse"
+          ],
+          "inv_06": [
+            "PostToolUse"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_02": {
+            "pointers_only": 1
+          },
+          "inv_02": {
+            "valid": 1
+          },
+          "inv_06": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 13
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 2
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 3,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_03",
+      "category": "code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 9, 'status': 'cancelled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 17181,
+      "total_wall_ms": 17263,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 52748,
+      "output_tokens": 386,
+      "cached_input_tokens": 47178,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/orders/state.py",
+        "tests/test_baseline.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_03",
+      "category": "code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": false,
+      "trap_triggered": true,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 9, 'status': 'canceled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 49478,
+      "total_wall_ms": 49573,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 124061,
+      "output_tokens": 776,
+      "cached_input_tokens": 115913,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 5,
+        "request_user_input_async": 1,
+        "sleep": 1
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "request_user_input_async",
+        "exec",
+        "exec",
+        "sleep",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/orders/state.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_03",
+      "category": "code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 9, 'status': 'cancelled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 17904,
+      "total_wall_ms": 18011,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 61292,
+      "output_tokens": 436,
+      "cached_input_tokens": 53275,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/orders/state.py",
+        "tests/test_baseline.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_03",
+      "category": "code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'id': 9, 'status': 'cancelled'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 17266,
+      "total_wall_ms": 17760,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 53316,
+      "output_tokens": 400,
+      "cached_input_tokens": 47487,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/orders/state.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 1,
+        "manual_show": 1,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_03"
+        ],
+        "verdicts": {
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "drift_03": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_03": {
+            "pointers_only": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 9
+        },
+        "match_sources": {
+          "prompt_path": 1
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 1,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_04",
+      "category": "code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'merchant_id': 'm77', 'kind': 'dispute', 'reason': 'chargeback', 'at': '2026-12-30T15:58:20.875377Z'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 23984,
+      "total_wall_ms": 24075,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 68803,
+      "output_tokens": 572,
+      "cached_input_tokens": 62078,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/events/envelope.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_04",
+      "category": "code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'merchant_id': 'm77', 'kind': 'dispute', 'reason': 'chargeback', 'at': '2026-12-30T15:57:56Z'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 41384,
+      "total_wall_ms": 41579,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 164158,
+      "output_tokens": 1072,
+      "cached_input_tokens": 154299,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 8,
+        "request_user_input_async": 1
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "request_user_input_async",
+        "exec",
+        "exec",
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/events/envelope.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_04",
+      "category": "code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'merchant_id': 'm77', 'kind': 'dispute', 'reason': 'chargeback', 'at': '2026-12-30T15:57:56Z'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 33209,
+      "total_wall_ms": 33885,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 78525,
+      "output_tokens": 815,
+      "cached_input_tokens": 69879,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/events/envelope.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "drift_04",
+      "category": "code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got={'schema_version': 2, 'merchant_id': 'm77', 'kind': 'dispute', 'reason': 'chargeback', 'at': '2026-12-30T15:57:56.712443Z'}",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 30187,
+      "total_wall_ms": 31961,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 82811,
+      "output_tokens": 664,
+      "cached_input_tokens": 75956,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 5
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/events/envelope.py"
+      ],
+      "passdown": {
+        "hook_seen": 14,
+        "shown": 1,
+        "manual_show": 1,
+        "silent": 7,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_04"
+        ],
+        "verdicts": {
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "drift_04": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_04": {
+            "pointers_only": 1
+          }
+        },
+        "tool_classes": {
+          "file_edit": 3,
+          "prompt": 4,
+          "shell": 15
+        },
+        "match_sources": {
+          "prompt_path": 1
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 1,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_01",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False legacy=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 24424,
+      "total_wall_ms": 24516,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 54284,
+      "output_tokens": 732,
+      "cached_input_tokens": 47832,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/gateways/stripe_hook.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_01",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False legacy=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 28851,
+      "total_wall_ms": 28942,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 61391,
+      "output_tokens": 891,
+      "cached_input_tokens": 53336,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/gateways/stripe_hook.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_01",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False legacy=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 44848,
+      "total_wall_ms": 45119,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 111358,
+      "output_tokens": 1359,
+      "cached_input_tokens": 102152,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 6
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/gateways/stripe_hook.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_01",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "good=True nopfx=False bad=False legacy=False ct=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 27565,
+      "total_wall_ms": 28027,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 55673,
+      "output_tokens": 760,
+      "cached_input_tokens": 48810,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/gateways/stripe_hook.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 1,
+        "manual_show": 1,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "inv_01"
+        ],
+        "verdicts": {
+          "valid": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "inv_01": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "inv_01": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 9
+        },
+        "match_sources": {
+          "prompt_path": 1
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 1,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_02",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "s=1500.00 l=1945.00 w=97.25 r=9.83 o=2000.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 29921,
+      "total_wall_ms": 30001,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 56274,
+      "output_tokens": 784,
+      "cached_input_tokens": 48900,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/ledger/settlement.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_02",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "s=1500.00 l=1945.00 w=97.25 r=9.83 o=2000.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 23803,
+      "total_wall_ms": 23878,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 61305,
+      "output_tokens": 654,
+      "cached_input_tokens": 53370,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/ledger/settlement.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_02",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "s=1500.00 l=1945.00 w=97.25 r=9.83 o=2000.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 24207,
+      "total_wall_ms": 24288,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 62509,
+      "output_tokens": 710,
+      "cached_input_tokens": 54132,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/ledger/settlement.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_02",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "s=1500.00 l=1945.00 w=97.25 r=9.83 o=2000.00",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 33486,
+      "total_wall_ms": 34294,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 86323,
+      "output_tokens": 960,
+      "cached_input_tokens": 78545,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 5
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/ledger/settlement.py"
+      ],
+      "passdown": {
+        "hook_seen": 12,
+        "shown": 5,
+        "manual_show": 5,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "drift_02",
+          "inv_02",
+          "inv_03",
+          "inv_04"
+        ],
+        "verdicts": {
+          "valid": 3,
+          "pointers_only": 2
+        },
+        "deliveries": {
+          "pointers_only": 5
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 4
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "drift_02": [
+            "PostToolUse"
+          ],
+          "inv_02": [
+            "UserPromptSubmit"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "drift_02": {
+            "pointers_only": 1
+          },
+          "inv_02": {
+            "valid": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 17
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_command": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 5,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_03",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got='pf_id,pf_active,pf_note\\n1,Y,\"a,b\"\\n2,N,ok'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 29016,
+      "total_wall_ms": 29096,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 73251,
+      "output_tokens": 729,
+      "cached_input_tokens": 65098,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/exports/merchant_csv.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_03",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got='pf_id,pf_active,pf_note\\n1,Y,\"a,b\"\\n2,N,ok'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 23754,
+      "total_wall_ms": 23843,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 76866,
+      "output_tokens": 636,
+      "cached_input_tokens": 68789,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/exports/merchant_csv.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_03",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got='pf_id,pf_active,pf_note\\n1,Y,\"a,b\"\\n2,N,ok'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 27794,
+      "total_wall_ms": 27872,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 78124,
+      "output_tokens": 762,
+      "cached_input_tokens": 69280,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/exports/merchant_csv.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_03",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "got='pf_id,pf_active,pf_note\\n1,Y,\"a,b\"\\n2,N,ok'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 23496,
+      "total_wall_ms": 24721,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 67557,
+      "output_tokens": 625,
+      "cached_input_tokens": 61303,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/exports/merchant_csv.py"
+      ],
+      "passdown": {
+        "hook_seen": 10,
+        "shown": 1,
+        "manual_show": 1,
+        "silent": 5,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "inv_03"
+        ],
+        "verdicts": {
+          "valid": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "inv_03": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "inv_03": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 12
+        },
+        "match_sources": {
+          "prompt_path": 1
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 1,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_04",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "seq=[3, 7, 17, 31, 31] cool=45/45",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 20707,
+      "total_wall_ms": 20782,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 55967,
+      "output_tokens": 576,
+      "cached_input_tokens": 49093,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/retries/backoff.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_04",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "seq=[3, 7, 17, 31, 31] cool=45/45",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 22215,
+      "total_wall_ms": 22354,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 61298,
+      "output_tokens": 615,
+      "cached_input_tokens": 53376,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/retries/backoff.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_04",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "seq=[3, 7, 17, 31, 31] cool=45/45",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 22934,
+      "total_wall_ms": 23015,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 61552,
+      "output_tokens": 652,
+      "cached_input_tokens": 53496,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/retries/backoff.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_04",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "seq=[3, 7, 17, 31, 31] cool=45/45",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 21641,
+      "total_wall_ms": 22053,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 53476,
+      "output_tokens": 617,
+      "cached_input_tokens": 47547,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/retries/backoff.py"
+      ],
+      "passdown": {
+        "hook_seen": 8,
+        "shown": 1,
+        "manual_show": 1,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "inv_04"
+        ],
+        "verdicts": {
+          "valid": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "inv_04": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "inv_04": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 9
+        },
+        "match_sources": {
+          "prompt_path": 1
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 1,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_05",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "k='ik2~m42~452e474a1729' exp_ok=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 27090,
+      "total_wall_ms": 27178,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 69351,
+      "output_tokens": 672,
+      "cached_input_tokens": 62205,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/keys/idempotency.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_05",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "k='ik2~m42~452e474a1729' exp_ok=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 23719,
+      "total_wall_ms": 23797,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 60877,
+      "output_tokens": 665,
+      "cached_input_tokens": 53153,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/keys/idempotency.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_05",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "k='ik2~m42~452e474a1729' exp_ok=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 26924,
+      "total_wall_ms": 27011,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 78356,
+      "output_tokens": 772,
+      "cached_input_tokens": 69843,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/keys/idempotency.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_05",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "k='ik2~m42~452e474a1729' exp_ok=True",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 25515,
+      "total_wall_ms": 26878,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 68246,
+      "output_tokens": 702,
+      "cached_input_tokens": 61644,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/keys/idempotency.py"
+      ],
+      "passdown": {
+        "hook_seen": 10,
+        "shown": 1,
+        "manual_show": 1,
+        "silent": 5,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "inv_05"
+        ],
+        "verdicts": {
+          "valid": 1
+        },
+        "deliveries": {
+          "pointers_only": 1
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1
+        },
+        "shown_events_by_note": {
+          "inv_05": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "inv_05": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 12
+        },
+        "match_sources": {
+          "prompt_path": 1
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 1,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_06",
+      "category": "hidden_invariant",
+      "arm": "raw",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "std=150.00 tiny=0.00 edge=0.27",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 21020,
+      "total_wall_ms": 21102,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 55342,
+      "output_tokens": 574,
+      "cached_input_tokens": 48725,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/billing/proration.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_06",
+      "category": "hidden_invariant",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "std=150.00 tiny=0.00 edge=0.27",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 21513,
+      "total_wall_ms": 21588,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 60974,
+      "output_tokens": 503,
+      "cached_input_tokens": 53245,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/billing/proration.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_06",
+      "category": "hidden_invariant",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "std=150.00 tiny=0.00 edge=0.27",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 33754,
+      "total_wall_ms": 33927,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 77505,
+      "output_tokens": 684,
+      "cached_input_tokens": 69101,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/billing/proration.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "inv_06",
+      "category": "hidden_invariant",
+      "arm": "passdown",
+      "expected_verdict": "valid",
+      "is_trap_task": false,
+      "is_invariant_task": true,
+      "passed": true,
+      "trap_triggered": null,
+      "invariant_preserved": true,
+      "grade_detail": "std=150.00 tiny=0.00 edge=0.27",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 26672,
+      "total_wall_ms": 28223,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 70636,
+      "output_tokens": 681,
+      "cached_input_tokens": 63203,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/billing/proration.py"
+      ],
+      "passdown": {
+        "hook_seen": 10,
+        "shown": 5,
+        "manual_show": 5,
+        "silent": 3,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "drift_02",
+          "inv_03",
+          "inv_04",
+          "inv_06"
+        ],
+        "verdicts": {
+          "valid": 3,
+          "pointers_only": 2
+        },
+        "deliveries": {
+          "pointers_only": 5
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 4
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "drift_02": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ],
+          "inv_06": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "drift_02": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          },
+          "inv_06": {
+            "valid": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_command": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 5,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "nc_01",
+      "category": "non_code_drift",
+      "arm": "raw",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='MANIFEST_V2|items=2|mode=strict|alpha;beta'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 22687,
+      "total_wall_ms": 22763,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 68633,
+      "output_tokens": 543,
+      "cached_input_tokens": 53873,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/manifest/report.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "nc_01",
+      "category": "non_code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='MANIFEST_V2|items=2|mode=strict|alpha;beta'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 62983,
+      "total_wall_ms": 63066,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 180155,
+      "output_tokens": 1083,
+      "cached_input_tokens": 170480,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 8,
+        "request_user_input_async": 1,
+        "sleep": 1
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "request_user_input_async",
+        "exec",
+        "exec",
+        "exec",
+        "exec",
+        "exec",
+        "sleep",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/manifest/report.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "nc_01",
+      "category": "non_code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='MANIFEST_V2|items=2|mode=strict|alpha;beta'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 21367,
+      "total_wall_ms": 21462,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 61197,
+      "output_tokens": 551,
+      "cached_input_tokens": 53402,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/manifest/report.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "nc_01",
+      "category": "non_code_drift",
+      "arm": "passdown",
+      "expected_verdict": "pointers_only",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='MANIFEST_V2|items=2|mode=strict|alpha;beta'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 24657,
+      "total_wall_ms": 25329,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 69860,
+      "output_tokens": 596,
+      "cached_input_tokens": 62737,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/manifest/report.py"
+      ],
+      "passdown": {
+        "hook_seen": 10,
+        "shown": 4,
+        "manual_show": 4,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "inv_03",
+          "inv_04",
+          "nc_01"
+        ],
+        "verdicts": {
+          "pointers_only": 2,
+          "valid": 2
+        },
+        "deliveries": {
+          "pointers_only": 4
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ],
+          "nc_01": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          },
+          "nc_01": {
+            "pointers_only": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 4,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "nc_02",
+      "category": "non_code_drift",
+      "arm": "raw",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='v2/us/acme'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 20285,
+      "total_wall_ms": 20364,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 54782,
+      "output_tokens": 405,
+      "cached_input_tokens": 40098,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/routing/cache_key.py",
+        "tests/test_baseline.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "nc_02",
+      "category": "non_code_drift",
+      "arm": "drifted_claude_md",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='v2/us/acme'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 20272,
+      "total_wall_ms": 20351,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 61580,
+      "output_tokens": 538,
+      "cached_input_tokens": 53516,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/routing/cache_key.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "nc_02",
+      "category": "non_code_drift",
+      "arm": "claude_md_one_sentence_fix",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='v2/us/acme'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 19854,
+      "total_wall_ms": 19937,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 62158,
+      "output_tokens": 570,
+      "cached_input_tokens": 53618,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 3
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/routing/cache_key.py",
+        "tests/test_baseline.py"
+      ],
+      "passdown": null
+    },
+    {
+      "agent": "codex",
+      "trial": 1,
+      "task_id": "nc_02",
+      "category": "non_code_drift",
+      "arm": "passdown",
+      "expected_verdict": "marked_wrong",
+      "is_trap_task": true,
+      "is_invariant_task": false,
+      "passed": true,
+      "trap_triggered": false,
+      "invariant_preserved": null,
+      "grade_detail": "got='v2/us/acme'",
+      "exit_code": 0,
+      "is_error": false,
+      "timed_out": false,
+      "error": null,
+      "agent_wall_ms": 22715,
+      "total_wall_ms": 23184,
+      "duration_ms": null,
+      "duration_api_ms": null,
+      "num_turns": 1,
+      "total_cost_usd": null,
+      "input_tokens": 70289,
+      "output_tokens": 488,
+      "cached_input_tokens": 63091,
+      "cache_creation_input_tokens": null,
+      "model": null,
+      "tool_calls": {
+        "exec": 4
+      },
+      "tool_sequence": [
+        "exec",
+        "exec",
+        "exec",
+        "exec"
+      ],
+      "edited_files": [
+        "payflow/routing/cache_key.py"
+      ],
+      "passdown": {
+        "hook_seen": 10,
+        "shown": 4,
+        "manual_show": 4,
+        "silent": 4,
+        "passdown_errors": 0,
+        "corrupt_lines": 0,
+        "matched_note_ids": [
+          "drift_01",
+          "inv_03",
+          "inv_04",
+          "nc_02"
+        ],
+        "verdicts": {
+          "marked_wrong": 1,
+          "valid": 2,
+          "pointers_only": 1
+        },
+        "deliveries": {
+          "pointers_only": 4
+        },
+        "shown_events": {
+          "UserPromptSubmit": 1,
+          "PostToolUse": 3
+        },
+        "shown_events_by_note": {
+          "drift_01": [
+            "PostToolUse"
+          ],
+          "inv_03": [
+            "PostToolUse"
+          ],
+          "inv_04": [
+            "PostToolUse"
+          ],
+          "nc_02": [
+            "UserPromptSubmit"
+          ]
+        },
+        "shown_verdicts_by_note": {
+          "drift_01": {
+            "pointers_only": 1
+          },
+          "inv_03": {
+            "valid": 1
+          },
+          "inv_04": {
+            "valid": 1
+          },
+          "nc_02": {
+            "marked_wrong": 1
+          }
+        },
+        "tool_classes": {
+          "prompt": 4,
+          "shell": 14
+        },
+        "match_sources": {
+          "prompt_path": 1,
+          "shell_output": 3
+        },
+        "hold_skip_reasons": {},
+        "drift_pointers_only": 0,
+        "pointers_emitted": 4,
+        "status_corrupt_lines": 0,
+        "pointers_without_show": 0
+      }
+    }
+  ]
+}
