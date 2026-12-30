@@ -209,6 +209,7 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
     }
     text = stdout.strip()
     if not text:
+        out["error"] = f"empty {agent} json output"
         return out
     if agent == "claude":
         events: list[dict[str, Any]]
@@ -217,11 +218,10 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             single = None
         if isinstance(single, dict):
-            if single.get("type") == "assistant":
-                events = [single]
-            else:
+            if single.get("type") in (None, "result"):
                 _apply_claude_result(out, single)
                 return out
+            events = [single]
         else:
             events = []
             for line in text.splitlines():
@@ -262,6 +262,7 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
     out_tok = 0
     cached_tok = 0
     saw_usage = False
+    saw_json = False
     seen_tool_item_ids: set[str] = set()
     active_tool_item_ids: set[str] = set()
     seen_cmd_exec_ids: set[str] = set()
@@ -273,6 +274,7 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
             continue
         if not isinstance(evt, dict):
             continue
+        saw_json = True
         if not out["model"] and isinstance(evt.get("model"), str):
             out["model"] = evt["model"]
         evt_type = evt.get("type")
@@ -321,6 +323,9 @@ def _parse_agent_json(agent: str, stdout: str) -> dict[str, Any]:
         elif evt_type == "error":
             out["is_error"] = True
             out["error"] = str(evt.get("message") or "codex error")[:200]
+    if not saw_json:
+        out["error"] = "invalid codex json output"
+        return out
     out["num_turns"] = turns or None
     if saw_usage:
         out["input_tokens"] = in_tok

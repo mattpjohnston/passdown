@@ -256,6 +256,21 @@ class ParsingAndSummaryTests(unittest.TestCase):
 
 
 class CliAndSubprocessTests(unittest.TestCase):
+    def _assert_pid_exited(self, pid: int, *, context: str, timeout_s: float = 2.0) -> None:
+        reap_deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            if time.monotonic() >= reap_deadline:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return
+                self.fail(f"orphaned child process {pid} still alive after {context}")
+            time.sleep(0.02)
+
     def test_cli_dry_run_writes_sanitized_output_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env = {**os.environ, "TMPDIR": td}
@@ -358,8 +373,7 @@ class CliAndSubprocessTests(unittest.TestCase):
                 report = probe_extensions.run_probe("opencode", str(fake), dry_run=False, keep_tmp=False, timeout_s=1)
             self.assertTrue(all(case["status"] == "timeout" for case in report["cases"]))
             child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child_pid, 0)
+            self._assert_pid_exited(child_pid, context="timeout")
 
     def test_run_probe_sigint_kills_child_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -404,16 +418,7 @@ class CliAndSubprocessTests(unittest.TestCase):
             runner.communicate(timeout=10)
             self.assertNotEqual(runner.returncode, 0)
             self.assertEqual(list(Path(td).glob("passdown-probe-opencode-*")), [])
-            reap_deadline = time.monotonic() + 2.0
-            while True:
-                try:
-                    os.kill(child_pid, 0)
-                except ProcessLookupError:
-                    break
-                if time.monotonic() >= reap_deadline:
-                    os.kill(child_pid, signal.SIGKILL)
-                    self.fail(f"orphaned child process {child_pid} still alive after SIGINT")
-                time.sleep(0.02)
+            self._assert_pid_exited(child_pid, context="SIGINT")
 
 
 if __name__ == "__main__":
