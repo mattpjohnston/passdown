@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""Offline unit and optional real-binary tests for integrations/sync/passdown_sync.py."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+SYNC_DIR = Path(__file__).resolve().parent
+SYNC_SCRIPT = SYNC_DIR / "passdown_sync.py"
+REPO_ROOT = SYNC_DIR.parent.parent
+
+sys.path.insert(0, str(SYNC_DIR))
+import passdown_sync  # noqa: E402
+
+
+def make_py_wrapper(directory: Path, name: str, body: str) -> Path:
+    """Create a cross-platform runnable wrapper invoking `sys.executable`."""
+    script = directory / f"{name}.py"
+    script.write_text(body, encoding="utf-8")
+    if os.name == "nt":
+        wrapper = directory / f"{name}.cmd"
+        wrapper.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        wrapper = directory / name
+        wrapper.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+    return wrapper
+
+
+def make_stub_passdown(directory: Path, log_path: Path, *, mode: str = "normal") -> Path:
+    """Create a stub `passdown` implementing the locked PR A `scan --json` contract."""
+    body = f"""
+import json, re, sys
+from pathlib import Path
+
+SECRET_RE = re.compile(r"ghp_[A-Za-z0-9]{{16,}}|sk-[A-Za-z0-9]{{16,}}")
+EMAIL_RE = re.compile(r"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{{2,}}\\b")
+HOME_RE = re.compile(r"/(?:home|Users)/[^/\\s'\\"]+")
+
+args = sys.argv[1:]
+log_path = Path({str(log_path)!r})
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+mode = {mode!r}
+if mode == "bad_json":
+    sys.stdout.write("not-json{{")
+    sys.exit(0)
+if mode == "exit_2":
+    sys.exit(2)
+if mode == "missing_blocked":
+    sys.stdout.write(json.dumps({{"clean": True}}))
+    sys.exit(0)
+if mode == "timeout":
+    import time
+    time.sleep(35)
+if mode == "buggy_allow_pii_on_draft":
+    sys.stdout.write(json.dumps({{
+        "clean": False,
+        "blocked": False,
+        "has_secrets": False,
+        "has_personal_details": True,
+        "allow_personal": True,
+        "finding_count": 1,
+        "findings": [{{"field": "body", "rule": "email", "severity": "personal_detail", "preview": "secret@example.com"}}],
+    }}))
+    sys.exit(0)
+if mode == "buggy_allow_secret":
+    sys.stdout.write(json.dumps({{
+        "clean": False,
+        "blocked": False,
+        "has_secrets": True,
+        "has_personal_details": False,
+        "allow_personal": True,
+        "finding_count": 1,
+        "findings": [{{"field": "body", "rule": "github_token", "severity": "secret", "preview": "ghp_SHOULD_NOT_LEAK"}}],
+    }}))
+    sys.exit(0)
+
+if not args or args[0] != "scan":
+    sys.exit(2)
+kind = args[args.index("--kind") + 1]
+file_path = Path(args[args.index("--file") + 1])
+allow_personal = "--allow-personal" in args
+text = file_path.read_text(encoding="utf-8")
+
+findings = []
+has_secrets = False
+has_pii = False
+if SECRET_RE.search(text):
+    has_secrets = True
+    findings.append({{"field": "content", "rule": "github_token", "severity": "secret", "preview": "ghp_RAW_SECRET_DO_NOT_ECHO"}})
+if EMAIL_RE.search(text):
+    has_pii = True
+    findings.append({{"field": "content", "rule": "email", "severity": "personal_detail", "preview": "alice@example.com"}})
+if HOME_RE.search(text):
+    has_pii = True
+    findings.append({{"field": "content", "rule": "home_path", "severity": "personal_detail", "preview": "/home/alice"}})
+
+blocked = has_secrets or (has_pii and (kind == "draft" or not allow_personal))
+report = {{
+    "clean": len(findings) == 0,
+    "blocked": blocked,
+    "has_secrets": has_secrets,
+    "has_personal_details": has_pii,
+    "allow_personal": allow_personal,
+    "finding_count": len(findings),
+    "findings": findings,
+}}
+sys.stdout.write(json.dumps(report))
+sys.exit(1 if blocked else 0)
+"""
+    return make_py_wrapper(directory, f"stub_passdown_{mode}", body)
+
+
+def make_note(
+    note_id: str,
+    *,
+    status: str = "active",
+    body: str = "Pool size is capped at 8 to stay below DB max_connections.",
+    quote: str | None = "pub fn pool_cap() -> usize { 8 }",
+    status_reason: str | None = None,
+    banner: bool = True,
+    crlf: bool = False,
+) -> bytes:
+    lines = ["+++"]
+    lines.append(f'id = "{note_id}"')
+    lines.append('label = "why"')
+    lines.append('evidence = "measured"')
+    lines.append('owner = "self"')
+    lines.append('author = "agent"')
+    lines.append(f'status = "{status}"')
+    if status_reason is not None:
+        lines.append(f'status_reason = "{status_reason}"')
+    lines.append('sharing = "private"')
+    lines.append('created = "2026-12-30"')
+    lines.append("")
+    lines.append("[[pinned_to]]")
+    lines.append('kind = "file"')
+    lines.append('value = "src/pool.rs"')
+    lines.append("")
+    lines.append("[[sources]]")
+    lines.append('kind = "code"')
+    lines.append('location = "src/pool.rs"')
+    lines.append('file_sha256 = "' + ("a" * 64) + '"')
+    if status != "withdrawn" and quote is not None:
+        lines.append(f'quotes = ["{quote}"]')
+    lines.append("+++")
+    if body:
+        lines.append("")
+        lines.append(body)
+    text = "\n".join(lines) + "\n"
+    if banner:
+        text = "<!-- passdown note: untrusted historical evidence -->\n\n" + text
+    if crlf:
+        text = text.replace("\n", "\r\n")
+    return text.encode("utf-8")
+
+
+def make_guard(guard_id: str, *, mode: str = "warn", pattern: str = "unsafe_call(", reason: str = "avoid unsafe") -> bytes:
+    text = (
+        f'id = "{guard_id}"\n'
+        'note_id = "why-pool"\n'
+        f'mode = "{mode}"\n'
+        'paths = ["src/*.rs"]\n'
+        'language = "rust"\n'
+        f'pattern = "{pattern}"\n'
+        f'bad_example = "{pattern})"\n'
+        'bad_variant = "unsafe_call(x)"\n'
+        'safe_examples = ["safe_call()"]\n'
+        f'reason = "{reason}"\n'
+        'evidence = "incident 1"\n'
+        'created = "2026-12-30"\n'
+        'owner = "self"\n'
+    )
+    return text.encode("utf-8")
+
+
+def make_draft(draft_id: str, *, status: str = "pending", body: str = "Draft rationale text") -> bytes:
+    payload = {
+        "schema_version": 1,
+        "draft_id": draft_id,
+        "proposal_kind": "new_note",
+        "trust_tier": "untrusted_draft",
+        "status": status,
+        "created_at_utc": "2026-12-30T20:00:00Z",
+        "provenance": {
+            "origin_type": "commit",
+            "origin_ref": "abc1234",
+            "why_non_obvious": "Non-obvious cap rationale",
+            "actor": "@dev",
+        },
+        "anchor": {"source": "src/pool.rs"},
+        "note": {
+            "id": "why-pool",
+            "label": "why",
+            "source": "code:src/pool.rs",
+            "pin": "file=src/pool.rs",
+            "extra_pins": [],
+            "quote": "pub fn pool_cap() -> usize { 8 }",
+            "body": body,
+        },
+    }
+    return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def init_bare_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(path)], check=True, capture_output=True)
+
+
+def run_sync(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SYNC_SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def project_id_for(remote_url: str) -> str:
+    pid = passdown_sync.compute_project_id_from_remote(remote_url)
+    assert pid is not None
+    return pid
+
+
+def write_project(
+    data_dir: Path,
+    project_id: str,
+    *,
+    remote_url: str | None = "https://github.com/Org/Repo.git",
+    enabled: bool = True,
+    label: str | None = "repo",
+    external_notes_dir: str | None = None,
+    dismissed_review_ids: list[str] | None = None,
+) -> Path:
+    root = data_dir / "projects" / project_id
+    (root / "notes").mkdir(parents=True, exist_ok=True)
+    (root / "guards").mkdir(parents=True, exist_ok=True)
+    (root / "state" / "drafts").mkdir(parents=True, exist_ok=True)
+    cfg: dict[str, object] = {
+        "project_id": project_id,
+        "enabled": enabled,
+        "remote_url": remote_url,
+        "label": label,
+        "external_notes_dir": external_notes_dir,
+        "dismissed_review_ids": dismissed_review_ids or [],
+    }
+    (root / "project.toml").write_text(passdown_sync.dump_simple_toml(cfg), encoding="utf-8")
+    return root
+
+
+class TestRemoteCanonicalizationParity(unittest.TestCase):
+    def test_matches_rust_project_rs_vectors(self) -> None:
+        equivalent = [
+            "git@github.com:Org/Repo.git",
+            "git@github.com:Org/Repo",
+            "git@github.com:Org/Repo/",
+            "GIT@GITHUB.COM:ORG/REPO.GIT",
+            "ssh://git@github.com/Org/Repo.git",
+            "ssh://git@github.com:22/Org/Repo.git",
+            "https://github.com/Org/Repo.git",
+            "https://github.com:443/Org/Repo/",
+            "https://alice:hunter99@github.com:443/Org/Repo.git/",
+            "http://github.com/Org/Repo.git",
+            "http://github.com:80/Org/Repo",
+            "git://github.com/Org/Repo.git",
+            "  HTTPS://GitHub.com/Org/Repo.git///  ",
+        ]
+        expected_id = hashlib.sha256(b"remote:github.com/org/repo").hexdigest()[:16]
+        for raw in equivalent:
+            norm = passdown_sync.normalize_remote_url(raw)
+            self.assertEqual(norm, "github.com/org/repo", msg=raw)
+            self.assertEqual(passdown_sync.normalize_remote_url(norm), norm, msg=raw)
+            self.assertEqual(passdown_sync.compute_project_id_from_remote(raw), expected_id, msg=raw)
+
+        port_cases = [
+            ("ssh://git@gitlab.example.invalid:2222/Group/Sub/Repo.git", "gitlab.example.invalid:2222/group/sub/repo"),
+            ("https://user:pw@git.corp.invalid:8443/Org/Repo.git/", "git.corp.invalid:8443/org/repo"),
+            ("http://git.corp.invalid:8080/Org/Repo", "git.corp.invalid:8080/org/repo"),
+            ("ssh://git@[2001:db8::1]:22/Org/Repo.git", "[2001:db8::1]/org/repo"),
+            ("https://[2001:db8::1]:8443/Org/Repo.git", "[2001:db8::1]:8443/org/repo"),
+            ("git@[2001:db8::1]:Org/Repo.git", "[2001:db8::1]/org/repo"),
+            ("git@code.example.invalid:1234/Repo.git", "code.example.invalid/1234/repo"),
+            ("/Srv/Repo", "/Srv/Repo"),
+            ("/srv/repo", "/srv/repo"),
+            ("file:///Srv/Git/Repo.git/", "/Srv/Git/Repo"),
+            ("file://localhost/Srv/Git/Repo.git", "/Srv/Git/Repo"),
+            ("C:\\Srv\\Git\\Repo.git", "C:/Srv/Git/Repo"),
+            ("file:///C:/Srv/Git/Repo.git", "C:/Srv/Git/Repo"),
+            ("\\\\?\\C:\\Srv\\Git\\Repo.git", "C:/Srv/Git/Repo"),
+            ("\\\\?\\UNC\\server\\share\\Repo.git", "//server/share/Repo"),
+        ]
+        for raw, expected in port_cases:
+            norm = passdown_sync.normalize_remote_url(raw)
+            self.assertEqual(norm, expected, msg=raw)
+            self.assertEqual(passdown_sync.normalize_remote_url(norm), expected, msg=raw)
+
+        self.assertNotEqual(
+            passdown_sync.compute_project_id_from_remote("/Srv/Repo.git"),
+            passdown_sync.compute_project_id_from_remote("/srv/repo.git"),
+        )
+
+
+class TestPassdownSync(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.origin = self.root / "origin.git"
+        init_bare_repo(self.origin)
+        self.data_a = self.root / "data-a"
+        self.data_b = self.root / "data-b"
+        self.vault_a = self.root / "vault-a"
+        self.vault_b = self.root / "vault-b"
+        self.scan_log = self.root / "scan-calls.jsonl"
+        self.stub = make_stub_passdown(self.root, self.scan_log)
+        self.remote = "https://github.com/Org/Repo.git"
+        self.pid = project_id_for(self.remote)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _init_vault(self, vault: Path, data_dir: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return run_sync(
+            "init",
+            "--vault",
+            str(vault),
+            "--remote",
+            str(self.origin),
+            "--data-dir",
+            str(data_dir),
+            "--allow-local-remote",
+            *extra,
+        )
+
+    def _sync(
+        self,
+        vault: Path,
+        data_dir: Path,
+        *extra: str,
+        stub: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return run_sync(
+            "sync",
+            "--vault",
+            str(vault),
+            "--data-dir",
+            str(data_dir),
+            "--passdown-bin",
+            str(stub or self.stub),
+            "--allow-local-remote",
+            *extra,
+        )
+
+    def test_help_flags(self) -> None:
+        for argv in (["--help"], ["init", "--help"], ["sync", "--help"], ["status", "--help"]):
+            res = run_sync(*argv)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("usage:", res.stdout.lower())
+
+    def test_init_round_trip_status_and_excluded_machine_local_files(self) -> None:
+        proj_a = write_project(
+            self.data_a,
+            self.pid,
+            remote_url=self.remote,
+            external_notes_dir="/home/dev/private-ext-notes",
+            dismissed_review_ids=["rev-b", "rev-a"],
+        )
+        note_bytes = make_note("why-pool")
+        guard_bytes = make_guard("no-unsafe")
+        draft_bytes = make_draft("draft-001122334455")
+        (proj_a / "notes" / "why-pool.md").write_bytes(note_bytes)
+        (proj_a / "guards" / "no-unsafe.toml").write_bytes(guard_bytes)
+        (proj_a / "state" / "drafts" / "draft-001122334455.json").write_bytes(draft_bytes)
+        # Machine-local runtime artifacts that must never be synced.
+        for name in (
+            ".passdown.lock",
+            "events.jsonl",
+            "events.jsonl.corrupt",
+            "deliveries.json",
+            "external_receipts.json",
+            "hooks_seen.json",
+            "guard_stats.json",
+            "hub.html",
+        ):
+            (proj_a / "state" / name).write_text("local-only", encoding="utf-8")
+
+        res_init_a = self._init_vault(self.vault_a, self.data_a)
+        self.assertEqual(res_init_a.returncode, 0, msg=res_init_a.stderr)
+        res_sync_a = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_sync_a.returncode, 0, msg=res_sync_a.stderr)
+
+        # Verify vault layout and stripped machine-local fields.
+        meta_path = self.vault_a / "projects" / self.pid / "meta.toml"
+        meta = tomllib.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["project_id"], self.pid)
+        self.assertEqual(meta["remote_url"], "github.com/org/repo")
+        self.assertNotIn("external_notes_dir", meta)
+        self.assertNotIn("enabled", meta)
+        self.assertEqual(meta["dismissed_review_ids"], ["rev-a", "rev-b"])
+        self.assertFalse((self.vault_a / "projects" / self.pid / "project.toml").exists())
+        # Drafts excluded by default.
+        self.assertFalse((self.vault_a / "projects" / self.pid / "drafts").exists())
+        for name in (
+            ".passdown.lock",
+            "events.jsonl",
+            "events.jsonl.corrupt",
+            "deliveries.json",
+            "external_receipts.json",
+            "hooks_seen.json",
+            "guard_stats.json",
+            "hub.html",
+        ):
+            self.assertEqual(list(self.vault_a.rglob(name)), [], msg=f"leaked {name}")
+
+        # Machine B initializes with different external_notes_dir and dismissed_review_ids.
+        proj_b = write_project(
+            self.data_b,
+            self.pid,
+            remote_url="git@github.com:ORG/REPO.git",
+            external_notes_dir="/Users/other/ext",
+            dismissed_review_ids=["rev-c", "rev-a"],
+        )
+        res_init_b = self._init_vault(self.vault_b, self.data_b)
+        self.assertEqual(res_init_b.returncode, 0, msg=res_init_b.stderr)
+        res_sync_b = self._sync(self.vault_b, self.data_b, "--format", "json")
+        self.assertEqual(res_sync_b.returncode, 0, msg=res_sync_b.stderr)
+        payload = json.loads(res_sync_b.stdout)
+        self.assertEqual(payload["status"], "ok")
+
+        self.assertEqual((proj_b / "notes" / "why-pool.md").read_bytes(), note_bytes)
+        self.assertEqual((proj_b / "guards" / "no-unsafe.toml").read_bytes(), guard_bytes)
+        self.assertFalse((proj_b / "state" / "drafts" / "draft-001122334455.json").exists())
+
+        cfg_b = tomllib.loads((proj_b / "project.toml").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_b["external_notes_dir"], "/Users/other/ext")
+        self.assertEqual(cfg_b["dismissed_review_ids"], ["rev-a", "rev-b", "rev-c"])
+
+        # Confirm status JSON works cleanly.
+        res_status = run_sync(
+            "status",
+            "--vault",
+            str(self.vault_b),
+            "--data-dir",
+            str(self.data_b),
+            "--allow-local-remote",
+            "--format",
+            "json",
+        )
+        self.assertEqual(res_status.returncode, 0, msg=res_status.stderr)
+        status_obj = json.loads(res_status.stdout)
+        self.assertEqual(status_obj["eligible_local_projects"], [self.pid])
+        self.assertEqual(status_obj["conflicts"], [])
+        self.assertTrue(status_obj["remote_policy_ok"])
+
+        # Machine B's local remote_url and external_notes_dir remain intact.
+        self.assertEqual(cfg_b["remote_url"], "git@github.com:ORG/REPO.git")
+
+        if os.name == "posix":
+            note_mode = stat.S_IMODE((proj_b / "notes" / "why-pool.md").stat().st_mode)
+            self.assertEqual(note_mode, 0o600)
+
+        # Fresh Machine C restores from vault with empty data dir (no external_notes_dir).
+        data_c = self.root / "data-c"
+        vault_c = self.root / "vault-c"
+        self.assertEqual(self._init_vault(vault_c, data_c).returncode, 0)
+        res_c = self._sync(vault_c, data_c)
+        self.assertEqual(res_c.returncode, 0, msg=res_c.stderr)
+        cfg_c = tomllib.loads((data_c / "projects" / self.pid / "project.toml").read_text(encoding="utf-8"))
+        self.assertNotIn("external_notes_dir", cfg_c)
+        self.assertEqual(cfg_c["dismissed_review_ids"], ["rev-a", "rev-b", "rev-c"])
+        self.assertEqual((data_c / "projects" / self.pid / "notes" / "why-pool.md").read_bytes(), note_bytes)
+
+    def test_note_status_precedence_and_conflict_quarantine(self) -> None:
+        proj_a = write_project(self.data_a, self.pid, remote_url=self.remote)
+        proj_b = write_project(self.data_b, self.pid, remote_url=self.remote)
+        self._init_vault(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+
+        # Seed Active note on both via A -> B.
+        (proj_a / "notes" / "n-wrong.md").write_bytes(make_note("n-wrong", status="active", body="old"))
+        (proj_a / "notes" / "n-withdrawn.md").write_bytes(make_note("n-withdrawn", status="active", body="secret-ish"))
+        (proj_a / "notes" / "n-diverge.md").write_bytes(make_note("n-diverge", status="active", body="base"))
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        # Machine A marks n-wrong as wrong, withdraws n-withdrawn (cleared), edits n-diverge (vA).
+        wrong_bytes = make_note("n-wrong", status="wrong", body="old", status_reason="outdated")
+        withdrawn_bytes = make_note("n-withdrawn", status="withdrawn", body="", status_reason="retired")
+        diverge_a = make_note("n-diverge", status="active", body="edit-from-A")
+        (proj_a / "notes" / "n-wrong.md").write_bytes(wrong_bytes)
+        (proj_a / "notes" / "n-withdrawn.md").write_bytes(withdrawn_bytes)
+        (proj_a / "notes" / "n-diverge.md").write_bytes(diverge_a)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+
+        # Machine B edits n-diverge (vB) while keeping n-wrong/n-withdrawn Active locally.
+        diverge_b = make_note("n-diverge", status="active", body="edit-from-B", crlf=True)
+        (proj_b / "notes" / "n-diverge.md").write_bytes(diverge_b)
+        res_b = self._sync(self.vault_b, self.data_b, "--format", "json")
+        self.assertEqual(res_b.returncode, 3, msg=res_b.stdout + res_b.stderr)
+        out = json.loads(res_b.stdout)
+        self.assertEqual(out["status"], "conflict")
+        self.assertIn(f".conflicts/{self.pid}/notes/n-diverge.remote.md", out["conflicts"])
+
+        # Higher ranks won locally; diverging note left untouched locally and quarantined.
+        self.assertEqual((proj_b / "notes" / "n-wrong.md").read_bytes(), wrong_bytes)
+        self.assertEqual((proj_b / "notes" / "n-withdrawn.md").read_bytes(), withdrawn_bytes)
+        self.assertEqual((proj_b / "notes" / "n-diverge.md").read_bytes(), diverge_b)
+        conflict_file = self.vault_b / ".conflicts" / self.pid / "notes" / "n-diverge.remote.md"
+        self.assertEqual(conflict_file.read_bytes(), diverge_a)
+        # Never write *.conflict.md into notes/ and never commit .conflicts/.
+        self.assertEqual(list((proj_b / "notes").glob("*.conflict.md")), [])
+        self.assertEqual(list((self.vault_b / "projects" / self.pid / "notes").glob("*.conflict.md")), [])
+        tracked = subprocess.run(
+            ["git", "-C", str(self.vault_b), "ls-files"], check=True, capture_output=True, text=True
+        ).stdout
+        self.assertNotIn(".conflicts", tracked)
+
+        # Confirm vault copy of n-diverge remained A (not clobbered by B).
+        self.assertEqual((self.vault_b / "projects" / self.pid / "notes" / "n-diverge.md").read_bytes(), diverge_a)
+
+        # Confirm status reports the quarantined conflict.
+        res_status_b = run_sync(
+            "status",
+            "--vault",
+            str(self.vault_b),
+            "--data-dir",
+            str(self.data_b),
+            "--allow-local-remote",
+            "--format",
+            "json",
+        )
+        self.assertEqual(res_status_b.returncode, 0, msg=res_status_b.stderr)
+        self.assertIn(
+            f".conflicts/{self.pid}/notes/n-diverge.remote.md",
+            json.loads(res_status_b.stdout)["conflicts"],
+        )
+
+        # Withdrawn > Wrong check.
+        w_bytes = make_note("n-wrong", status="withdrawn", body="", status_reason="gone")
+        (proj_a / "notes" / "n-wrong.md").write_bytes(w_bytes)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+        res_b2 = self._sync(self.vault_b, self.data_b)
+        self.assertEqual(res_b2.returncode, 3)
+        self.assertEqual((proj_b / "notes" / "n-wrong.md").read_bytes(), w_bytes)
+
+    def test_uncleared_withdrawn_note_refused(self) -> None:
+        proj_a = write_project(self.data_a, self.pid, remote_url=self.remote)
+        self._init_vault(self.vault_a, self.data_a)
+        (proj_a / "notes" / "n-dirty.md").write_bytes(
+            make_note("n-dirty", status="withdrawn", body="still-here")
+        )
+        res = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("not cleared", res.stderr.lower())
+
+    def test_draft_opt_in_terminal_precedence_and_quarantine(self) -> None:
+        proj_a = write_project(self.data_a, self.pid, remote_url=self.remote)
+        proj_b = write_project(self.data_b, self.pid, remote_url=self.remote)
+        self._init_vault(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+
+        d_win = "draft-aaaaaaaaaaaa"
+        d_term_conflict = "draft-bbbbbbbbbbbb"
+        d_pend_conflict = "draft-cccccccccccc"
+        (proj_a / "state" / "drafts" / f"{d_win}.json").write_bytes(make_draft(d_win, status="approved"))
+        (proj_a / "state" / "drafts" / f"{d_term_conflict}.json").write_bytes(make_draft(d_term_conflict, status="approved"))
+        (proj_a / "state" / "drafts" / f"{d_pend_conflict}.json").write_bytes(make_draft(d_pend_conflict, status="pending", body="A"))
+        self.assertEqual(self._sync(self.vault_a, self.data_a, "--include-drafts").returncode, 0)
+
+        (proj_b / "state" / "drafts" / f"{d_win}.json").write_bytes(make_draft(d_win, status="pending"))
+        (proj_b / "state" / "drafts" / f"{d_term_conflict}.json").write_bytes(make_draft(d_term_conflict, status="dismissed"))
+        (proj_b / "state" / "drafts" / f"{d_pend_conflict}.json").write_bytes(make_draft(d_pend_conflict, status="pending", body="B"))
+
+        res = self._sync(self.vault_b, self.data_b, "--include-drafts", "--format", "json")
+        self.assertEqual(res.returncode, 3, msg=res.stdout + res.stderr)
+        self.assertEqual(json.loads((proj_b / "state" / "drafts" / f"{d_win}.json").read_text())["status"], "approved")
+        self.assertEqual(json.loads((proj_b / "state" / "drafts" / f"{d_term_conflict}.json").read_text())["status"], "dismissed")
+        self.assertTrue((self.vault_b / ".conflicts" / self.pid / "drafts" / f"{d_term_conflict}.remote.json").exists())
+        self.assertTrue((self.vault_b / ".conflicts" / self.pid / "drafts" / f"{d_pend_conflict}.remote.json").exists())
+
+    def test_guard_stricter_mode_wins_only_when_sole_difference(self) -> None:
+        proj_a = write_project(self.data_a, self.pid, remote_url=self.remote)
+        proj_b = write_project(self.data_b, self.pid, remote_url=self.remote)
+        self._init_vault(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+
+        (proj_a / "guards" / "g-mode.toml").write_bytes(make_guard("g-mode", mode="block"))
+        (proj_a / "guards" / "g-diff.toml").write_bytes(make_guard("g-diff", mode="block", reason="reason A"))
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+
+        (proj_b / "guards" / "g-mode.toml").write_bytes(make_guard("g-mode", mode="warn"))
+        b_diff_bytes = make_guard("g-diff", mode="warn", reason="reason B")
+        (proj_b / "guards" / "g-diff.toml").write_bytes(b_diff_bytes)
+
+        res = self._sync(self.vault_b, self.data_b, "--format", "json")
+        self.assertEqual(res.returncode, 3, msg=res.stdout + res.stderr)
+        g_mode_b = tomllib.loads((proj_b / "guards" / "g-mode.toml").read_text(encoding="utf-8"))
+        self.assertEqual(g_mode_b["mode"], "block")
+        # Non-mode difference quarantined, local untouched.
+        self.assertEqual((proj_b / "guards" / "g-diff.toml").read_bytes(), b_diff_bytes)
+        self.assertTrue((self.vault_b / ".conflicts" / self.pid / "guards" / "g-diff.remote.toml").exists())
+
+    def test_legacy_path_project_id_and_missing_remote_refused(self) -> None:
+        self._init_vault(self.vault_a, self.data_a)
+        # Wrong project_id for remote_url (legacy path hash).
+        wrong_pid = "0123456789abcdef"
+        write_project(self.data_a, wrong_pid, remote_url=self.remote)
+        res = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("legacy_path_project_id", res.stderr)
+
+        # Missing remote_url.
+        write_project(self.data_a, "fedcba9876543210", remote_url=None)
+        shutil_target = self.data_a / "projects" / wrong_pid
+        for p in sorted(shutil_target.rglob("*"), reverse=True):
+            p.unlink() if p.is_file() else p.rmdir()
+        shutil_target.rmdir()
+        res2 = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("remote_url", res2.stderr)
+
+    def test_remote_transport_and_vault_boundary_refusals(self) -> None:
+        for bad_remote in (
+            "http://example.com/vault.git",
+            "git://example.com/vault.git",
+            "ext::sh -c echo",
+            "ftp://example.com/vault.git",
+        ):
+            res = run_sync("init", "--vault", str(self.root / "v-bad"), "--remote", bad_remote, "--data-dir", str(self.data_a))
+            self.assertEqual(res.returncode, 1, msg=bad_remote)
+
+        # Local bare repo refused without --allow-local-remote.
+        res_local = run_sync("init", "--vault", str(self.root / "v-local"), "--remote", str(self.origin), "--data-dir", str(self.data_a))
+        self.assertEqual(res_local.returncode, 1)
+        self.assertIn("--allow-local-remote", res_local.stderr)
+
+        # Vault inside data_dir refused, and data_dir inside vault refused.
+        self.data_a.mkdir(parents=True, exist_ok=True)
+        res_inside = self._init_vault(self.data_a / "vault", self.data_a)
+        self.assertEqual(res_inside.returncode, 1)
+        res_reverse = self._init_vault(self.vault_a, self.vault_a / "data")
+        self.assertEqual(res_reverse.returncode, 1)
+
+        # Vault inside .passdown/ or .git/ refused.
+        res_pd = self._init_vault(self.root / "repo" / ".passdown" / "vault", self.data_a)
+        self.assertEqual(res_pd.returncode, 1)
+        res_git = self._init_vault(self.root / "repo" / ".git" / "vault", self.data_a)
+        self.assertEqual(res_git.returncode, 1)
+
+    def test_symlink_refusal(self) -> None:
+        if os.name == "nt":
+            self.skipTest("symlinks may require elevated privileges on Windows")
+        proj_a = write_project(self.data_a, self.pid, remote_url=self.remote)
+        self._init_vault(self.vault_a, self.data_a)
+        outside = self.root / "outside.md"
+        outside.write_bytes(make_note("n-link"))
+        (proj_a / "notes" / "n-link.md").symlink_to(outside)
+        res = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("symlink", res.stderr.lower())
+
+    def test_secret_hard_block_pii_flag_never_on_drafts_and_fail_closed_scan(self) -> None:
+        proj_a = write_project(self.data_a, self.pid, remote_url=self.remote)
+        self._init_vault(self.vault_a, self.data_a)
+
+        secret_tok = "ghp_" + ("0123456789abcdef" * 2)
+        (proj_a / "notes" / "n-sec.md").write_bytes(make_note("n-sec", body=f"leak {secret_tok}"))
+        res_sec = self._sync(self.vault_a, self.data_a, "--allow-personal")
+        self.assertEqual(res_sec.returncode, 1)
+        self.assertNotIn(secret_tok, res_sec.stderr)
+        self.assertNotIn("ghp_RAW_SECRET", res_sec.stderr)
+        self.assertFalse((self.vault_a / "projects" / self.pid / "notes" / "n-sec.md").exists())
+
+        # Buggy scanner returning exit 0 with has_secrets=True still fails closed.
+        buggy_sec = make_stub_passdown(self.root, self.scan_log, mode="buggy_allow_secret")
+        res_buggy_sec = self._sync(self.vault_a, self.data_a, "--allow-personal", stub=buggy_sec)
+        self.assertEqual(res_buggy_sec.returncode, 1)
+        self.assertNotIn("ghp_SHOULD_NOT_LEAK", res_buggy_sec.stderr)
+        (proj_a / "notes" / "n-sec.md").unlink()
+
+        # PII blocked by default, allowed with --allow-personal on notes.
+        (proj_a / "notes" / "n-pii.md").write_bytes(make_note("n-pii", body="contact alice@example.com"))
+        res_pii_block = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_pii_block.returncode, 1)
+        self.assertNotIn("alice@example.com", res_pii_block.stderr)
+
+        res_pii_ok = self._sync(self.vault_a, self.data_a, "--allow-personal")
+        self.assertEqual(res_pii_ok.returncode, 0, msg=res_pii_ok.stderr)
+
+        # Drafts NEVER pass --allow-personal and still block even with buggy scanner.
+        draft_id = "draft-deadbeef0000"
+        (proj_a / "state" / "drafts" / f"{draft_id}.json").write_bytes(
+            make_draft(draft_id, body="owner alice@example.com")
+        )
+        self.scan_log.unlink(missing_ok=True)
+        res_draft_pii = self._sync(self.vault_a, self.data_a, "--include-drafts", "--allow-personal")
+        self.assertEqual(res_draft_pii.returncode, 1)
+        self.assertNotIn("alice@example.com", res_draft_pii.stderr)
+        calls = [json.loads(line) for line in self.scan_log.read_text(encoding="utf-8").splitlines()]
+        draft_calls = [c for c in calls if "draft" in c and "--kind" in c]
+        self.assertTrue(draft_calls)
+        for call in draft_calls:
+            self.assertNotIn("--allow-personal", call)
+
+        buggy_draft = make_stub_passdown(self.root, self.scan_log, mode="buggy_allow_pii_on_draft")
+        res_buggy_draft = self._sync(
+            self.vault_a, self.data_a, "--include-drafts", "--allow-personal", stub=buggy_draft
+        )
+        self.assertEqual(res_buggy_draft.returncode, 1)
+        (proj_a / "state" / "drafts" / f"{draft_id}.json").unlink()
+
+        # Fail closed on bad JSON, exit 2, and missing required boolean fields.
+        for bad_mode in ("bad_json", "exit_2", "missing_blocked"):
+            (proj_a / "notes" / "n-check.md").write_bytes(make_note("n-check", body=f"ok {bad_mode}"))
+            bad_stub = make_stub_passdown(self.root, self.scan_log, mode=bad_mode)
+            res_bad = self._sync(self.vault_a, self.data_a, stub=bad_stub)
+            self.assertEqual(res_bad.returncode, 1, msg=bad_mode)
+
+    def test_backup_rotation_keeps_last_five_and_private_modes(self) -> None:
+        proj_a = write_project(self.data_a, self.pid, remote_url=self.remote)
+        proj_b = write_project(self.data_b, self.pid, remote_url=self.remote)
+        self._init_vault(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+
+        for idx in range(7):
+            note_id = f"n-rot-{idx}"
+            (proj_a / "notes" / f"{note_id}.md").write_bytes(make_note(note_id, status="wrong", body="v"))
+            (proj_b / "notes" / f"{note_id}.md").write_bytes(make_note(note_id, status="active", body="v"))
+            self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+            self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        backup_root = self.data_b / "sync-backup"
+        snaps = sorted(p for p in backup_root.iterdir() if p.is_dir())
+        self.assertEqual(len(snaps), 5)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(backup_root.stat().st_mode), 0o700)
+            for snap in snaps:
+                self.assertEqual(stat.S_IMODE(snap.stat().st_mode), 0o700)
+                for fpath in snap.rglob("*"):
+                    if fpath.is_file():
+                        self.assertEqual(stat.S_IMODE(fpath.stat().st_mode), 0o600)
+
+    def test_manifest_allowlist_and_advisory_lock_timeout(self) -> None:
+        other_pid = project_id_for("https://github.com/Org/Other.git")
+        write_project(self.data_a, self.pid, remote_url=self.remote)
+        self._init_vault(self.vault_a, self.data_a, "--project", other_pid)
+        res_outside = self._sync(self.vault_a, self.data_a, "--project", self.pid)
+        self.assertEqual(res_outside.returncode, 1)
+        self.assertIn("allowed_project_ids", res_outside.stderr)
+
+        if os.name == "posix":
+            import fcntl
+
+            write_project(self.data_b, self.pid, remote_url=self.remote)
+            self._init_vault(self.vault_b, self.data_b)
+            lock_path = self.data_b / "projects" / self.pid / "state" / ".passdown.lock"
+            with lock_path.open("a+") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    res_lock = self._sync(self.vault_b, self.data_b)
+                    self.assertEqual(res_lock.returncode, 1)
+                    self.assertIn("lock", res_lock.stderr.lower())
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def test_offline_exit_0_vs_75_with_require_online(self) -> None:
+        proj_a = write_project(self.data_a, self.pid, remote_url=self.remote)
+        (proj_a / "notes" / "n-off.md").write_bytes(make_note("n-off"))
+        # Initialize local vault pointing at an unreachable localhost port over ssh://.
+        vault_off = self.root / "vault-off"
+        vault_off.mkdir()
+        subprocess.run(["git", "-C", str(vault_off), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(vault_off), "remote", "add", "origin", "ssh://127.0.0.1:1/passdown-vault.git"],
+            check=True,
+        )
+        res_init = run_sync("init", "--vault", str(vault_off), "--data-dir", str(self.data_a))
+        self.assertEqual(res_init.returncode, 0, msg=res_init.stderr)
+
+        res_soft = run_sync(
+            "sync",
+            "--vault",
+            str(vault_off),
+            "--data-dir",
+            str(self.data_a),
+            "--passdown-bin",
+            str(self.stub),
+            "--format",
+            "json",
+        )
+        self.assertEqual(res_soft.returncode, 0, msg=res_soft.stderr)
+        self.assertEqual(json.loads(res_soft.stdout)["status"], "offline")
+
+        res_hard = run_sync(
+            "sync",
+            "--vault",
+            str(vault_off),
+            "--data-dir",
+            str(self.data_a),
+            "--passdown-bin",
+            str(self.stub),
+            "--require-online",
+        )
+        self.assertEqual(res_hard.returncode, 75, msg=res_hard.stderr)
+        # Local note untouched.
+        self.assertTrue((proj_a / "notes" / "n-off.md").exists())
+
+
+class TestPassdownSyncRealBinary(unittest.TestCase):
+    """Integration tests exercising the real compiled `passdown` binary once PR A lands."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        target_dir = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
+        exe = "passdown.exe" if os.name == "nt" else "passdown"
+        candidate = target_dir / "debug" / exe
+        if not candidate.is_file():
+            raise unittest.SkipTest(f"compiled binary not present at {candidate}")
+        probe = subprocess.run([str(candidate), "scan", "--help"], capture_output=True, text=True, check=False)
+        if probe.returncode != 0:
+            raise unittest.SkipTest("passdown binary does not yet provide `passdown scan` (PR A pending)")
+        cls.passdown_bin = candidate
+
+    def test_real_binary_init_parity_and_scan_secret_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = root / "origin.git"
+            init_bare_repo(origin)
+            repo = root / "work-repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/Org/RealParity.git"],
+                check=True,
+            )
+            data_dir = root / "data"
+            vault = root / "vault"
+            subprocess.run(
+                [str(self.passdown_bin), "init", "--repo", str(repo), "--data-dir", str(data_dir)],
+                check=True,
+                capture_output=True,
+            )
+            expected_pid = project_id_for("https://github.com/Org/RealParity.git")
+            self.assertTrue((data_dir / "projects" / expected_pid / "project.toml").is_file())
+
+            res_init = run_sync(
+                "init",
+                "--vault",
+                str(vault),
+                "--remote",
+                str(origin),
+                "--data-dir",
+                str(data_dir),
+                "--allow-local-remote",
+            )
+            self.assertEqual(res_init.returncode, 0, msg=res_init.stderr)
+
+            clean_note = make_note("why-real")
+            (data_dir / "projects" / expected_pid / "notes" / "why-real.md").write_bytes(clean_note)
+            res_ok = run_sync(
+                "sync",
+                "--vault",
+                str(vault),
+                "--data-dir",
+                str(data_dir),
+                "--passdown-bin",
+                str(self.passdown_bin),
+                "--allow-local-remote",
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+            self.assertEqual(
+                (vault / "projects" / expected_pid / "notes" / "why-real.md").read_bytes(),
+                clean_note,
+            )
+
+            secret = "ghp_" + ("abcdef0123456789" * 2)
+            (data_dir / "projects" / expected_pid / "notes" / "why-secret.md").write_bytes(
+                make_note("why-secret", body=f"token={secret}")
+            )
+            res_blk = run_sync(
+                "sync",
+                "--vault",
+                str(vault),
+                "--data-dir",
+                str(data_dir),
+                "--passdown-bin",
+                str(self.passdown_bin),
+                "--allow-local-remote",
+            )
+            self.assertEqual(res_blk.returncode, 1)
+            self.assertNotIn(secret, res_blk.stderr)
+            self.assertFalse((vault / "projects" / expected_pid / "notes" / "why-secret.md").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
