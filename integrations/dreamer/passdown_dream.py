@@ -65,7 +65,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r'(?i)"[^"\n]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[^"\n]*"\s*:\s*"[^\r\n"]*'
+            r'(?i)"[^"\n]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[^"\n]*"\s*:\s*"(?:\\.|[^"\\\r\n])*\\?'
         ),
         '"<redacted-key>": "[redacted]"',
     ),

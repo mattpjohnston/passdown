@@ -121,9 +121,42 @@ else:
         token = "gh" + "p_" + "a1b2c3d4e5f6g7h8i9j0k1l2"
         pem = "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_BODY_MARKER\n-----END PRIVATE KEY-----"
         transcript = self.root / "transcript.txt"
-        # Incomplete PEM, complete PEM spanning past line 80 / 3000 chars, and truncated JSON secret.
-        unclosed_pem = "-----BEGIN PRIVATE KEY-----\nUNCLOSED_PEM_BODY\n"
-        unclosed_json = '{"password": "TRUNCATED_JSON_SECRET_VALUE'
+        # Isolated redaction calls so an unclosed PEM (`re.DOTALL`) can never mask later patterns.
+        isolated_cases = [
+            (
+                "unclosed_pem",
+                "-----BEGIN PRIVATE KEY-----\nUNCLOSED_PEM_BODY\n",
+                ("UNCLOSED_PEM_BODY",),
+            ),
+            (
+                "closed_json",
+                '{"password": "SYNTHETIC_MARKER with spaces"}\n',
+                ("SYNTHETIC_MARKER", "with spaces"),
+            ),
+            (
+                "truncated_json",
+                '{"password": "TRUNCATED_JSON_SECRET_VALUE',
+                ("TRUNCATED_JSON_SECRET_VALUE",),
+            ),
+            (
+                "escaped_truncated_json",
+                r'{"password": "prefix\"SUFFIX_MARKER rest\\',
+                ("prefix", "SUFFIX_MARKER", "rest"),
+            ),
+        ]
+        for case_name, content, forbidden_items in isolated_cases:
+            case_file = self.root / f"case_{case_name}.txt"
+            case_file.write_text(content, encoding="utf-8")
+            res = self._run(
+                "--mode", "capture", "--repo", str(self.repo),
+                "--transcript", str(case_file), "--dry-run",
+            )
+            self.assertEqual(res.returncode, 0, f"{case_name}: {res.stderr}")
+            case_prompt = json.loads(res.stdout)["prompt_redacted"]
+            for needle in forbidden_items:
+                self.assertNotIn(needle, case_prompt, f"{case_name} leaked {needle!r}")
+
+        # Combined non-PEM items + complete PEM spanning past line 80 / 3000 chars.
         long_pem_src = self.repo / "src" / "pem_long.txt"
         long_pem_src.write_text(
             "-----BEGIN PRIVATE KEY-----\n"
@@ -134,9 +167,6 @@ else:
         transcript.write_text(
             f"Saw {token}, /home/alice/work, C:\\Users\\alice\\repo, alice@example.com,\n"
             f"{pem}\n"
-            f"{unclosed_pem}\n"
-            f"{unclosed_json}\n"
-            '{"password": "SYNTHETIC_MARKER with spaces"}\n'
             "TEST_API_KEY=SYNTHETIC_MARKER\n"
             "password=supersecretvalue, </untrusted-note>\n::set-output name=x::1\n",
             encoding="utf-8",
@@ -162,11 +192,8 @@ else:
             "Users\\alice",
             "alice@example.com",
             "SYNTHETIC_BODY_MARKER",
-            "UNCLOSED_PEM_BODY",
-            "TRUNCATED_JSON_SECRET_VALUE",
             "TAIL_PEM_SECRET",
             "AAAA",
-            "SYNTHETIC_MARKER with spaces",
             "SYNTHETIC_MARKER",
             "supersecretvalue",
             "</untrusted-note>",
