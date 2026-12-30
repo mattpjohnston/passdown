@@ -1,12 +1,34 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)] // REASON(2026-12-28): integration tests compile tests/common/mod.rs per test crate and each crate uses a subset of helpers.
 
+use passdown::project::load_project;
+use passdown::store::{EventEntry, EventLog};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+pub(crate) fn read_events(repo: &Path, data: &Path) -> Result<Vec<EventEntry>, Box<dyn Error>> {
+    let (_, _, paths) = load_project(repo, data)?.ok_or("project not found")?;
+    Ok(EventLog::new(paths.state_dir.join("events.jsonl")).read_all()?)
+}
+
+pub(crate) fn read_status_json(repo: &Path, data: &Path) -> Result<Value, Box<dyn Error>> {
+    let out = run_cli(&[
+        "status",
+        "--repo",
+        path_str(repo)?,
+        "--data-dir",
+        path_str(data)?,
+        "--format",
+        "json",
+    ])?;
+    assert!(out.status.success());
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
 
 pub(crate) fn write_file(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {

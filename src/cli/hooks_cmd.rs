@@ -16,6 +16,7 @@ use passdown::hooks::{
 use passdown::mcp::{serve_stdio, McpConfig};
 use passdown::note::{CalendarDate, Label, Note, NoteId, PinKind, SourceKind, Status};
 use passdown::project::{discover_repo, load_project, resolve_data_dir, RepoInfo};
+use passdown::recall::{recall_blind_note_refs, MAX_FALLBACK_MATCHES};
 use passdown::receipts::{
     ExternalReceipt, ExternalReceiptCache, DEFAULT_RECEIPT_TTL_SECS, RECEIPTS_FILE_NAME,
 };
@@ -560,7 +561,26 @@ fn deliver_general_hook_notes(
     }
 
     let query = build_hook_query(ctx, targets);
-    let matched = match_notes_exact_all(all_notes, &query);
+    let mut matched = match_notes_exact_all(all_notes, &query);
+    let mut used_blind_recall = false;
+    if matched.is_empty() && is_blind_recall_event(&ctx.ev) {
+        if let Some(prompt) = targets.prompt_text.as_deref() {
+            // Exclude branch-scoped handoffs entirely from Tier-2B: eligible handoffs
+            // already match Tier-1 exact branch equality, so lexical fallback must never
+            // disclose a handoff from another branch.
+            let candidates: Vec<&Note> = all_notes
+                .iter()
+                .filter(|note| {
+                    note.header.status != Status::Withdrawn && note.header.label != Label::Handoff
+                })
+                .collect();
+            let hits = recall_blind_note_refs(&candidates, prompt, MAX_FALLBACK_MATCHES);
+            if !hits.is_empty() {
+                matched = hits.into_iter().map(|hit| hit.note).collect();
+                used_blind_recall = true;
+            }
+        }
+    }
     if matched.is_empty() {
         ctx.log(EventKind::Silent, None, "no matching notes".to_owned());
         return ctx.fallback();
@@ -592,12 +612,21 @@ fn deliver_general_hook_notes(
     else {
         return ctx.fallback();
     };
-    let match_sources: Vec<Option<MatchSource>> = matched_notes
-        .iter()
-        .map(|note| classify_note_match_source(note, targets, &query))
-        .collect();
+    let match_sources: Vec<Option<MatchSource>> = if used_blind_recall {
+        vec![Some(MatchSource::SemanticLexical); matched_notes.len()]
+    } else {
+        matched_notes
+            .iter()
+            .map(|note| classify_note_match_source(note, targets, &query))
+            .collect()
+    };
     record_hook_deliveries(ctx, &outcomes, &levels, &match_sources);
     response
+}
+
+fn is_blind_recall_event(ev: &NormalizedHookEvent) -> bool {
+    ev.event_name == "UserPromptSubmit"
+        || (ev.agent == AgentKind::Agy && ev.event_name == "PreInvocation")
 }
 
 enum ReceiptUpdate {
