@@ -38,7 +38,7 @@ passdown --version
 passdown self-test --format json
 ```
 
-The release installers write to `~/.local/bin` (Linux/macOS) and `%LOCALAPPDATA%\Programs\passdown\bin` (Windows) without modifying `PATH`. Add that directory to `PATH` or run the full-path command printed by the installer.
+The release installers write to `~/.local/bin` (Linux/macOS) and `%LOCALAPPDATA%\Programs\passdown\bin` (Windows) without modifying `PATH`. Add that directory to `PATH` or run the full-path command printed by the installer. Released `v0.1.3` binaries predate `draft`, `inbox`, `--symbol`, and Tier-2B blind-prompt recall; build from `main` (`cargo build --release --locked`) to use them before the upcoming `v0.2.0` release.
 
 `self-test` runs 8 end-to-end checks inside a temporary `0700` directory and deletes it on exit. It never reads or writes `PASSDOWN_DATA_DIR`, `XDG_DATA_HOME`, the current working directory, or agent settings files.
 
@@ -137,7 +137,7 @@ The workflow loads `.passdown/guards` and `.passdown/notes` from `github.event.p
 3. Running on `pull_request` (never `pull_request_target`) with `permissions: contents: read`, `persist-credentials: false`, and `git --attr-source=HEAD^1` (falling back to `$BASE_SHA`) avoids exposing write tokens or secrets and prevents PR `.gitattributes` rules such as `-diff` from suppressing diff hunks.
 4. Passing explicit `--notes-dir` and `--guards-dir` runs on an uninitialized CI checkout without calling `passdown init`. Neither `pr-check --notes-dir` nor `guard check --repo . --guards-dir` (without `--record-stats`) requires or resolves `PASSDOWN_DATA_DIR`, `XDG_DATA_HOME`, or `HOME`.
 
-Because `pr-check` evaluates notes from the base commit, any edit to a cited file fails the check even when the quote or section stays intact (`pointers_only` or `file_changed_since`), and updating or withdrawing that note in the same PR will not clear the check. Update or withdraw the note in a prior PR, or pass `--warn-only` to `passdown pr-check` if you want advisory note checks while keeping `guard check` blocking.
+Because `pr-check` evaluates notes from the base commit, any edit to a file cited by a whole-file or quote-only anchor can fail the check (`pointers_only` or `file_changed_since`) even when the quote or section stays intact; symbol-anchored `.rs`/`.go` code notes remain `valid` across unrelated edits in the same file as long as the extracted symbol body and retained quotes are unchanged (and `script` `how` notes emit a `file_changed_since` warning). Updating or withdrawing a failing note in the same PR will not clear the check — update or withdraw it in a prior PR, or pass `--warn-only` to `passdown pr-check` for advisory note checks while keeping `guard check` blocking.
 
 `passdown guard check` reports `match_kind: "binary_diff"` (with `"binary diff cannot be inspected offline: ..."`) on binary diffs touching guarded paths because binary content cannot be inspected offline; it uses the guard's own mode (`block` guards fail the check with exit `1`, while `warn` guards emit a warning and exit `0`).
 
@@ -153,6 +153,6 @@ python3 integrations/dreamer/passdown_dream.py --mode heal --repo /path/to/repo 
 ```
 
 - `--mode capture` gathers recent commits, optional redacted `--transcript`, and bounded live excerpts, runs BYO `claude` or `codex`, enforces `how`-only `trigger_phrase`, and pipes `schema_version: 1` envelopes into `passdown draft add --json -`.
-- `--mode heal` inspects `passdown review --format json` and `passdown reverify <id> --format json`, proposes `refresh_note`/`retire_note` drafts, and optionally emits read-only GitHub ```` ```suggestion ```` blocks for shared team notes without modifying files in git.
-- `integrations/github-actions/passdown-dream-pr.yml` provides a non-blocking (`continue-on-error: true`), opt-in PR workflow template requiring a BYO secret (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`).
-- Compatibility note: `v0.2.0` reads legacy `v0.1.x` notes unchanged; shared notes containing `[sources.symbol]` (`.rs`/`.go` only in M1) require `v0.2.0+` because `v0.1.3` uses `#[serde(deny_unknown_fields)]`.
+- `--mode heal` inspects `passdown review --format json` and `passdown reverify <id> --format json` (never re-reading source files whose `current_snippet` was withheld), proposes `refresh_note`/`retire_note` drafts, and with `--emit-pr-suggestions` emits honest, reviewable PR proposal markdown blocks (only for accepted `staged`/`updated_pending` drafts, never modifying files in git or claiming private `withdraw` removes shared notes).
+- `integrations/github-actions/passdown-dream-pr.yml` provides a non-blocking (`continue-on-error: true`), opt-in PR workflow template executing `passdown_dream.py` strictly from the trusted base branch checkout with a configured `DREAMER_PROVIDER` (`claude` or `codex`) and BYO secret (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`), uploading proposals as a workflow artifact.
+- Release compatibility expectation: the upcoming `v0.2.0` release is expected to read legacy `v0.1.x` notes unchanged; shared notes containing `[sources.symbol]` (`.rs`/`.go` only in M1) will require `v0.2.0+` because `v0.1.3` uses `#[serde(deny_unknown_fields)]`.

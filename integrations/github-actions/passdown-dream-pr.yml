@@ -1,9 +1,11 @@
 name: Passdown Dream PR Suggestions (Opt-in)
 
 # Strictly opt-in, non-blocking outer-plane workflow.
-# Requires a BYO model API key stored as a repository secret
-# (ANTHROPIC_API_KEY for claude, or OPENAI_API_KEY for codex).
-# Never commits to the repository or modifies .passdown/notes/.
+# Trust boundary: runs `integrations/dreamer/passdown_dream.py` exclusively from
+# the trusted base branch (`.passdown-trusted`) with `pull_request` (never
+# `pull_request_target`), never executes PR-head code with model API keys, uploads
+# proposals as an artifact instead of printing untrusted text to Actions logs,
+# and never commits to the repository or modifies `.passdown/notes/`.
 
 on:
   pull_request:
@@ -12,12 +14,18 @@ on:
 
 permissions:
   contents: read
-  # Optional: grant `pull-requests: write` only if you add a step that posts
-  # the generated suggestion markdown as a PR review comment.
 
 concurrency:
   group: passdown-dream-pr-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
+env:
+  # Select one provider CLI (`claude` or `codex`) and configure its matching secret
+  # (ANTHROPIC_API_KEY for claude, OPENAI_API_KEY for codex).
+  DREAMER_PROVIDER: "claude"
+  # Replace both placeholders with a verified release version and 64-hex SHA-256 digest.
+  PASSDOWN_VERSION: "<PINNED_VERSION>"
+  PASSDOWN_SHA256: "<PINNED_SHA256>"
 
 jobs:
   dream-suggestions:
@@ -26,23 +34,26 @@ jobs:
     timeout-minutes: 10
     continue-on-error: true
     steps:
-      - name: Checkout repository
+      - name: Checkout trusted base code (script & base notes)
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          ref: ${{ github.event.pull_request.base.sha || github.ref }}
+          path: .passdown-trusted
+          persist-credentials: false
+
+      - name: Checkout target repo files read-only
+        uses: actions/checkout@v7
+        with:
+          path: .passdown-target
           persist-credentials: false
 
       - name: Install pinned passdown binary
         shell: bash
-        env:
-          # Replace both placeholders with a verified release version and 64-hex SHA-256 digest before enabling.
-          PASSDOWN_VERSION: "<PINNED_VERSION>"
-          PASSDOWN_SHA256: "<PINNED_SHA256>"
         run: |
           set -euo pipefail
           if [[ "$PASSDOWN_VERSION" == *"<"* || "$PASSDOWN_SHA256" == *"<"* ]]; then
-            echo "note: pin PASSDOWN_VERSION and PASSDOWN_SHA256 before enabling this workflow" >&2
-            exit 0
+            echo "error: pin PASSDOWN_VERSION and PASSDOWN_SHA256 before enabling this workflow" >&2
+            exit 1
           fi
           case "$PASSDOWN_VERSION" in
             ""|*[!A-Za-z0-9._-]*)
@@ -62,35 +73,71 @@ jobs:
           printf '%s  %s\n' "$PASSDOWN_SHA256" "${tmp_dir}/${archive}" | sha256sum -c -
           tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir"
           bin_path="$(find "$tmp_dir" -maxdepth 2 -type f -name passdown | head -n 1)"
+          if [[ -z "$bin_path" || ! -f "$bin_path" ]]; then
+            echo "error: archive did not contain a passdown binary" >&2
+            exit 1
+          fi
           install_dir="${RUNNER_TEMP}/passdown-bin"
           mkdir -p -- "$install_dir"
           install -m 0755 -- "$bin_path" "${install_dir}/passdown"
           echo "$install_dir" >> "$GITHUB_PATH"
 
-      - name: Generate read-only PR suggestion blocks
+      - name: Verify configured provider CLI and secret
         shell: bash
         env:
-          # Configure the BYO runner secret matching --runner (never hardcode keys).
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -euo pipefail
-          if ! command -v passdown >/dev/null 2>&1; then
-            echo "note: passdown not installed; skipping dream suggestions."
-            exit 0
+          case "$DREAMER_PROVIDER" in
+            claude)
+              if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+                echo "error: ANTHROPIC_API_KEY secret is required when DREAMER_PROVIDER=claude" >&2
+                exit 1
+              fi
+              ;;
+            codex)
+              if [[ -z "${OPENAI_API_KEY:-}" ]]; then
+                echo "error: OPENAI_API_KEY secret is required when DREAMER_PROVIDER=codex" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "error: DREAMER_PROVIDER must be 'claude' or 'codex'" >&2
+              exit 1
+              ;;
+          esac
+          if ! command -v "$DREAMER_PROVIDER" >/dev/null 2>&1; then
+            echo "error: provider CLI '$DREAMER_PROVIDER' is not installed on this runner; install a pinned version before running the dreamer step" >&2
+            exit 1
           fi
-          if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
-            echo "note: ANTHROPIC_API_KEY secret not configured; skipping dream suggestions."
-            exit 0
-          fi
+
+      - name: Generate read-only PR proposal artifact
+        shell: bash
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
           tmp_data="${RUNNER_TEMP}/passdown-dream-data"
-          out_md="${RUNNER_TEMP}/passdown-suggestions.md"
-          passdown init --repo . --data-dir "$tmp_data"
-          python3 integrations/dreamer/passdown_dream.py \
+          out_dir="${RUNNER_TEMP}/passdown-dream-out"
+          out_md="${out_dir}/passdown-suggestions.md"
+          mkdir -p -- "$tmp_data" "$out_dir"
+          passdown init --repo .passdown-target --data-dir "$tmp_data"
+          # Execute only the trusted base checkout's dreamer script (never PR-head code).
+          python3 .passdown-trusted/integrations/dreamer/passdown_dream.py \
             --mode heal \
-            --runner claude \
-            --repo . \
+            --runner "$DREAMER_PROVIDER" \
+            --repo .passdown-target \
             --data-dir "$tmp_data" \
             --emit-pr-suggestions \
             --output "$out_md"
-          cat "$out_md"
+
+      - name: Upload proposal markdown artifact
+        if: ${{ hashFiles(format('{0}/passdown-dream-out/passdown-suggestions.md', runner.temp)) != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: passdown-dream-proposals
+          path: ${{ runner.temp }}/passdown-dream-out/passdown-suggestions.md
+          if-no-files-found: warn
+          retention-days: 7
