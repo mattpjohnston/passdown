@@ -20,6 +20,7 @@ pub mod section;
 pub mod self_test;
 pub mod share;
 pub mod store;
+pub mod symbol;
 pub mod truth_check;
 
 pub use hook_input::{

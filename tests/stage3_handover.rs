@@ -105,6 +105,7 @@ fn code_note(
                 },
                 section: None,
                 command_claim: None,
+                symbol: None,
             }],
         },
         body: if withdrawn {
@@ -156,6 +157,7 @@ fn ext_how_note(
                 },
                 section: None,
                 command_claim: None,
+                symbol: None,
             }],
         },
         body: if withdrawn {
@@ -1443,6 +1445,7 @@ fn cmd_how_note(id: &str, exp: Option<&str>, body: &str) -> Result<Note, Box<dyn
                 quotes: Vec::new(),
                 section: None,
                 command_claim: None,
+                symbol: None,
             }],
         },
         body: body.to_owned(),
@@ -1488,6 +1491,7 @@ fn agents_index_on_drops_expired_and_stale_how_notes_to_pointers_only() -> Resul
             sha256: setup_sec.sha256.clone(),
         }),
         command_claim: None,
+        symbol: None,
     }];
     put_note(&repo_notes, &section_intact)?;
     write_file(
@@ -1584,6 +1588,7 @@ fn agents_index_write_then_check_converges_for_note_citing_agents_md() -> Result
         quotes: vec!["Run checks before pushing.".to_owned()],
         section: None,
         command_claim: None,
+        symbol: None,
     }];
     put_note(&ws.repo.join(".passdown/notes"), &self_citing)?;
 

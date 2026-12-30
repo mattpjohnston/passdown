@@ -83,6 +83,7 @@ fn build_code_note(
                 },
                 section: None,
                 command_claim: None,
+                symbol: None,
             }],
         },
         body: if status == Status::Withdrawn {
@@ -134,6 +135,7 @@ fn build_external_note(
                 },
                 section: None,
                 command_claim: None,
+                symbol: None,
             }],
         },
         body: if status == Status::Withdrawn {
@@ -174,6 +176,7 @@ fn build_command_how_note(id: &str, cmd: &str, body: &str) -> Result<Note, Box<d
                 quotes: Vec::new(),
                 section: None,
                 command_claim: None,
+                symbol: None,
             }],
         },
         body: body.to_owned(),
@@ -868,6 +871,7 @@ fn share_rejects_ineligible_notes() -> Result<(), Box<dyn Error>> {
         quotes: vec!["q".to_owned()],
         section: None,
         command_claim: None,
+        symbol: None,
     });
     assert!(try_share(&mixed, Some(&ext_repo)).is_err());
     Ok(())
@@ -2766,6 +2770,7 @@ fn review_and_share_surface_failed_command_claims() -> Result<(), Box<dyn Error>
             quotes: vec!["Check exit status.".to_owned()],
             section: None,
             command_claim: None,
+            symbol: None,
         },
     );
 
@@ -2893,6 +2898,7 @@ fn write_drifted_md_source(
             sha256: sha,
         }),
         command_claim: None,
+        symbol: None,
     })
 }
 
@@ -2931,6 +2937,7 @@ fn review_report_deduplicates_omits_passing_cmd_and_keeps_dismissed_failed_cmd(
                 exit_code: 0,
                 git_tree_hash: tree_hash.clone(),
             }),
+            symbol: None,
         },
     ];
 
@@ -3022,6 +3029,7 @@ fn pr_check_external_with_failed_command_is_broken_while_passing_stays_ok(
                 exit_code,
                 git_tree_hash: tree_hash.clone(),
             }),
+            symbol: None,
         });
         Ok(note)
     };

@@ -750,15 +750,8 @@ fn mcp_json_replies_stay_valid_when_truncated_past_16kib() -> Result<(), Box<dyn
     Ok(())
 }
 
-#[test]
-fn mcp_layered_stores_duplicate_secret_key_and_search_body_truncation() -> Result<(), Box<dyn Error>>
-{
-    let tmp = tempfile::tempdir()?;
-    let (repo, data) = setup_project(tmp.path(), "main")?;
-    let src_text = "pub fn shared_fn() {}\n";
-    write_file(&repo.join("src/shared.rs"), src_text)?;
-
-    let shared_note = passdown::note::Note {
+fn make_shared_mcp_note(src_text: &str) -> Result<passdown::note::Note, Box<dyn Error>> {
+    Ok(passdown::note::Note {
         header: passdown::note::NoteHeader {
             id: passdown::note::NoteId::parse("team-shared-mcp")?,
             label: passdown::note::Label::Why,
@@ -786,10 +779,21 @@ fn mcp_layered_stores_duplicate_secret_key_and_search_body_truncation() -> Resul
                 quotes: vec!["pub fn shared_fn() {}".to_owned()],
                 section: None,
                 command_claim: None,
+                symbol: None,
             }],
         },
         body: "SHARED_MCP_NEEDLE team rationale".to_owned(),
-    };
+    })
+}
+
+#[test]
+fn mcp_layered_stores_duplicate_secret_key_and_search_body_truncation() -> Result<(), Box<dyn Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let src_text = "pub fn shared_fn() {}\n";
+    write_file(&repo.join("src/shared.rs"), src_text)?;
+    let shared_note = make_shared_mcp_note(src_text)?;
     let shared_path = repo.join(".passdown/notes/team-shared-mcp.md");
     let original_shared = passdown::note::serialize_note(&shared_note)?;
     write_file(&shared_path, &original_shared)?;

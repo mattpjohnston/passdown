@@ -689,6 +689,7 @@ fn prepare_writes(
                 for s in &mut updated.header.sources {
                     s.quotes.clear();
                     s.section = None;
+                    s.symbol = None;
                 }
                 updated.header.status_reason.clone_from(&archive_reason);
             }

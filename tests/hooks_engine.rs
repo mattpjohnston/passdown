@@ -3940,6 +3940,7 @@ fn b1_fixture_notes() -> Result<Vec<passdown::note::Note>, Box<dyn Error>> {
                     quotes: vec!["retry backoff line".to_owned()],
                     section: None,
                     command_claim: None,
+                    symbol: None,
                 }],
             },
             body: body.to_owned(),

@@ -10,10 +10,11 @@ use crate::note::{
     NoteId, Sharing, Source, SourceKind, Status,
 };
 use crate::sanitize::push_unique;
-use crate::secrets::sanitize_or_redact_secret;
+use crate::secrets::{redact_if_secret, sanitize_or_redact_secret};
 use crate::section::{
     find_section, is_valid_sha256_hex, normalize_line_endings, sha256_normalized, split_sections,
 };
+use crate::symbol::{extract_symbol, SymbolError};
 
 pub use crate::git_tree::compute_repo_tree_hash;
 
@@ -405,9 +406,19 @@ fn collect_pointers(note: &Note) -> Vec<String> {
         push_unique(&mut pointers, pin.value.clone());
     }
     for source in &note.header.sources {
-        let entry = match source.section.as_ref().and_then(|s| s.heading.as_deref()) {
-            Some(heading) => format!("{}#{heading}", source.location),
-            None => source.location.clone(),
+        let entry = match (
+            source.section.as_ref().and_then(|s| s.heading.as_deref()),
+            source.symbol.as_ref(),
+        ) {
+            (Some(heading), _) => format!("{}#{heading}", source.location),
+            (None, Some(sym)) => {
+                format!(
+                    "{}#{}",
+                    source.location,
+                    redact_if_secret("symbol", &sym.name)
+                )
+            }
+            (None, None) => source.location.clone(),
         };
         push_unique(&mut pointers, entry);
     }
@@ -592,6 +603,47 @@ where
     };
 
     cache.evaluate(&canon_target, read_fn, |normalized, actual_file_hash| {
+        if let Some(sym_ref) = &source.symbol {
+            let safe_sym = sanitize_or_redact_secret("symbol", &sym_ref.name, 128, "[redacted]");
+            let extracted = match extract_symbol(&source.location, normalized, &sym_ref.name) {
+                Ok(sym) => sym,
+                Err(SymbolError::NotFound(_)) => {
+                    return SourceState::Changed {
+                        reason: format!("symbol {safe_sym} no longer found"),
+                    };
+                }
+                Err(SymbolError::Ambiguous { candidates, .. }) => {
+                    return SourceState::Changed {
+                        reason: format!(
+                            "symbol {safe_sym} is ambiguous ({})",
+                            candidates.join(", ")
+                        ),
+                    };
+                }
+                Err(SymbolError::UnsupportedLanguage(_)) => {
+                    return SourceState::Changed {
+                        reason: format!("symbol {safe_sym} unsupported language"),
+                    };
+                }
+                Err(SymbolError::InvalidName(_)) => {
+                    return SourceState::Changed {
+                        reason: format!("symbol {safe_sym} invalid name"),
+                    };
+                }
+            };
+            if extracted.normalized_sha256 != sym_ref.normalized_sha256 {
+                return SourceState::Changed {
+                    reason: format!("symbol {safe_sym} changed"),
+                };
+            }
+            if !all_quotes_present(normalized, &source.quotes) {
+                return SourceState::Changed {
+                    reason: "quote no longer present".to_owned(),
+                };
+            }
+            return SourceState::Unchanged;
+        }
+
         let sections = split_sections(&source.location, normalized);
 
         if let Some(sec_ref) = &source.section {
@@ -775,6 +827,7 @@ mod tests {
             quotes: vec![quote.to_owned()],
             section: None,
             command_claim: None,
+            symbol: None,
         };
         let opts = CheckOptions {
             repo_root: Some(dir.path()),

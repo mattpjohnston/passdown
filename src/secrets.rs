@@ -243,6 +243,9 @@ pub fn scan_note(note: &Note) -> ScanReport {
                 heading,
             ));
         }
+        if let Some(sym) = &source.symbol {
+            findings.extend(scan_text(&format!("sources[{idx}].symbol.name"), &sym.name));
+        }
         for (q_idx, quote) in source.quotes.iter().enumerate() {
             findings.extend(scan_text(&format!("sources[{idx}].quotes[{q_idx}]"), quote));
         }

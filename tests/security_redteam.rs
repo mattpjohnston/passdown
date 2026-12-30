@@ -101,6 +101,7 @@ fn make_simple_note(
                 quotes: vec![quote.to_owned()],
                 section,
                 command_claim: None,
+                symbol: None,
             }],
         },
         body: body.to_owned(),

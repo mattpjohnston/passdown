@@ -73,6 +73,7 @@ fn make_clean_note() -> Result<Note, Box<dyn Error>> {
                 }),
                 quotes: vec!["fn ok() {}".to_owned()],
                 command_claim: None,
+                symbol: None,
             }],
             evidence: Evidence::Measured,
             owner: "team-core".to_owned(),

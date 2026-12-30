@@ -447,6 +447,7 @@ fn check_save_and_verify(
                 quotes,
                 section,
                 command_claim: None,
+                symbol: None,
             }],
         },
         body: SAMPLE_NOTE_BODY.to_owned(),
