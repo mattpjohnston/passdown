@@ -897,6 +897,150 @@ fn go_file_wide_linkname_and_shared_directive_flood() -> TestResult {
 }
 
 #[test]
+fn go_foreign_linkname_embedded_dedup_and_trailing_linkname_reverify() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // Sibling linkname inside pending_start does not invalidate A when edited.
+    let pending_before =
+        "package p\n//go:noinline\n//go:linkname B q.Old\nfunc A() {}\nvar B int\n";
+    let pending_link_edited = pending_before.replace("q.Old", "q.New");
+    assert_symbol_drift(
+        dir.path(),
+        "pend_a_ok.go",
+        pending_before,
+        &pending_link_edited,
+        "A",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "pend_b_drift.go",
+        pending_before,
+        &pending_link_edited,
+        "B",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "pend_a_noinline.go",
+        pending_before,
+        &pending_before.replace("//go:noinline\n", ""),
+        "A",
+        false,
+    )?;
+
+    // Embedded linkname inside raw_body is not duplicated.
+    let embedded = "package p\n//go:noinline\n//go:linkname F q.Old\nfunc F() {}\n";
+    let emb_sym = extract_symbol("emb.go", embedded, "F")?;
+    assert_eq!(emb_sym.raw_body.matches("//go:linkname F q.Old").count(), 1);
+
+    // iota const block with foreign leading linkname must not share normalized_sha256 across A and B.
+    let iota_src =
+        "package p\n//go:noinline\n//go:linkname B q.Old\nconst (\n    A = iota\n    B\n)\n";
+    let iota_syms = list_symbols("iota_link.go", iota_src)?;
+    assert_eq!(iota_syms.len(), 2);
+    assert_ne!(
+        iota_syms[0].normalized_sha256, iota_syms[1].normalized_sha256,
+        "iota A and B must not share normalized hash when linkname targets B"
+    );
+    Ok(())
+}
+
+#[test]
+fn go_trailing_linkname_reverify_visibility() -> TestResult {
+    // Nearby and distant trailing //go:linkname directives stay visible via reverify.
+    let repo = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    init_git_repo(repo.path())?;
+    let go_file = repo.path().join("src/f.go");
+    fs::create_dir_all(repo.path().join("src"))?;
+    run_ok(&["init"], data.path(), repo.path())?;
+
+    let near_before = "package p\nfunc F() int { return 1 }\n//go:linkname F q.Old\n";
+    let near_after = near_before.replace("q.Old", "q.New");
+    fs::write(&go_file, near_before)?;
+    let near_id = extract_saved_id(&run_ok(
+        &[
+            "keep",
+            "--label",
+            "why",
+            "--source",
+            "code:src/f.go",
+            "--symbol",
+            "F",
+            "--body",
+            "nearby trailing linkname",
+            "--today",
+            "2026-12-30",
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+    fs::write(&go_file, near_after)?;
+    let near_rev: serde_json::Value = serde_json::from_str(&run_ok(
+        &[
+            "reverify",
+            "--format",
+            "json",
+            "--today",
+            "2026-12-30",
+            &near_id,
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+    assert_eq!(near_rev["command_ready"], true, "near_rev={near_rev}");
+    assert!(
+        near_rev["sources"][0]["current_snippet"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("//go:linkname F q.New"),
+        "near_rev={near_rev}"
+    );
+
+    let gap = "\n".repeat(26);
+    let far_before =
+        format!("package p\nfunc F() int {{ return 1 }}{gap}\n//go:linkname F q.Old\n");
+    let far_after = far_before.replace("q.Old", "q.New");
+    fs::write(&go_file, &far_before)?;
+    let far_id = extract_saved_id(&run_ok(
+        &[
+            "keep",
+            "--label",
+            "why",
+            "--source",
+            "code:src/f.go",
+            "--symbol",
+            "F",
+            "--body",
+            "distant trailing linkname",
+            "--today",
+            "2026-12-30",
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+    fs::write(&go_file, &far_after)?;
+    let far_rev: serde_json::Value = serde_json::from_str(&run_ok(
+        &[
+            "reverify",
+            "--format",
+            "json",
+            "--today",
+            "2026-12-30",
+            &far_id,
+        ],
+        data.path(),
+        repo.path(),
+    )?)?;
+    assert_eq!(far_rev["command_ready"], true, "far_rev={far_rev}");
+    assert_eq!(
+        far_rev["sources"][0]["snippet_notice"],
+        "showing first 20 lines of symbol (lines 2-29); inspect full symbol if the edit is below line 21"
+    );
+    Ok(())
+}
+
+#[test]
 fn rust_macro_rules_bodies_are_skipped_without_leaking_attrs_or_swallowing_items() -> TestResult {
     let dir = tempfile::tempdir()?;
     let src = r"#[macro_export]

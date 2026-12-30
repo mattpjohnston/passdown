@@ -143,9 +143,11 @@ pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
 ///   runs to a single ASCII space.
 /// - **Go:** strips ordinary comments (replacing multiline block comments with
 ///   `\n` for ASI semantics), preserves declaration-bound leading `//go:`
-///   directives and all in-body `//go:` directives, drops leading file/tool
-///   directives (`//go:build`, `//go:debug`, `//go:generate`, and file-level
-///   cgo linker directives), preserves string/rune literals verbatim, drops
+///   directives (excluding foreign targeted `//go:linkname` /
+///   `//go:linknamestd` directives when normalizing a specific symbol) and all
+///   in-body `//go:` directives, drops leading file/tool directives
+///   (`//go:build`, `//go:debug`, `//go:generate`, and file-level cgo linker
+///   directives), preserves string/rune literals verbatim, drops
 ///   blank/comment-only lines, trims leading/trailing horizontal whitespace per
 ///   line, collapses internal horizontal whitespace, and preserves `\n` line
 ///   boundaries.
@@ -154,7 +156,7 @@ pub fn normalize_symbol_body(lang: SymbolLang, raw: &str) -> String {
     let normalized = normalize_line_endings(raw);
     match lang {
         SymbolLang::Rust => normalize_rust(&normalized),
-        SymbolLang::Go => normalize_go(&normalized),
+        SymbolLang::Go => normalize_go_for_symbol(&normalized, None),
     }
 }
 
@@ -192,7 +194,7 @@ fn normalize_rust(text: &str) -> String {
     out
 }
 
-fn normalize_go(text: &str) -> String {
+fn normalize_go_for_symbol(text: &str, symbol_name: Option<&str>) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut state = LineNormState::default();
@@ -210,10 +212,14 @@ fn normalize_go(text: &str) -> String {
                     state.pending_hws = true;
                 }
             }
-            // Drop excluded directives before the declaration's first code token so
-            // mixed leading directives (e.g. //go:noinline + //go:generate) cannot
-            // affect hashes, while preserving all directives inside symbol bodies.
-            TokenKind::Directive if !saw_code && !is_go_declaration_directive(slice) => {}
+            // Drop excluded directives and foreign targeted linknames before the
+            // declaration's first code token, while preserving in-body directives.
+            TokenKind::Directive
+                if !saw_code
+                    && (!is_go_declaration_directive(slice)
+                        || symbol_name.is_some_and(|sym| {
+                            go_linkname_target(slice).is_some_and(|target| target.as_ref() != sym)
+                        })) => {}
             TokenKind::Whitespace => {
                 for (seg_idx, seg) in slice.split('\n').enumerate() {
                     if seg_idx > 0 {
@@ -287,7 +293,14 @@ pub fn list_symbols(
                 "cumulative extracted symbol bodies exceed 32 MiB".to_owned(),
             ));
         }
-        let extraction = if item.shared_leading.is_none() && item.linkname_leading.is_none() {
+        let extraction = if item.shared_leading.is_none()
+            && item.linkname_leading.is_none()
+            && (lang != SymbolLang::Go
+                || !normalized
+                    .get(item.start_byte..item.end_byte)
+                    .unwrap_or_default()
+                    .contains("//go:linkname"))
+        {
             let span = (item.start_byte, item.end_byte);
             if let Some((_, prev_sha, prev_norm)) =
                 last_hashes.as_ref().filter(|(s, _, _)| *s == span)
@@ -467,33 +480,16 @@ struct RawSymbol {
     linkname_leading: Option<SharedDirectives>,
 }
 
-fn raw_symbol_body_len(item: &RawSymbol) -> usize {
-    let mut len = item.end_byte.saturating_sub(item.start_byte);
-    if let Some(shared) = &item.shared_leading {
-        len = len.saturating_add(shared.byte_len);
-    }
-    if let Some(linkname) = &item.linkname_leading {
-        len = len.saturating_add(linkname.byte_len);
-    }
-    len
-}
-
-fn build_raw_body(text: &str, item: &RawSymbol) -> String {
-    let body = text.get(item.start_byte..item.end_byte).unwrap_or_default();
+fn for_each_extra_leading_span(item: &RawSymbol, mut f: impl FnMut(ByteSpan)) {
     let a = item.shared_leading.as_ref().map_or(&[][..], |d| &d.spans);
     let b = item.linkname_leading.as_ref().map_or(&[][..], |d| &d.spans);
-    if a.is_empty() && b.is_empty() {
-        return body.to_owned();
-    }
-    let mut raw_body = String::with_capacity(raw_symbol_body_len(item));
     let mut last_span: Option<ByteSpan> = None;
     let mut emit = |span: ByteSpan| {
         if (span.0 >= item.start_byte && span.1 <= item.end_byte) || last_span == Some(span) {
             return;
         }
         last_span = Some(span);
-        raw_body.push_str(text.get(span.0..span.1).unwrap_or_default());
-        raw_body.push('\n');
+        f(span);
     };
     let (mut ai, mut bi) = (0usize, 0usize);
     while ai < a.len() && bi < b.len() {
@@ -511,6 +507,45 @@ fn build_raw_body(text: &str, item: &RawSymbol) -> String {
     for &span in &b[bi..] {
         emit(span);
     }
+}
+
+fn raw_symbol_body_len(item: &RawSymbol) -> usize {
+    let base = item.end_byte.saturating_sub(item.start_byte);
+    match (&item.shared_leading, &item.linkname_leading) {
+        (None, None) => base,
+        (Some(shared), None) => base.saturating_add(shared.byte_len),
+        (None, Some(linkname))
+            if linkname
+                .spans
+                .last()
+                .is_none_or(|&(_, e)| e <= item.start_byte)
+                || linkname
+                    .spans
+                    .first()
+                    .is_none_or(|&(s, _)| s >= item.end_byte) =>
+        {
+            base.saturating_add(linkname.byte_len)
+        }
+        _ => {
+            let mut len = base;
+            for_each_extra_leading_span(item, |(s, e)| {
+                len = len.saturating_add(e.saturating_sub(s)).saturating_add(1);
+            });
+            len
+        }
+    }
+}
+
+fn build_raw_body(text: &str, item: &RawSymbol) -> String {
+    let body = text.get(item.start_byte..item.end_byte).unwrap_or_default();
+    if item.shared_leading.is_none() && item.linkname_leading.is_none() {
+        return body.to_owned();
+    }
+    let mut raw_body = String::with_capacity(raw_symbol_body_len(item));
+    for_each_extra_leading_span(item, |(s, e)| {
+        raw_body.push_str(text.get(s..e).unwrap_or_default());
+        raw_body.push('\n');
+    });
     raw_body.push_str(body);
     raw_body
 }
@@ -518,7 +553,10 @@ fn build_raw_body(text: &str, item: &RawSymbol) -> String {
 fn finalize_extraction(lang: SymbolLang, text: &str, item: RawSymbol) -> SymbolExtraction {
     let raw_body = build_raw_body(text, &item);
     let sha256 = sha256_normalized(&raw_body);
-    let norm_body = normalize_symbol_body(lang, &raw_body);
+    let norm_body = match lang {
+        SymbolLang::Rust => normalize_rust(&raw_body),
+        SymbolLang::Go => normalize_go_for_symbol(&raw_body, Some(&item.qualified_name)),
+    };
     let normalized_sha256 = sha256_normalized(&norm_body);
     SymbolExtraction {
         name: item.name,
@@ -1989,6 +2027,11 @@ fn attach_go_linknames(
                     sym.start_line = sym.start_line.min(lines.line_of(first_s));
                 }
             }
+            if let Some(&(last_s, last_e)) = dirs.spans.last() {
+                if last_e > sym.end_byte {
+                    sym.end_line = sym.end_line.max(lines.span_lines(last_s, last_e).1);
+                }
+            }
         }
     }
 }
@@ -2174,4 +2217,44 @@ fn find_go_decl_end(
         prev_line = lines.line_of(tok.end().saturating_sub(1).max(tok.start()));
     }
     Ok(toks.len().saturating_sub(1).max(start.saturating_sub(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_symbol_body_len_matches_build_raw_body_exact() -> Result<(), SymbolError> {
+        let cases = [
+            (
+                "embedded_linkname",
+                "package p\n//go:noinline\n//go:linkname F q.Old\nfunc F() {}\n",
+            ),
+            (
+                "shared_and_linkname",
+                "package p\n//go:notinheap\n//go:linkname F q.Old\nvar (\n    //go:embed a.txt\n    F string\n)\n",
+            ),
+            (
+                "trailing_linkname",
+                "package p\nfunc F() int { return 1 }\n//go:linkname F q.Old\n",
+            ),
+            (
+                "iota_with_foreign_linkname",
+                "package p\n//go:noinline\n//go:linkname B q.Old\nconst (\n    A = iota\n    B\n)\n",
+            ),
+        ];
+        for (label, src) in cases {
+            let items = scan_raw_symbols(SymbolLang::Go, src)?;
+            assert!(!items.is_empty(), "{label}");
+            for item in items {
+                assert_eq!(
+                    raw_symbol_body_len(&item),
+                    build_raw_body(src, &item).len(),
+                    "{label}:{}",
+                    item.qualified_name
+                );
+            }
+        }
+        Ok(())
+    }
 }
