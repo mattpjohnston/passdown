@@ -4962,6 +4962,31 @@ mod tests {
             classify_note_match_source(&error_pin_note, &with_source, &query),
             Some(MatchSource::ShellOutput)
         );
+
+        let mut error_and_path_note = error_pin_note;
+        error_and_path_note
+            .header
+            .pinned_to
+            .push(crate::note::PinTarget {
+                kind: PinKind::File,
+                value: "src/sync.rs".to_owned(),
+            });
+        let combined_query = ExactMatchQuery {
+            paths: vec!["src/sync.rs".to_owned()],
+            errors: vec!["ERR_SYNC_FAILED".to_owned()],
+            ..ExactMatchQuery::default()
+        };
+        let mut path_targets = ExtractedTargets {
+            error_source: None,
+            ..ExtractedTargets::default()
+        };
+        path_targets
+            .path_sources
+            .insert("src/sync.rs".to_owned(), MatchSource::ToolArgs);
+        assert_eq!(
+            classify_note_match_source(&error_and_path_note, &path_targets, &combined_query),
+            Some(MatchSource::ToolArgs)
+        );
         Ok(())
     }
 }
