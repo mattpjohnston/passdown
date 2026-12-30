@@ -247,6 +247,8 @@ fn unsupported_extensions_fail_closed_in_m1() {
         "App.tsx",
         "mod.mjs",
         "mod.cjs",
+        "a.rs#x.py",
+        "a.go?x.js",
         "README.md",
         "notes.txt",
     ] {
@@ -463,16 +465,58 @@ fn semantic_comments_and_directives_are_preserved_while_ordinary_comments_ignore
     )?;
     assert_eq!(
         normalize_symbol_body(SymbolLang::Rust, "/// doc\nfn f() { // hi\n 1 }"),
-        "/// doc fn f() { 1 }"
+        "/// doc\nfn f() { 1 }"
     );
+    assert_symbol_drift(
+        dir.path(),
+        "doc_nl.rs",
+        "/// note\nfn f() { let mut x = 1; x = 2; }\n",
+        "/// note { let mut x = 1; x = 2; }\nfn f() {}\n",
+        "f",
+        false,
+    )?;
+    assert_ne!(
+        normalize_symbol_body(SymbolLang::Rust, "/// note\n{ x = 2; }"),
+        normalize_symbol_body(SymbolLang::Rust, "/// note { x = 2; }")
+    );
+    Ok(())
+}
 
-    // Go //go: directives invalidate while ordinary // comments stay Valid.
+#[test]
+fn go_directives_and_asi_preserved_while_ordinary_comments_ignored() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // Go //go: directives invalidate (including across blank lines, comments, and var groups)
+    // while ordinary // comments stay Valid.
     assert_symbol_drift(
         dir.path(),
         "embed.go",
         "package p\n//go:embed a.txt\nvar data string\n",
         "package p\n//go:embed b.txt\nvar data string\n",
         "data",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "embed_blank.go",
+        "package p\n//go:embed a.txt\n\nvar data string\n",
+        "package p\n//go:embed b.txt\n\nvar data string\n",
+        "data",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "embed_cmt.go",
+        "package p\n//go:embed a.txt\n// data doc.\nvar data string\n",
+        "package p\n//go:embed b.txt\n// data doc.\nvar data string\n",
+        "data",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "embed_group.go",
+        "package p\nvar (\n//go:embed a.txt\nX string\n)\n",
+        "package p\nvar (\n//go:embed b.txt\nX string\n)\n",
+        "X",
         false,
     )?;
     assert_symbol_drift(
@@ -614,6 +658,71 @@ fn b4_depth_huge_names_and_adversarial_linear_budget() -> TestResult {
     let start_adv = Instant::now();
     let _ = extract_symbol("adv.rs", &adv_rs, "tail");
     assert!(start_adv.elapsed().as_secs_f64() < 1.0);
+
+    // B1: 256 KB repeated "pub " ending in `;` completes in well under 1 s (no O(N^2)).
+    let pub_flood = format!("{};", "pub ".repeat(64 * 1024));
+    let start_pub = Instant::now();
+    assert!(matches!(
+        extract_symbol("pub_flood.rs", &pub_flood, "x"),
+        Err(SymbolError::NotFound(_))
+    ));
+    assert!(start_pub.elapsed().as_secs_f64() < 1.0);
+
+    // Safety cleanup: > 2,000,000 tokens fails closed before huge token-vec allocation.
+    let token_flood = ";".repeat(2_000_001);
+    assert!(matches!(
+        extract_symbol("tok_flood.rs", &token_flood, "x"),
+        Err(SymbolError::ParseLimitExceeded(_))
+    ));
+
+    // Safety cleanup: ambiguity error caps candidates at 16 with "(+N more)".
+    let mut many_impls = String::new();
+    for i in 0..25 {
+        let _ = writeln!(many_impls, "impl T{i} {{ fn dup() {{}} }}");
+    }
+    match extract_symbol("amb.rs", &many_impls, "dup") {
+        Err(SymbolError::Ambiguous { candidates, .. }) => {
+            assert_eq!(candidates.len(), 17);
+            assert_eq!(candidates.last().map(String::as_str), Some("... (+9 more)"));
+        }
+        other => return Err(format!("expected capped Ambiguous error, got {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn b4_const_generics_and_b5_safe_const_extern_qualifiers() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // B4: const-generic `{ ... }` blocks containing `<<` or `>` do not corrupt angle tracking.
+    assert_symbol_drift(
+        dir.path(),
+        "shift.rs",
+        "fn f(a: i32, b: i32) -> Buf<{ 1 << 4 }> { if a > 0 && b > 0 { return Buf(0); } Buf(1) }\n",
+        "fn f(a: i32, b: i32) -> Buf<{ 1 << 4 }> { if a > 0 && b > 0 { return Buf(0); } Buf(2) }\n",
+        "f",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "cmp.rs",
+        "fn f() -> Buf<{ if 2 > 1 { 4 } else { 8 } }> { Buf(1) }\n",
+        "fn f() -> Buf<{ if 2 > 1 { 4 } else { 8 } }> { Buf(2) }\n",
+        "f",
+        false,
+    )?;
+    // B5: `unsafe extern "C" { #[link_name = "abs"] pub safe fn f(...); }` and `pub const extern "C" fn`.
+    assert_symbol_drift(
+        dir.path(),
+        "ext.rs",
+        "unsafe extern \"C\" { #[link_name = \"abs\"] pub safe fn f(x: i32) -> i32; }\n",
+        "unsafe extern \"C\" { #[link_name = \"toascii\"] pub safe fn f(x: i32) -> i32; }\n",
+        "f",
+        false,
+    )?;
+    assert_eq!(
+        extract_symbol("cext.rs", "pub const extern \"C\" fn foo() {}\n", "foo")?.qualified_name,
+        "foo"
+    );
     Ok(())
 }
 
@@ -654,6 +763,8 @@ fn b4_deep_and_huge_name_sources_exit_zero_in_show_pr_check_and_hooks() -> TestR
         repo.path(),
     )?)?;
     assert_eq!(show_huge["verdict"], "pointers_only");
+    assert_claude_hooks_exit_zero(data.path(), repo.path(), &deep_rs)?;
+    fs::write(&deep_rs, format!("{};", "pub ".repeat(64 * 1024)))?;
     assert_claude_hooks_exit_zero(data.path(), repo.path(), &deep_rs)?;
 
     let deep = format!(

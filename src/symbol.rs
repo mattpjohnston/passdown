@@ -27,6 +27,13 @@ const MAX_LIST_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Hard linear scan step budget across extractors (fail closed on adversarial inputs).
 const MAX_SCAN_STEPS: usize = 4_000_000;
 
+/// Maximum tokens allocated by [`lex`] before failing closed (prevents 16 MiB
+/// punctuation floods from allocating ~1 GiB of token structs).
+const MAX_LEX_TOKENS: usize = 2_000_000;
+
+/// Maximum ambiguity candidates formatted into [`SymbolError::Ambiguous`].
+const MAX_AMBIGUITY_CANDIDATES: usize = 16;
+
 /// Sentinel stored in delimiter match tables for unmatched brackets.
 const UNMATCHED: usize = usize::MAX;
 
@@ -111,7 +118,7 @@ pub fn validate_symbol_name(raw: &str) -> Result<(), SymbolError> {
 /// Returns [`SymbolError::UnsupportedLanguage`] if the extension is unsupported.
 pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
     let lower = path_or_ext.to_ascii_lowercase();
-    let clean = lower.split(['?', '#']).next().unwrap_or(&lower).trim();
+    let clean = lower.trim();
     let ext = Path::new(clean)
         .extension()
         .and_then(OsStr::to_str)
@@ -128,8 +135,9 @@ pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
 ///
 /// Never strips commas in any language:
 /// - **Rust:** strips ordinary comments (`//`, `/* */`) while preserving
-///   `DocComment` tokens (`///`, `//!`, `/** */`), string/char literals verbatim,
-///   and collapses whitespace runs to a single ASCII space.
+///   `DocComment` tokens (`///`, `//!`, `/** */`, emitting `\n` after line doc
+///   comments), string/char literals verbatim, and collapses other whitespace
+///   runs to a single ASCII space.
 /// - **Go:** strips ordinary comments (replacing multiline block comments with
 ///   `\n` for ASI semantics) while preserving `//go:` compiler directives and
 ///   string/rune literals verbatim, drops blank/comment-only lines, trims
@@ -145,32 +153,49 @@ pub fn normalize_symbol_body(lang: SymbolLang, raw: &str) -> String {
 }
 
 fn normalize_rust(text: &str) -> String {
-    let tokens = lex(SymbolLang::Rust, text);
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut ws_pending = false;
-    for tok in tokens {
-        match tok.kind {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let (kind, end) = lex_one(SymbolLang::Rust, text, bytes, i, bytes[i]);
+        let next = end.max(i + 1);
+        let slice = text.get(i..next).unwrap_or_default();
+        match kind {
             TokenKind::Whitespace | TokenKind::Comment => ws_pending = true,
-            _ => {
-                if !out.is_empty() && ws_pending {
+            TokenKind::DocComment => {
+                if !out.is_empty() && !out.ends_with('\n') && ws_pending {
                     out.push(' ');
                 }
-                out.push_str(tok.slice(text));
+                out.push_str(slice);
+                if slice.starts_with("///") || slice.starts_with("//!") {
+                    out.push('\n');
+                }
+                ws_pending = false;
+            }
+            _ => {
+                if !out.is_empty() && !out.ends_with('\n') && ws_pending {
+                    out.push(' ');
+                }
+                out.push_str(slice);
                 ws_pending = false;
             }
         }
+        i = next;
     }
     out
 }
 
 fn normalize_go(text: &str) -> String {
-    let tokens = lex(SymbolLang::Go, text);
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut state = LineNormState::default();
-
-    for tok in tokens {
-        let slice = tok.slice(text);
-        match tok.kind {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let (kind, end) = lex_one(SymbolLang::Go, text, bytes, i, bytes[i]);
+        let next = end.max(i + 1);
+        let slice = text.get(i..next).unwrap_or_default();
+        match kind {
             TokenKind::Comment => {
                 if slice.contains('\n') {
                     state.flush(&mut out);
@@ -197,6 +222,7 @@ fn normalize_go(text: &str) -> String {
                 state.pending_hws = false;
             }
         }
+        i = next;
     }
     state.flush(&mut out);
     out
@@ -335,6 +361,11 @@ fn resolve_raw_matches(
                 .collect();
             candidates.sort();
             candidates.dedup();
+            if candidates.len() > MAX_AMBIGUITY_CANDIDATES {
+                let extra = candidates.len() - MAX_AMBIGUITY_CANDIDATES;
+                candidates.truncate(MAX_AMBIGUITY_CANDIDATES);
+                candidates.push(format!("... (+{extra} more)"));
+            }
             Some(Err(SymbolError::Ambiguous {
                 name: redact_symbol(query),
                 candidates,
@@ -345,8 +376,8 @@ fn resolve_raw_matches(
 
 fn scan_raw_symbols(lang: SymbolLang, normalized: &str) -> Result<Vec<RawSymbol>, SymbolError> {
     let lines = LineIndex::new(normalized);
-    let all_tokens = lex(lang, normalized);
-    let toks = build_significant_tokens(lang, normalized, &lines, &all_tokens);
+    let all_tokens = lex(lang, normalized)?;
+    let toks = build_significant_tokens(lang, normalized, &all_tokens);
     let delim_matches = compute_delim_matches(normalized, &toks)?;
     let mut budget = ScanBudget::new();
     match lang {
@@ -537,19 +568,24 @@ impl SigTok {
     }
 }
 
-fn lex(lang: SymbolLang, text: &str) -> Vec<Token> {
+fn lex(lang: SymbolLang, text: &str) -> Result<Vec<Token>, SymbolError> {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
 
     while i < bytes.len() {
+        if tokens.len() >= MAX_LEX_TOKENS {
+            return Err(SymbolError::ParseLimitExceeded(format!(
+                "token count exceeds {MAX_LEX_TOKENS}"
+            )));
+        }
         let start = i;
         let b = bytes[i];
         let (kind, end) = lex_one(lang, text, bytes, i, b);
         tokens.push(Token { kind, start, end });
         i = end.max(start + 1);
     }
-    tokens
+    Ok(tokens)
 }
 
 fn lex_one(lang: SymbolLang, text: &str, bytes: &[u8], i: usize, b: u8) -> (TokenKind, usize) {
@@ -829,15 +865,9 @@ fn scan_escaped_quote(bytes: &[u8], mut i: usize, quote: u8) -> usize {
 
 /// Filter tokens to code tokens in one linear pass while attaching contiguous
 /// leading Rust outer doc comments (`///`, `/** */`) or Go `//go:` directives.
-fn build_significant_tokens(
-    lang: SymbolLang,
-    text: &str,
-    lines: &LineIndex,
-    tokens: &[Token],
-) -> Vec<SigTok> {
+fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> Vec<SigTok> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut pending_start: Option<usize> = None;
-    let mut last_dir_line: usize = 0;
 
     for &tok in tokens {
         match tok.kind {
@@ -851,22 +881,13 @@ fn build_significant_tokens(
                 if pending_start.is_none() {
                     pending_start = Some(tok.start);
                 }
-                last_dir_line = lines.line_of(tok.end.saturating_sub(1).max(tok.start));
             }
             TokenKind::Whitespace
             | TokenKind::Comment
             | TokenKind::DocComment
             | TokenKind::Directive => {}
             _ => {
-                let attached_start = match (lang, pending_start.take()) {
-                    (SymbolLang::Go, Some(dir_start))
-                        if lines.line_of(tok.start) <= last_dir_line.saturating_add(1) =>
-                    {
-                        dir_start
-                    }
-                    (SymbolLang::Rust, Some(doc_start)) => doc_start,
-                    _ => tok.start,
-                };
+                let attached_start = pending_start.take().unwrap_or(tok.start);
                 out.push(SigTok {
                     tok,
                     attached_start,
@@ -928,6 +949,7 @@ fn lookup_match(delim_matches: &[usize], open_idx: usize) -> Option<usize> {
 fn skip_angle_group(
     text: &str,
     toks: &[SigTok],
+    delim_matches: &[usize],
     open_idx: usize,
     budget: &mut ScanBudget,
 ) -> Result<usize, SymbolError> {
@@ -935,9 +957,14 @@ fn skip_angle_group(
         return Ok(open_idx);
     }
     let mut depth = 0usize;
-    for (idx, tok) in toks.iter().enumerate().skip(open_idx) {
+    let mut idx = open_idx;
+    while idx < toks.len() {
         budget.step()?;
-        let s = tok.slice(text);
+        let s = toks[idx].slice(text);
+        if depth > 0 && matches!(s, "{" | "(" | "[") {
+            idx = lookup_match(delim_matches, idx).map_or(toks.len(), |c| c + 1);
+            continue;
+        }
         if s == "<" {
             depth += 1;
             check_depth(depth)?;
@@ -947,6 +974,7 @@ fn skip_angle_group(
                 return Ok(idx + 1);
             }
         }
+        idx += 1;
     }
     Ok(toks.len())
 }
@@ -995,12 +1023,15 @@ fn extract_rust(
             frame.cursor = lookup_match(delim_matches, i + 1).map_or(frame.end, |close| close + 1);
             continue;
         }
-        let Some((kw_idx, kw)) = parse_rust_item_prefix(text, toks, delim_matches, i, frame.end)
-        else {
-            frame.attr_start_byte = None;
-            frame.cursor += 1;
-            continue;
-        };
+        let (kw_idx, kw) =
+            match parse_rust_item_prefix(text, toks, delim_matches, i, frame.end, budget)? {
+                Ok(found) => found,
+                Err(stop_idx) => {
+                    frame.attr_start_byte = None;
+                    frame.cursor = stop_idx.max(i + 1);
+                    continue;
+                }
+            };
         let item_start_byte = frame
             .attr_start_byte
             .take()
@@ -1071,8 +1102,10 @@ fn parse_rust_item_prefix<'a>(
     delim_matches: &[usize],
     mut i: usize,
     end: usize,
-) -> Option<(usize, &'a str)> {
+    budget: &mut ScanBudget,
+) -> Result<Result<(usize, &'a str), usize>, SymbolError> {
     while i < end {
+        budget.step()?;
         let s = toks[i].slice(text);
         match s {
             "pub" => {
@@ -1082,12 +1115,20 @@ fn parse_rust_item_prefix<'a>(
                 }
             }
             "default" | "async" | "unsafe" => i += 1,
+            "safe"
+                if matches!(
+                    toks.get(i + 1).map(|t| t.slice(text)),
+                    Some("fn" | "static")
+                ) =>
+            {
+                i += 1;
+            }
             "const" => {
                 let next_s = toks.get(i + 1).map(|t| t.slice(text));
-                if matches!(next_s, Some("fn" | "unsafe" | "async")) {
+                if matches!(next_s, Some("fn" | "unsafe" | "async" | "extern")) {
                     i += 1;
                 } else {
-                    return Some((i, "const"));
+                    return Ok(Ok((i, "const")));
                 }
             }
             "extern" => {
@@ -1099,16 +1140,16 @@ fn parse_rust_item_prefix<'a>(
                     i += 1;
                 }
                 if toks.get(i).map(|t| t.slice(text)) == Some("{") {
-                    return None;
+                    return Ok(Err(i));
                 }
             }
             "fn" | "struct" | "enum" | "union" | "trait" | "static" | "type" | "impl" | "mod" => {
-                return Some((i, s));
+                return Ok(Ok((i, s)));
             }
-            _ => return None,
+            _ => return Ok(Err(i)),
         }
     }
-    None
+    Ok(Err(end))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1126,7 +1167,8 @@ fn step_rust_mod(
         .get(kw_idx + 1)
         .filter(|t| t.kind() == TokenKind::Ident)
         .map(|t| t.slice(text));
-    let Some(term_idx) = find_rust_item_terminator(text, toks, kw_idx + 1, end, false, budget)?
+    let Some(term_idx) =
+        find_rust_item_terminator(text, toks, delim_matches, kw_idx + 1, end, false, budget)?
     else {
         return Ok((end, None));
     };
@@ -1170,7 +1212,8 @@ fn step_rust_impl(
     parent_overflowed: bool,
     budget: &mut ScanBudget,
 ) -> Result<(usize, Option<RustFrame>), SymbolError> {
-    let Some(open_idx) = find_rust_item_terminator(text, toks, kw_idx + 1, end, false, budget)?
+    let Some(open_idx) =
+        find_rust_item_terminator(text, toks, delim_matches, kw_idx + 1, end, false, budget)?
     else {
         return Ok((end, None));
     };
@@ -1183,7 +1226,7 @@ fn step_rust_impl(
     let (impl_type, overflowed) = if parent_overflowed {
         (None, true)
     } else {
-        match parse_rust_impl_target(text, toks, kw_idx + 1, open_idx, budget)? {
+        match parse_rust_impl_target(text, toks, delim_matches, kw_idx + 1, open_idx, budget)? {
             Some(target) => match join_path_bounded(mod_prefix, "::", &target) {
                 Some(qualified) => (Some(qualified), false),
                 None => (None, true),
@@ -1207,21 +1250,28 @@ fn step_rust_impl(
 fn parse_rust_impl_target(
     text: &str,
     toks: &[SigTok],
+    delim_matches: &[usize],
     mut i: usize,
     open_idx: usize,
     budget: &mut ScanBudget,
 ) -> Result<Option<String>, SymbolError> {
     if i < open_idx && toks[i].slice(text) == "<" {
-        i = skip_angle_group(text, toks, i, budget)?.min(open_idx);
+        i = skip_angle_group(text, toks, delim_matches, i, budget)?.min(open_idx);
     }
     let mut header_end = open_idx;
     let mut for_idx = None;
     let mut angle = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;
-    for (idx, tok) in toks.iter().enumerate().take(open_idx).skip(i) {
+    let mut idx = i;
+    while idx < open_idx {
         budget.step()?;
-        match tok.slice(text) {
+        let s = toks[idx].slice(text);
+        if angle > 0 && matches!(s, "{" | "(" | "[") {
+            idx = lookup_match(delim_matches, idx).map_or(open_idx, |c| c + 1);
+            continue;
+        }
+        match s {
             "<" => {
                 angle += 1;
                 check_depth(angle)?;
@@ -1240,15 +1290,16 @@ fn parse_rust_impl_target(
             }
             _ => {}
         }
+        idx += 1;
     }
-    let target_start = for_idx.map_or(i, |idx| idx + 1);
+    let target_start = for_idx.map_or(i, |for_pos| for_pos + 1);
     let mut segments = String::new();
     let mut j = target_start;
     while j < header_end {
         budget.step()?;
         let s = toks[j].slice(text);
         if s == "<" {
-            j = skip_angle_group(text, toks, j, budget)?.min(header_end);
+            j = skip_angle_group(text, toks, delim_matches, j, budget)?.min(header_end);
             continue;
         }
         if toks[j].kind() == TokenKind::Ident || s == ":" {
@@ -1287,8 +1338,15 @@ fn handle_rust_named_item(
     };
     let name = name_tok.slice(text);
     let is_value_item = matches!(kw, "const" | "static" | "type");
-    let Some(term_idx) =
-        find_rust_item_terminator(text, toks, name_idx + 1, end, is_value_item, budget)?
+    let Some(term_idx) = find_rust_item_terminator(
+        text,
+        toks,
+        delim_matches,
+        name_idx + 1,
+        end,
+        is_value_item,
+        budget,
+    )?
     else {
         return Ok(end);
     };
@@ -1318,6 +1376,7 @@ fn handle_rust_named_item(
 fn find_rust_item_terminator(
     text: &str,
     toks: &[SigTok],
+    delim_matches: &[usize],
     start: usize,
     end: usize,
     wait_for_semi_after_eq: bool,
@@ -1328,9 +1387,14 @@ fn find_rust_item_terminator(
     let mut angle = 0usize;
     let mut brace = 0usize;
     let mut saw_eq = false;
-    for (idx, tok) in toks.iter().enumerate().take(end).skip(start) {
+    let mut idx = start;
+    while idx < end {
         budget.step()?;
-        let s = tok.slice(text);
+        let s = toks[idx].slice(text);
+        if angle > 0 && matches!(s, "{" | "(" | "[") {
+            idx = lookup_match(delim_matches, idx).map_or(end, |c| c + 1);
+            continue;
+        }
         match s {
             "(" => paren += 1,
             ")" => paren = paren.saturating_sub(1),
@@ -1369,6 +1433,7 @@ fn find_rust_item_terminator(
             }
             _ => {}
         }
+        idx += 1;
     }
     Ok(None)
 }
