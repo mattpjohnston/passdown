@@ -625,6 +625,61 @@ fn go_declaration_directives_are_narrowed_while_body_directives_stay_preserved()
 }
 
 #[test]
+fn go_mixed_directives_and_added_compiler_pragmas() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // Mixed leading directives in both orderings ignore excluded directives.
+    assert_symbol_drift(
+        dir.path(),
+        "go_mix_allow_first.go",
+        "package p\n//go:noinline\n//go:generate go run old.go\nfunc F() int { return 1 }\n",
+        "package p\n//go:noinline\n//go:generate go run new.go\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_mix_excl_first.go",
+        "package p\n//go:generate go run old.go\n//go:noinline\nfunc F() int { return 1 }\n",
+        "package p\n//go:generate go run new.go\n//go:noinline\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    // Newly added compiler pragmas, //go:build exclusion, tab arguments, and CRLF.
+    for (name, directive) in [
+        ("go_nocheckptr.go", "//go:nocheckptr"),
+        ("go_uintptrkeepalive.go", "//go:uintptrkeepalive"),
+        ("go_registerparams.go", "//go:registerparams"),
+        ("go_nointerface.go", "//go:nointerface"),
+    ] {
+        assert_symbol_drift(
+            dir.path(),
+            name,
+            &format!("package p\n{directive}\nfunc F() int {{ return 1 }}\n"),
+            "package p\nfunc F() int { return 1 }\n",
+            "F",
+            false,
+        )?;
+    }
+    assert_symbol_drift(
+        dir.path(),
+        "go_build.go",
+        "package p\n//go:build linux\nfunc F() int { return 1 }\n",
+        "package p\n//go:build darwin\nfunc F() int { return 1 }\n",
+        "F",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "go_tab_crlf.go",
+        "package p\r\n//go:embed\ta.txt\r\n\r\nvar data string\r\n",
+        "package p\r\n//go:embed\tb.txt\r\n\r\nvar data string\r\n",
+        "data",
+        false,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn rust_macro_rules_bodies_are_skipped_without_leaking_attrs_or_swallowing_items() -> TestResult {
     let dir = tempfile::tempdir()?;
     let src = r"#[macro_export]
@@ -672,6 +727,56 @@ pub fn after_macro() -> u32 { 7 }
     ] {
         assert!(matches!(
             extract_symbol("edge.rs", edge, "after_macro"),
+            Err(SymbolError::NotFound(_))
+        ));
+    }
+
+    // Unicode and raw macro names skip cleanly without leaking ghosts or swallowing items.
+    for (file, src) in [
+        (
+            "uni.rs",
+            "macro_rules! café { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw.rs",
+            "macro_rules! r#match { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw_uni.rs",
+            "macro_rules! r#café { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        (
+            "raw_uni_start.rs",
+            "macro_rules! r#α { () => { fn ghost() {} }; }\npub fn after() {}\n",
+        ),
+        ("malformed.rs", "macro_rules! fn after() {}\n"),
+    ] {
+        assert_eq!(
+            extract_symbol(file, src, "after")?.qualified_name,
+            "after",
+            "file={file}"
+        );
+        assert!(
+            matches!(
+                extract_symbol(file, src, "ghost"),
+                Err(SymbolError::NotFound(_))
+            ),
+            "file={file}"
+        );
+    }
+
+    // Nested mod/impl macro_rules!, leading doc comment, and ordinary macro_rules identifiers.
+    let nested = "/// macro doc\nmacro_rules! top { () => { fn ghost() {} }; }\nmod m {\n    macro_rules! in_mod { () => { fn ghost_mod() {} }; }\n    pub struct S;\n    impl S {\n        macro_rules! in_impl { () => { fn ghost_impl() {} }; }\n        pub fn method(&self) -> u32 { 1 }\n    }\n}\npub fn macro_rules() -> u32 {\n    let macro_rules = 1;\n    macro_rules\n}\n";
+    let mr_sym = extract_symbol("nested.rs", nested, "macro_rules")?;
+    assert_eq!(mr_sym.qualified_name, "macro_rules");
+    assert!(!mr_sym.raw_body.contains("macro doc"));
+    assert_eq!(
+        extract_symbol("nested.rs", nested, "m::S::method")?.qualified_name,
+        "m::S::method"
+    );
+    for hidden in ["ghost", "ghost_mod", "ghost_impl"] {
+        assert!(matches!(
+            extract_symbol("nested.rs", nested, hidden),
             Err(SymbolError::NotFound(_))
         ));
     }
@@ -762,6 +867,112 @@ fn reverify_long_symbol_emits_truncation_notice_and_preserves_secret_priority() 
     assert!(
         !notice.contains("showing first 20 lines"),
         "notice={notice}"
+    );
+    Ok(())
+}
+
+fn keep_and_reverify_symbol(
+    data: &Path,
+    repo: &Path,
+    file: &Path,
+    symbol: &str,
+    before: &str,
+    after: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    fs::write(file, before)?;
+    let id = extract_saved_id(&run_ok(
+        &[
+            "keep",
+            "--label",
+            "why",
+            "--source",
+            "code:src/lib.rs",
+            "--symbol",
+            symbol,
+            "--body",
+            "byte-cap truncation check",
+            "--today",
+            "2026-12-30",
+        ],
+        data,
+        repo,
+    )?)?;
+    fs::write(file, after)?;
+    Ok(serde_json::from_str(&run_ok(
+        &["reverify", "--format", "json", "--today", "2026-12-30", &id],
+        data,
+        repo,
+    )?)?)
+}
+
+#[test]
+fn reverify_byte_capped_symbol_snippets_emit_accurate_truncation_notices() -> TestResult {
+    let repo = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    init_git_repo(repo.path())?;
+    let lib_rs = repo.path().join("src/lib.rs");
+    fs::create_dir_all(repo.path().join("src"))?;
+    run_ok(&["init"], data.path(), repo.path())?;
+
+    // Case A: 15-line symbol exceeding 1,600 bytes stops cleanly on a line boundary.
+    let wide = "x".repeat(140);
+    let render_15 = |ret: &str| {
+        let mut lines = vec!["pub fn wide_15() -> i32 {".to_owned()];
+        for i in 0..12 {
+            lines.push(format!("    let _w{i} = \"{wide}\";"));
+        }
+        lines.push(format!("    {ret}\n}}"));
+        format!("{}\n", lines.join("\n"))
+    };
+    let rev_15 = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "wide_15",
+        &render_15("0"),
+        &render_15("1"),
+    )?;
+    assert_eq!(rev_15["command_ready"], true, "rev_15={rev_15}");
+    let end_15 = rev_15["sources"][0]["current_snippet"]["end_line"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!((1..15).contains(&end_15), "end_15={end_15}");
+    assert_eq!(
+        rev_15["sources"][0]["snippet_notice"].as_str().unwrap_or_default(),
+        format!(
+            "showing first {end_15} lines of symbol (lines 1-15; byte cap 1600 bytes); inspect full symbol if the edit is below line {end_15}"
+        )
+    );
+
+    // Case B: >20-line symbol whose first line alone exceeds 1,600 bytes reports partial-line truncation.
+    let huge_first = "y".repeat(1700);
+    let render_huge_line = |ret: &str| {
+        let mut lines = vec![format!("pub fn huge_first() -> i32 {{ // {huge_first}")];
+        for i in 0..21 {
+            lines.push(format!("    let _h{i} = {i};"));
+        }
+        lines.push(format!("    {ret}\n}}"));
+        format!("{}\n", lines.join("\n"))
+    };
+    let rev_huge = keep_and_reverify_symbol(
+        data.path(),
+        repo.path(),
+        &lib_rs,
+        "huge_first",
+        &render_huge_line("0"),
+        &render_huge_line("1"),
+    )?;
+    assert_eq!(rev_huge["command_ready"], true, "rev_huge={rev_huge}");
+    let notice_huge = rev_huge["sources"][0]["snippet_notice"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(
+        notice_huge,
+        "showing truncated prefix of line 1 (byte cap 1600 bytes) of symbol (lines 1-24); inspect full symbol for remaining text"
+    );
+    assert!(
+        !notice_huge.contains("first 1 line"),
+        "notice={notice_huge}"
     );
     Ok(())
 }

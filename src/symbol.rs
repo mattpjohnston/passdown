@@ -190,6 +190,7 @@ fn normalize_go(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut state = LineNormState::default();
+    let mut saw_code = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let (kind, end) = lex_one(SymbolLang::Go, text, bytes, i, bytes[i]);
@@ -203,6 +204,10 @@ fn normalize_go(text: &str) -> String {
                     state.pending_hws = true;
                 }
             }
+            // Drop excluded directives before the declaration's first code token so
+            // mixed leading directives (e.g. //go:noinline + //go:generate) cannot
+            // affect hashes, while preserving all directives inside symbol bodies.
+            TokenKind::Directive if !saw_code && !is_go_declaration_directive(slice) => {}
             TokenKind::Whitespace => {
                 for (seg_idx, seg) in slice.split('\n').enumerate() {
                     if seg_idx > 0 {
@@ -214,6 +219,9 @@ fn normalize_go(text: &str) -> String {
                 }
             }
             _ => {
+                if kind != TokenKind::Directive {
+                    saw_code = true;
+                }
                 if state.has_code && state.pending_hws {
                     state.buf.push(' ');
                 }
@@ -909,6 +917,10 @@ fn is_go_declaration_directive(s: &str) -> bool {
         "//go:nosplit",
         "//go:noescape",
         "//go:norace",
+        "//go:nocheckptr",
+        "//go:nointerface",
+        "//go:registerparams",
+        "//go:uintptrkeepalive",
         "//go:uintptrescapes",
         "//go:nowritebarrier",
         "//go:nowritebarrierrec",
@@ -1128,6 +1140,49 @@ fn extract_rust(
     Ok(out)
 }
 
+fn is_ident_like_fragment(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c == '_' || c.is_alphanumeric())
+}
+
+fn starts_ident_like(s: &str) -> bool {
+    s.chars()
+        .next()
+        .is_some_and(|c| c == '_' || c.is_alphabetic())
+}
+
+fn skip_rust_macro_name(text: &str, toks: &[SigTok], start: usize, end: usize) -> usize {
+    if start >= end {
+        return start;
+    }
+    let first = toks[start].slice(text);
+    let mut k = if first == "r"
+        && start + 2 < end
+        && toks[start + 1].slice(text) == "#"
+        && toks[start + 1].start() == toks[start].end()
+        && toks[start + 2].start() == toks[start + 1].end()
+        && is_ident_like_fragment(toks[start + 2].slice(text))
+        && starts_ident_like(toks[start + 2].slice(text))
+    {
+        start + 3
+    } else if toks[start].kind() == TokenKind::Ident
+        || (toks[start].kind() == TokenKind::Other
+            && is_ident_like_fragment(first)
+            && starts_ident_like(first))
+    {
+        start + 1
+    } else {
+        return start;
+    };
+    while k < end
+        && toks[k].start() == toks[k - 1].end()
+        && matches!(toks[k].kind(), TokenKind::Ident | TokenKind::Other)
+        && is_ident_like_fragment(toks[k].slice(text))
+    {
+        k += 1;
+    }
+    k
+}
+
 fn skip_rust_macro_rules(
     text: &str,
     toks: &[SigTok],
@@ -1135,24 +1190,25 @@ fn skip_rust_macro_rules(
     i: usize,
     end: usize,
 ) -> usize {
-    let mut j = i + 2;
-    if j < end && toks[j].kind() == TokenKind::Ident {
-        j += 1;
-    }
-    let next = if j < end && matches!(toks[j].slice(text), "(" | "[" | "{") {
-        match lookup_match(delim_matches, j) {
-            Some(close) => {
-                let after = close + 1;
-                if toks[j].slice(text) != "{" && after < end && toks[after].slice(text) == ";" {
-                    after + 1
-                } else {
-                    after
-                }
-            }
-            None => end,
-        }
+    let body_start = i + 2;
+    let cand = skip_rust_macro_name(text, toks, body_start, end);
+    // Require a macro delimiter immediately after the candidate name so malformed
+    // inputs like `macro_rules! fn after() {}` do not swallow `fn`.
+    let j = if cand < end && matches!(toks[cand].slice(text), "(" | "[" | "{") {
+        cand
     } else {
-        j
+        return body_start.max(i + 1).min(end);
+    };
+    let next = match lookup_match(delim_matches, j) {
+        Some(close) => {
+            let after = close + 1;
+            if toks[j].slice(text) != "{" && after < end && toks[after].slice(text) == ";" {
+                after + 1
+            } else {
+                after
+            }
+        }
+        None => end,
     };
     next.max(i + 1).min(end)
 }
