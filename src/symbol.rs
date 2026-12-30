@@ -9,9 +9,11 @@
 //! team-shared notes containing `[sources.symbol]` require `v0.2.0+` because
 //! `v0.1.3` deserializes `Source` with `#[serde(deny_unknown_fields)]`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::secrets::sanitize_or_redact_secret;
 use crate::section::{normalize_line_endings, sha256_normalized};
@@ -285,7 +287,7 @@ pub fn list_symbols(
                 "cumulative extracted symbol bodies exceed 32 MiB".to_owned(),
             ));
         }
-        let extraction = if item.leading_spans.is_empty() {
+        let extraction = if item.shared_leading.is_none() && item.linkname_leading.is_none() {
             let span = (item.start_byte, item.end_byte);
             if let Some((_, prev_sha, prev_norm)) =
                 last_hashes.as_ref().filter(|(s, _, _)| *s == span)
@@ -419,7 +421,37 @@ fn scan_raw_symbols(lang: SymbolLang, normalized: &str) -> Result<Vec<RawSymbol>
     let mut budget = ScanBudget::new();
     match lang {
         SymbolLang::Rust => extract_rust(normalized, &lines, &toks, &delim_matches, &mut budget),
-        SymbolLang::Go => extract_go(normalized, &lines, &toks, &delim_matches, &mut budget),
+        SymbolLang::Go => {
+            let mut items = extract_go(normalized, &lines, &toks, &delim_matches, &mut budget)?;
+            attach_go_linknames(normalized, &lines, &all_tokens, &mut items);
+            Ok(items)
+        }
+    }
+}
+
+type ByteSpan = (usize, usize);
+
+#[derive(Clone)]
+struct SharedDirectives {
+    spans: Rc<[ByteSpan]>,
+    byte_len: usize,
+}
+
+impl SharedDirectives {
+    fn from_spans(spans: Vec<ByteSpan>) -> Option<Self> {
+        if spans.is_empty() {
+            return None;
+        }
+        let mut byte_len = 0usize;
+        for &(s, e) in &spans {
+            byte_len = byte_len
+                .saturating_add(e.saturating_sub(s))
+                .saturating_add(1);
+        }
+        Some(Self {
+            spans: Rc::from(spans),
+            byte_len,
+        })
     }
 }
 
@@ -431,26 +463,53 @@ struct RawSymbol {
     end_line: usize,
     start_byte: usize,
     end_byte: usize,
-    leading_spans: Vec<(usize, usize)>,
+    shared_leading: Option<SharedDirectives>,
+    linkname_leading: Option<SharedDirectives>,
 }
 
 fn raw_symbol_body_len(item: &RawSymbol) -> usize {
     let mut len = item.end_byte.saturating_sub(item.start_byte);
-    for &(s, e) in &item.leading_spans {
-        len = len.saturating_add(e.saturating_sub(s)).saturating_add(1);
+    if let Some(shared) = &item.shared_leading {
+        len = len.saturating_add(shared.byte_len);
+    }
+    if let Some(linkname) = &item.linkname_leading {
+        len = len.saturating_add(linkname.byte_len);
     }
     len
 }
 
 fn build_raw_body(text: &str, item: &RawSymbol) -> String {
     let body = text.get(item.start_byte..item.end_byte).unwrap_or_default();
-    if item.leading_spans.is_empty() {
+    let a = item.shared_leading.as_ref().map_or(&[][..], |d| &d.spans);
+    let b = item.linkname_leading.as_ref().map_or(&[][..], |d| &d.spans);
+    if a.is_empty() && b.is_empty() {
         return body.to_owned();
     }
     let mut raw_body = String::with_capacity(raw_symbol_body_len(item));
-    for &(s, e) in &item.leading_spans {
-        raw_body.push_str(text.get(s..e).unwrap_or_default());
+    let mut last_span: Option<ByteSpan> = None;
+    let mut emit = |span: ByteSpan| {
+        if (span.0 >= item.start_byte && span.1 <= item.end_byte) || last_span == Some(span) {
+            return;
+        }
+        last_span = Some(span);
+        raw_body.push_str(text.get(span.0..span.1).unwrap_or_default());
         raw_body.push('\n');
+    };
+    let (mut ai, mut bi) = (0usize, 0usize);
+    while ai < a.len() && bi < b.len() {
+        if a[ai] <= b[bi] {
+            emit(a[ai]);
+            ai += 1;
+        } else {
+            emit(b[bi]);
+            bi += 1;
+        }
+    }
+    for &span in &a[ai..] {
+        emit(span);
+    }
+    for &span in &b[bi..] {
+        emit(span);
     }
     raw_body.push_str(body);
     raw_body
@@ -558,35 +617,26 @@ fn push_bounded_symbol(
     end_byte: usize,
     out: &mut Vec<RawSymbol>,
 ) {
-    push_bounded_symbol_with_leading(
-        lines,
-        prefix,
-        sep,
-        name,
-        start_byte,
-        end_byte,
-        Vec::new(),
-        out,
-    );
+    push_bounded_symbol_with_leading(lines, prefix, sep, name, (start_byte, end_byte), None, out);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_bounded_symbol_with_leading(
     lines: &LineIndex,
     prefix: Option<&str>,
     sep: &str,
     name: &str,
-    start_byte: usize,
-    end_byte: usize,
-    leading_spans: Vec<(usize, usize)>,
+    span: ByteSpan,
+    shared_leading: Option<SharedDirectives>,
     out: &mut Vec<RawSymbol>,
 ) {
     let Some(qualified_name) = join_path_bounded(prefix, sep, name) else {
         return;
     };
-    let line_start = leading_spans
-        .first()
-        .map_or(start_byte, |(s, _)| (*s).min(start_byte));
+    let (start_byte, end_byte) = span;
+    let line_start = shared_leading
+        .as_ref()
+        .and_then(|d| d.spans.first())
+        .map_or(start_byte, |&(s, _)| s.min(start_byte));
     let start_line = lines.line_of(line_start);
     let end_line = lines.span_lines(start_byte, end_byte).1;
     out.push(RawSymbol {
@@ -596,7 +646,8 @@ fn push_bounded_symbol_with_leading(
         end_line,
         start_byte,
         end_byte,
-        leading_spans,
+        shared_leading,
+        linkname_leading: None,
     });
 }
 
@@ -993,7 +1044,9 @@ fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> V
                 }
             }
             TokenKind::Directive
-                if lang == SymbolLang::Go && is_go_declaration_directive(tok.slice(text)) =>
+                if lang == SymbolLang::Go
+                    && is_go_declaration_directive(tok.slice(text))
+                    && go_linkname_target(tok.slice(text)).is_none() =>
             {
                 if pending_start.is_none() {
                     pending_start = Some(tok.start);
@@ -1881,100 +1934,117 @@ fn parse_go_receiver_type<'a>(
     Ok(last_ident)
 }
 
-fn go_linkname_target(directive: &str) -> Option<&str> {
+fn go_linkname_target(directive: &str) -> Option<Cow<'_, str>> {
     for prefix in ["//go:linknamestd", "//go:linkname"] {
         if let Some(rest) = directive.strip_prefix(prefix) {
-            if rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) {
-                return rest.split_ascii_whitespace().next();
+            if rest.chars().next().is_some_and(char::is_whitespace) {
+                let local = rest.split_whitespace().next()?;
+                if let Some(inner) = local.strip_prefix("(*") {
+                    if let Some((recv, method)) = inner.split_once(").") {
+                        if !recv.is_empty() && !method.is_empty() {
+                            return Some(Cow::Owned(format!("{recv}.{method}")));
+                        }
+                    }
+                }
+                return Some(Cow::Borrowed(local));
             }
         }
     }
     None
 }
 
-type ByteSpan = (usize, usize);
-
-#[derive(Default)]
-struct GoGroupDirectives<'a> {
-    shared: Vec<ByteSpan>,
-    targeted: HashMap<&'a str, Vec<ByteSpan>>,
+fn attach_go_linknames(
+    text: &str,
+    lines: &LineIndex,
+    all_tokens: &[Token],
+    items: &mut [RawSymbol],
+) {
+    let mut map: HashMap<String, Vec<ByteSpan>> = HashMap::new();
+    for &tok in all_tokens {
+        if tok.kind != TokenKind::Directive {
+            continue;
+        }
+        let slice = tok.slice(text);
+        if !is_go_declaration_directive(slice) {
+            continue;
+        }
+        if let Some(target) = go_linkname_target(slice) {
+            map.entry(target.into_owned())
+                .or_default()
+                .push((tok.start, tok.end));
+        }
+    }
+    if map.is_empty() {
+        return;
+    }
+    let shared_map: HashMap<String, SharedDirectives> = map
+        .into_iter()
+        .filter_map(|(k, spans)| SharedDirectives::from_spans(spans).map(|dirs| (k, dirs)))
+        .collect();
+    for sym in items {
+        if let Some(dirs) = shared_map.get(&sym.qualified_name) {
+            sym.linkname_leading = Some(dirs.clone());
+            if let Some(&(first_s, _)) = dirs.spans.first() {
+                if first_s < sym.start_byte {
+                    sym.start_line = sym.start_line.min(lines.line_of(first_s));
+                }
+            }
+        }
+    }
 }
 
-fn collect_go_group_directives(
+struct GoScanCtx<'a> {
+    text: &'a str,
+    lines: &'a LineIndex,
+    toks: &'a [SigTok],
+}
+
+fn collect_go_group_shared_directives(
     text: &str,
     block_start: usize,
     kw_start: usize,
-) -> Result<GoGroupDirectives<'_>, SymbolError> {
-    let mut dirs = GoGroupDirectives::default();
+) -> Result<Option<SharedDirectives>, SymbolError> {
+    let mut spans = Vec::new();
     let prefix = text.get(block_start..kw_start).unwrap_or_default();
     for tok in lex(SymbolLang::Go, prefix)? {
         if tok.kind != TokenKind::Directive {
             continue;
         }
         let slice = prefix.get(tok.start..tok.end).unwrap_or_default();
-        if !is_go_declaration_directive(slice) {
-            continue;
-        }
-        let span = (block_start + tok.start, block_start + tok.end);
-        if let Some(target) = go_linkname_target(slice) {
-            dirs.targeted.entry(target).or_default().push(span);
-        } else {
-            dirs.shared.push(span);
+        if is_go_declaration_directive(slice) && go_linkname_target(slice).is_none() {
+            spans.push((block_start + tok.start, block_start + tok.end));
         }
     }
-    Ok(dirs)
+    Ok(SharedDirectives::from_spans(spans))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_go_group_specs(
-    text: &str,
-    lines: &LineIndex,
-    toks: &[SigTok],
+    ctx: &GoScanCtx<'_>,
     specs: &[(usize, usize, bool)],
-    block_start: usize,
-    close_end: usize,
+    block_span: ByteSpan,
     anchor_whole_block: bool,
-    dirs: &GoGroupDirectives<'_>,
-    budget: &mut ScanBudget,
+    shared: Option<&SharedDirectives>,
     out: &mut Vec<RawSymbol>,
-) -> Result<(), SymbolError> {
+) {
     for &(spec_idx, spec_end, _) in specs {
-        let name = toks[spec_idx].slice(text);
+        let name = ctx.toks[spec_idx].slice(ctx.text);
         if name == "_" {
             continue;
         }
         if anchor_whole_block {
-            push_bounded_symbol(lines, None, "", name, block_start, close_end, out);
-            continue;
+            push_bounded_symbol(ctx.lines, None, "", name, block_span.0, block_span.1, out);
+        } else {
+            push_bounded_symbol_with_leading(
+                ctx.lines,
+                None,
+                "",
+                name,
+                (ctx.toks[spec_idx].attached_start, ctx.toks[spec_end].end()),
+                shared.cloned(),
+                out,
+            );
         }
-        let targeted = dirs.targeted.get(name);
-        let has_both = !dirs.shared.is_empty() && targeted.is_some_and(|v| !v.is_empty());
-        let mut matched = Vec::with_capacity(dirs.shared.len() + targeted.map_or(0, Vec::len));
-        for &span in &dirs.shared {
-            budget.step()?;
-            matched.push(span);
-        }
-        if let Some(spans) = targeted {
-            for &span in spans {
-                budget.step()?;
-                matched.push(span);
-            }
-        }
-        if has_both {
-            matched.sort_unstable_by_key(|&(s, _)| s);
-        }
-        push_bounded_symbol_with_leading(
-            lines,
-            None,
-            "",
-            name,
-            toks[spec_idx].attached_start,
-            toks[spec_end].end(),
-            matched,
-            out,
-        );
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2024,23 +2094,20 @@ fn handle_go_group_or_single(
                 .iter()
                 .any(|t| t.kind() == TokenKind::Ident && t.slice(text) == "iota")
                 || specs.iter().any(|(_, _, has_eq)| !has_eq));
-        let dirs = if !anchor_whole_block && block_start < toks[kw_idx].start() {
-            collect_go_group_directives(text, block_start, toks[kw_idx].start())?
+        let shared = if !anchor_whole_block && block_start < toks[kw_idx].start() {
+            collect_go_group_shared_directives(text, block_start, toks[kw_idx].start())?
         } else {
-            GoGroupDirectives::default()
+            None
         };
+        let ctx = GoScanCtx { text, lines, toks };
         emit_go_group_specs(
-            text,
-            lines,
-            toks,
+            &ctx,
             &specs,
-            block_start,
-            toks[close_idx].end(),
+            (block_start, toks[close_idx].end()),
             anchor_whole_block,
-            &dirs,
-            budget,
+            shared.as_ref(),
             out,
-        )?;
+        );
         return Ok(close_idx + 1);
     }
     let Some(name_tok) = toks

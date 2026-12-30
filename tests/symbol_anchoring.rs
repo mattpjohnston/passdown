@@ -796,6 +796,107 @@ fn go_large_directive_group_scales_linearly_and_isolates_linkname_targets() -> T
 }
 
 #[test]
+fn go_file_wide_linkname_and_shared_directive_flood() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // File-wide //go:linkname targeting: sibling inside var (, Unicode NBSP, pointer receiver,
+    // and combined group + linkname + member directives.
+    let sib_before =
+        "package p\n//go:linkname A q.A\nvar (\n    //go:linkname B q.Old\n    A int\n    B int\n)\n";
+    let edited_second_link = sib_before.replace("q.Old", "q.New");
+    let edited_first_link = sib_before.replace("q.A", "q.A2");
+    assert_symbol_drift(
+        dir.path(),
+        "sib_b.go",
+        sib_before,
+        &edited_second_link,
+        "B",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "sib_a_ok.go",
+        sib_before,
+        &edited_second_link,
+        "A",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "sib_a.go",
+        sib_before,
+        &edited_first_link,
+        "A",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "sib_b_ok.go",
+        sib_before,
+        &edited_first_link,
+        "B",
+        true,
+    )?;
+
+    let nbsp_before = "package p\n//go:linkname B\u{00A0}q.Old\nvar (\n    A int\n    B int\n)\n";
+    let nbsp_after = nbsp_before.replace("q.Old", "q.New");
+    assert_symbol_drift(
+        dir.path(),
+        "nbsp_b.go",
+        nbsp_before,
+        &nbsp_after,
+        "B",
+        false,
+    )?;
+    assert_symbol_drift(dir.path(), "nbsp_a.go", nbsp_before, &nbsp_after, "A", true)?;
+
+    let recv_before = "package p\ntype Srv struct{}\n//go:linkname (*Srv).Handle q.Old\nfunc (s *Srv) Handle() int { return 1 }\n";
+    assert_symbol_drift(
+        dir.path(),
+        "recv_link.go",
+        recv_before,
+        &recv_before.replace("q.Old", "q.New"),
+        "Srv.Handle",
+        false,
+    )?;
+
+    let combo_before = "package p\n//go:notinheap\n//go:linkname F q.Old\nvar (\n    //go:embed a.txt\n    F string\n)\n";
+    assert_symbol_drift(
+        dir.path(),
+        "combo_shared.go",
+        combo_before,
+        &combo_before.replace("notinheap", "notinheap2"),
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "combo_link.go",
+        combo_before,
+        &combo_before.replace("q.Old", "q.New"),
+        "F",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "combo_embed.go",
+        combo_before,
+        &combo_before.replace("a.txt", "b.txt"),
+        "F",
+        false,
+    )?;
+
+    // 2,000 shared directives x 2,000 var specs must stay linear (zero ParseLimitExceeded).
+    let mut members = String::new();
+    for i in 0..2000 {
+        let _ = writeln!(members, "    V{i} int");
+    }
+    let shared_flood = format!("package p\n{}var (\n{members})\n", "//go:x\n".repeat(2000));
+    assert_eq!(extract_symbol("flood.go", &shared_flood, "V0")?.name, "V0");
+    assert_eq!(list_symbols("flood.go", &shared_flood)?.len(), 2000);
+    Ok(())
+}
+
+#[test]
 fn rust_macro_rules_bodies_are_skipped_without_leaking_attrs_or_swallowing_items() -> TestResult {
     let dir = tempfile::tempdir()?;
     let src = r"#[macro_export]
