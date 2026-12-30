@@ -620,8 +620,7 @@ fn draft_detects_non_quote_source_drift_and_rejects_bad_quotes() -> Result<(), B
 }
 
 #[test]
-fn draft_fails_closed_on_sensitive_inputs_tampered_reads_and_grounding(
-) -> Result<(), Box<dyn Error>> {
+fn draft_fails_closed_on_sensitive_inputs_and_cli_diagnostics() -> Result<(), Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let (repo, data) = setup_project(tmp.path(), "main")?;
     write_file(&repo.join("src/cfg.rs"), "pub fn load_cfg() {}\n")?;
@@ -629,16 +628,74 @@ fn draft_fails_closed_on_sensitive_inputs_tampered_reads_and_grounding(
     let email = "alice@example.com";
     let home = "/home/alice/secret-repo";
 
-    // Invalid draft_id containing personal details must redact email.
-    let bad_id_out = draft_cmd(&repo, &data, &["show", "--", email])?;
-    assert!(!bad_id_out.status.success());
-    let bad_id_err = String::from_utf8_lossy(&bad_id_out.stderr);
-    assert!(
-        !bad_id_err.contains(email) && bad_id_err.contains("[redacted]"),
-        "{bad_id_err}"
-    );
+    // Invalid CLI flag/date/draft_id containing personal details must redact email.
+    for args in [
+        vec!["show", "--", email],
+        vec!["approve", "draft-test", "--today", email],
+        vec!["list", "--status", &format!("--{email}")],
+    ] {
+        let out = draft_cmd(&repo, &data, &args)?;
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains(email) && err.contains("[redacted]"),
+            "leaked PII for {args:?}: {err}"
+        );
+    }
 
-    // Existing `--allow-personal` note with PII pin cannot leak through derived `grounding.pointers`.
+    // Direct `draft add` refuses secrets, emails, and home paths without echoing them.
+    let direct_cases: [(&str, Value, &str); 4] = [
+        ("body", json!(format!("token={secret}")), &secret),
+        ("symbol", json!(secret), &secret),
+        (
+            "email",
+            json!(format!("Asked {email} about timeout")),
+            email,
+        ),
+        ("home", json!(format!("Stored under {home}")), home),
+    ];
+    for (kind, val, needle) in direct_cases {
+        let mut p = sample_new_note_payload(
+            &format!("why-direct-{kind}"),
+            "pub fn load_cfg() {}",
+            "Safe.",
+        );
+        p["anchor"]["source"] = json!("src/cfg.rs");
+        p["note"]["source"] = json!("code:src/cfg.rs");
+        p["note"]["pin"] = json!("file=src/cfg.rs");
+        match kind {
+            "symbol" => p["anchor"]["symbol"] = val,
+            "email" => p["provenance"]["why_non_obvious"] = val,
+            _ => p["note"]["body"] = val,
+        }
+        let out = add_draft_stdin(&repo, &data, &p, "2026-02-01")?;
+        assert!(!out.status.success(), "expected refusal for {kind}");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!combined.contains(needle), "leaked {kind}: {combined}");
+    }
+    let (_ri0, _cfg0, paths0) = load_project(&repo, &data)?.ok_or("missing project")?;
+    assert!(
+        !drafts_dir(&paths0.state_dir).exists()
+            || fs::read_dir(drafts_dir(&paths0.state_dir))?
+                .next()
+                .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn draft_fails_closed_on_tampered_reads_and_retire_grounding() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/cfg.rs"), "pub fn load_cfg() {}\n")?;
+    let email = "alice@example.com";
+
+    // Existing `--allow-personal` note with PII pin cannot leak through derived `grounding.pointers`,
+    // and PII owner cannot leak into a retirement tombstone.
     assert!(run_cli(&[
         "keep",
         "--id",
@@ -672,6 +729,52 @@ fn draft_fails_closed_on_sensitive_inputs_tampered_reads_and_grounding(
     let pii_out = add_draft_stdin(&repo, &data, &retire_pii, "2026-02-02")?;
     assert!(!pii_out.status.success());
     assert!(!String::from_utf8_lossy(&pii_out.stderr).contains(email));
+
+    assert!(run_cli(&[
+        "keep",
+        "--id",
+        "why-personal-owner",
+        "--label",
+        "why",
+        "--owner",
+        email,
+        "--pin",
+        "file=src/cfg.rs",
+        "--source",
+        "code:src/cfg.rs",
+        "--quote",
+        "pub fn load_cfg() {}",
+        "--body",
+        "Owned note.",
+        "--allow-personal",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        "2026-02-01",
+    ])?
+    .status
+    .success());
+    let retire_owner = json!({
+        "schema_version": 1, "draft_id": "draft-retire-owner", "proposal_kind": "retire_note",
+        "provenance": { "origin_type": "audit", "origin_ref": "a-3", "why_non_obvious": "Cleanup." },
+        "anchor": { "source": "src/cfg.rs" },
+        "note": { "id": "why-personal-owner", "target_note_id": "why-personal-owner", "label": "why", "source": "code:src/cfg.rs", "pin": "file=src/cfg.rs", "body": "Retire." }
+    });
+    let owner_out = add_draft_stdin(&repo, &data, &retire_owner, "2026-02-02")?;
+    assert!(!owner_out.status.success());
+    assert!(!String::from_utf8_lossy(&owner_out.stderr).contains(email));
+    Ok(())
+}
+
+#[test]
+fn draft_fails_closed_on_tampered_stored_reads() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/cfg.rs"), "pub fn load_cfg() {}\n")?;
+    let secret = synthetic_gh_token();
+    let home = "/home/alice/secret-repo";
 
     // Secret/PII tampered into a stored draft fails closed across list/show/dismiss/approve/re-add.
     let mut clean = sample_new_note_payload("why-clean", "pub fn load_cfg() {}", "Clean body.");
@@ -783,10 +886,17 @@ fn draft_rejects_trigger_phrase_on_non_how_and_handles_dismiss_and_ids(
     write_file(&repo.join("src/build.rs"), "pub fn run_build() {}\n")?;
 
     let mut bad = sample_new_note_payload("why-build", "pub fn run_build() {}", "Build note.");
+    bad["anchor"]["source"] = json!("src/build.rs");
+    bad["note"]["source"] = json!("code:src/build.rs");
+    bad["note"]["pin"] = json!("file=src/build.rs");
     bad["note"]["trigger_phrase"] = json!("run the build");
-    assert!(!add_draft_stdin(&repo, &data, &bad, "2026-02-01")?
-        .status
-        .success());
+    let bad_out = add_draft_stdin(&repo, &data, &bad, "2026-02-01")?;
+    assert!(!bad_out.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_err.contains("trigger phrase") && bad_err.contains("how"),
+        "expected trigger_phrase rejection, got: {bad_err}"
+    );
 
     let good = json!({
         "schema_version": 1, "draft_id": "draft-how-build", "proposal_kind": "new_note",
@@ -1050,48 +1160,96 @@ fn draft_rejects_symlinks_and_permissive_drafts_dir_before_locking() -> Result<(
 }
 
 #[cfg(unix)]
+fn approve_expecting_readonly_failure(
+    repo: &Path,
+    data: &Path,
+    drafts_path: &Path,
+    payload: &Value,
+    draft_id: &str,
+) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert!(add_draft_stdin(repo, data, payload, "2026-02-02")?
+        .status
+        .success());
+    fs::set_permissions(drafts_path, fs::Permissions::from_mode(0o500))?;
+    let res = draft_cmd(
+        repo,
+        data,
+        &["approve", "--today", "2026-02-02", "--", draft_id],
+    )?;
+    fs::set_permissions(drafts_path, fs::Permissions::from_mode(0o700))?;
+    assert!(
+        !res.status.success(),
+        "expected approve failure on read-only drafts/ for {draft_id}"
+    );
+    assert_eq!(
+        parse_stdout_json(
+            &draft_cmd(repo, data, &["show", "--format", "json", "--", draft_id])?.stdout
+        )?["status"],
+        "pending"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
-fn draft_approve_rolls_back_on_readonly_drafts_dir() -> Result<(), Box<dyn Error>> {
+fn draft_approve_rolls_back_and_preserves_mode_on_write_failure() -> Result<(), Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir()?;
     let (repo, data) = setup_project(tmp.path(), "main")?;
     write_file(&repo.join("src/lib.rs"), "pub fn entry() {}\n")?;
-    let payload = json!({
-        "schema_version": 1, "draft_id": "draft-rollback", "proposal_kind": "new_note",
+    let (_ri, _cfg, paths) = load_project(&repo, &data)?.ok_or("missing project")?;
+    let ddir = drafts_dir(&paths.state_dir);
+
+    let new_p = json!({
+        "schema_version": 1, "draft_id": "draft-rb-new", "proposal_kind": "new_note",
         "provenance": { "origin_type": "agent", "origin_ref": "r-1", "why_non_obvious": "Check." },
         "anchor": { "source": "src/lib.rs" },
         "note": {
-            "id": "why-entry", "label": "why", "source": "code:src/lib.rs",
-            "pin": "file=src/lib.rs", "quote": "pub fn entry() {}", "body": "Entry note."
+            "id": "why-rb-new", "label": "why", "source": "code:src/lib.rs",
+            "pin": "file=src/lib.rs", "quote": "pub fn entry() {}", "body": "New note."
         }
     });
-    let (_ri, _cfg, paths) = load_project(&repo, &data)?.ok_or("missing project")?;
-    assert!(add_draft_stdin(&repo, &data, &payload, "2026-02-02")?
-        .status
-        .success());
-    let ddir = drafts_dir(&paths.state_dir);
-    fs::set_permissions(&ddir, fs::Permissions::from_mode(0o500))?;
-    let rb = draft_cmd(
-        &repo,
-        &data,
-        &["approve", "--today", "2026-02-02", "--", "draft-rollback"],
-    )?;
-    fs::set_permissions(&ddir, fs::Permissions::from_mode(0o700))?;
-    if !rb.status.success() {
-        assert!(
-            !paths.notes_dir.join("why-entry.md").exists(),
-            "note was not rolled back on draft write failure"
-        );
-        let shown = parse_stdout_json(
-            &draft_cmd(
-                &repo,
-                &data,
-                &["show", "--format", "json", "--", "draft-rollback"],
-            )?
-            .stdout,
-        )?;
-        assert_eq!(shown["status"], "pending");
-    }
+    approve_expecting_readonly_failure(&repo, &data, &ddir, &new_p, "draft-rb-new")?;
+    assert!(!paths.notes_dir.join("why-rb-new.md").exists());
+
+    seed_cache_note(&repo, &data)?;
+    let note_path = paths.notes_dir.join("why-cache-ttl.md");
+    let orig_bytes = fs::read(&note_path)?;
+    fs::set_permissions(&note_path, fs::Permissions::from_mode(0o400))?;
+
+    let refresh_p = json!({
+        "schema_version": 1, "draft_id": "draft-rb-refresh", "proposal_kind": "refresh_note",
+        "provenance": { "origin_type": "agent", "origin_ref": "r-2", "why_non_obvious": "Refresh." },
+        "anchor": { "source": "src/cache.rs" },
+        "note": {
+            "id": "why-cache-ttl", "label": "why", "source": "code:src/cache.rs",
+            "pin": "file=src/cache.rs", "quote": "pub const TTL_SECS: u64 = 60;", "body": "Changed."
+        }
+    });
+    approve_expecting_readonly_failure(&repo, &data, &ddir, &refresh_p, "draft-rb-refresh")?;
+    assert_eq!(fs::read(&note_path)?, orig_bytes);
+    assert_eq!(
+        fs::metadata(&note_path)?.permissions().mode() & 0o777,
+        0o400
+    );
+
+    let retire_p = json!({
+        "schema_version": 1, "draft_id": "draft-rb-retire", "proposal_kind": "retire_note",
+        "provenance": { "origin_type": "agent", "origin_ref": "r-3", "why_non_obvious": "Retire." },
+        "anchor": { "source": "src/cache.rs" },
+        "note": {
+            "id": "why-cache-ttl", "target_note_id": "why-cache-ttl", "label": "why",
+            "source": "code:src/cache.rs", "pin": "file=src/cache.rs", "body": "Retire."
+        }
+    });
+    approve_expecting_readonly_failure(&repo, &data, &ddir, &retire_p, "draft-rb-retire")?;
+    assert_eq!(fs::read(&note_path)?, orig_bytes);
+    assert_eq!(
+        fs::metadata(&note_path)?.permissions().mode() & 0o777,
+        0o400
+    );
     Ok(())
 }

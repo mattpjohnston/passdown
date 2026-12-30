@@ -524,7 +524,7 @@ pub fn stage_draft(
             let target_id = resolve_target_note_id(&staged.note)?;
             let target_note = verify_target_exists(store, extra_dirs, &target_id)?;
             let reason = build_retire_reason(&staged);
-            scan_text_fail_closed("status_reason", &reason)?;
+            scan_constructed_note_fail_closed(&preview_retire_tombstone(&target_note, &reason))?;
             ground_retire_target(&target_note, repo_root, today)
         }
     };
@@ -815,7 +815,7 @@ fn prepare_approve_plan(
             let target_note = verify_target_exists(store, extra_dirs, &target_id)?;
             let grounding = ground_retire_target(&target_note, repo_root, today);
             let reason = build_retire_reason(draft);
-            scan_text_fail_closed("status_reason", &reason)?;
+            scan_constructed_note_fail_closed(&preview_retire_tombstone(&target_note, &reason))?;
             Ok(ApprovePlan {
                 applied_note_id: target_id.clone(),
                 action: ApproveAction::Withdrawn,
@@ -852,6 +852,20 @@ fn verify_source_hash_matches_staged(
     Ok(())
 }
 
+fn preview_retire_tombstone(target: &Note, reason: &str) -> Note {
+    let mut tombstone = target.clone();
+    tombstone.header.status = Status::Withdrawn;
+    tombstone.body.clear();
+    tombstone.header.trigger_phrases.clear();
+    tombstone.header.not_read.clear();
+    for source in &mut tombstone.header.sources {
+        source.quotes.clear();
+        source.section = None;
+    }
+    tombstone.header.status_reason = Some(reason.to_owned());
+    tombstone
+}
+
 fn build_retire_reason(draft: &ProposalEnvelope) -> String {
     sanitize_single_line_capped(
         &format!(
@@ -862,9 +876,15 @@ fn build_retire_reason(draft: &ProposalEnvelope) -> String {
     )
 }
 
+struct SavedNoteState {
+    bytes: Vec<u8>,
+    #[cfg(unix)]
+    mode: u32,
+}
+
 struct NoteFileSnapshot {
     path: PathBuf,
-    bytes: Option<Vec<u8>>,
+    state: Option<SavedNoteState>,
 }
 
 fn snapshot_note_file(path: &Path) -> Result<NoteFileSnapshot, DraftError> {
@@ -872,27 +892,43 @@ fn snapshot_note_file(path: &Path) -> Result<NoteFileSnapshot, DraftError> {
         Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => Err(
             DraftError::UnsafePath("refusing symlinked or non-regular note file".to_owned()),
         ),
-        Ok(_) => {
+        Ok(meta) => {
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o777
+            };
+            #[cfg(not(unix))]
+            let _ = meta;
             let file = File::open(path)?;
             let bytes = read_bounded(file, MAX_NOTE_BYTES)
                 .map_err(|err| DraftError::Io(std::io::Error::other(err.to_string())))?;
             Ok(NoteFileSnapshot {
                 path: path.to_path_buf(),
-                bytes: Some(bytes),
+                state: Some(SavedNoteState {
+                    bytes,
+                    #[cfg(unix)]
+                    mode,
+                }),
             })
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(NoteFileSnapshot {
             path: path.to_path_buf(),
-            bytes: None,
+            state: None,
         }),
         Err(err) => Err(DraftError::Io(err)),
     }
 }
 
 fn restore_note_snapshot(snapshot: &NoteFileSnapshot) -> Result<(), DraftError> {
-    match &snapshot.bytes {
+    match &snapshot.state {
         Some(old) => {
-            write_atomic_private(&snapshot.path, old)?;
+            write_atomic_private(&snapshot.path, &old.bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&snapshot.path, fs::Permissions::from_mode(old.mode))?;
+            }
             Ok(())
         }
         None => match fs::remove_file(&snapshot.path) {
