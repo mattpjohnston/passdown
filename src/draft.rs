@@ -19,7 +19,7 @@ use crate::sanitize::sanitize_single_line_capped;
 use crate::secrets::{format_findings_summary, scan_note, scan_text, Finding};
 use crate::section::{is_valid_sha256_hex, normalize_line_endings, sha256_hex};
 use crate::store::{write_atomic_private, NoteStore, ProjectLock, StoreError};
-use crate::symbol::{extract_symbol, extract_symbol_exact, SymbolError};
+use crate::symbol::{detect_language, extract_symbol, extract_symbol_exact, SymbolError};
 use crate::truth_check::{
     check_note, resolve_repo_file_checked, Audience, CheckOptions, Verdict, MAX_SOURCE_BYTES,
 };
@@ -355,6 +355,9 @@ pub enum DraftError {
     #[error("draft cannot be approved because source drifted: {0}")]
     DriftDetected(String),
 
+    #[error("draft changed since it was displayed: {0}")]
+    Conflict(String),
+
     #[error("invalid draft transition: {0}")]
     InvalidTransition(String),
 
@@ -665,6 +668,35 @@ pub fn approve_draft(
     raw_id: &str,
     today: CalendarDate,
 ) -> Result<ApproveOutcome, DraftError> {
+    approve_draft_impl(repo_root, store, extra_dirs, raw_id, today, None)
+}
+
+/// Same as [`approve_draft`], but fails closed with [`DraftError::Conflict`]
+/// under [`ProjectLock`] if the stored draft no longer matches `expected`.
+///
+/// # Errors
+///
+/// Returns [`DraftError`] on conflict, validation, safety, drift, size,
+/// transition, or I/O failure.
+pub fn approve_draft_expected(
+    repo_root: &Path,
+    store: &NoteStore,
+    extra_dirs: &[PathBuf],
+    raw_id: &str,
+    today: CalendarDate,
+    expected: &ProposalEnvelope,
+) -> Result<ApproveOutcome, DraftError> {
+    approve_draft_impl(repo_root, store, extra_dirs, raw_id, today, Some(expected))
+}
+
+fn approve_draft_impl(
+    repo_root: &Path,
+    store: &NoteStore,
+    extra_dirs: &[PathBuf],
+    raw_id: &str,
+    today: CalendarDate,
+    expected: Option<&ProposalEnvelope>,
+) -> Result<ApproveOutcome, DraftError> {
     let draft_id = DraftId::parse(raw_id)?;
     let _ = ensure_safe_drafts_dir(store.state_dir(), false)?;
     ensure_safe_dir_if_exists(store.notes_dir(), "notes directory")?;
@@ -678,6 +710,7 @@ pub fn approve_draft(
     let path = draft_file_path(&dir, &draft_id);
     let draft = read_existing_draft_if_present(&path, &draft_id)?
         .ok_or_else(|| DraftError::NotFound(draft_id.as_str().to_owned()))?;
+    ensure_matches_expected(&draft, expected)?;
     ensure_pending_for_approve(&draft)?;
 
     let plan = prepare_approve_plan(&draft, repo_root, store, extra_dirs, today)?;
@@ -730,6 +763,29 @@ pub fn approve_draft(
 /// Returns [`DraftError`] if the draft is missing, unsafe, sensitive, invalid,
 /// or already `approved`.
 pub fn dismiss_draft(state_dir: &Path, raw_id: &str) -> Result<DismissOutcome, DraftError> {
+    dismiss_draft_impl(state_dir, raw_id, None)
+}
+
+/// Same as [`dismiss_draft`], but fails closed with [`DraftError::Conflict`]
+/// under [`ProjectLock`] if the stored draft no longer matches `expected`.
+///
+/// # Errors
+///
+/// Returns [`DraftError`] on conflict, missing/unsafe/sensitive/invalid draft,
+/// or invalid transition.
+pub fn dismiss_draft_expected(
+    state_dir: &Path,
+    raw_id: &str,
+    expected: &ProposalEnvelope,
+) -> Result<DismissOutcome, DraftError> {
+    dismiss_draft_impl(state_dir, raw_id, Some(expected))
+}
+
+fn dismiss_draft_impl(
+    state_dir: &Path,
+    raw_id: &str,
+    expected: Option<&ProposalEnvelope>,
+) -> Result<DismissOutcome, DraftError> {
     let draft_id = DraftId::parse(raw_id)?;
     let _ = ensure_safe_drafts_dir(state_dir, false)?;
 
@@ -740,6 +796,7 @@ pub fn dismiss_draft(state_dir: &Path, raw_id: &str) -> Result<DismissOutcome, D
     let path = draft_file_path(&dir, &draft_id);
     let mut draft = read_existing_draft_if_present(&path, &draft_id)?
         .ok_or_else(|| DraftError::NotFound(draft_id.as_str().to_owned()))?;
+    ensure_matches_expected(&draft, expected)?;
 
     match draft.status {
         DraftStatus::Dismissed => Ok(DismissOutcome::AlreadyDismissed(draft)),
@@ -754,6 +811,21 @@ pub fn dismiss_draft(state_dir: &Path, raw_id: &str) -> Result<DismissOutcome, D
             Ok(DismissOutcome::Dismissed(draft))
         }
     }
+}
+
+fn ensure_matches_expected(
+    current: &ProposalEnvelope,
+    expected: Option<&ProposalEnvelope>,
+) -> Result<(), DraftError> {
+    if let Some(exp) = expected {
+        if exp != current {
+            return Err(DraftError::Conflict(format!(
+                "draft {} changed on disk; re-run `passdown inbox` to review the latest version",
+                current.draft_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 enum ApproveMutation {
@@ -805,6 +877,8 @@ fn prepare_approve_plan(
             })
         }
         ProposalKind::RefreshNote => {
+            // Omitting `anchor.symbol` on a same-ID refresh intentionally clears any existing
+            // `[sources.symbol]` anchor in favor of the refreshed quote anchor.
             let note = build_note_from_spec(repo_root, &draft.note, &draft.anchor, today, true)?;
             scan_constructed_note_fail_closed(&note)?;
             let grounding = verify_note_valid(&note, repo_root, today, true)?;
@@ -879,6 +953,7 @@ fn build_retire_tombstone(target: &Note, reason: String) -> Note {
     for source in &mut tombstone.header.sources {
         source.quotes.clear();
         source.section = None;
+        source.symbol = None;
     }
     tombstone.header.status_reason = crate::store::normalize_status_reason(Some(reason));
     tombstone
@@ -1034,6 +1109,12 @@ fn validate_note_spec_static(
     }
 
     if kind == ProposalKind::RetireNote {
+        if anchor.symbol.is_some() || anchor.symbol_hash_normalized.is_some() {
+            return Err(DraftError::Validation(
+                "retire_note targets a note ID; omit anchor.symbol and anchor.symbol_hash_normalized"
+                    .to_owned(),
+            ));
+        }
         if !spec.source.is_empty() {
             validate_single_line_field(&spec.source, "note.source")?;
         }
@@ -1050,7 +1131,8 @@ fn validate_note_spec_static(
     }
 
     let (src_kind, src_loc) = parse_source_spec(&spec.source)?;
-    if anchor.symbol.is_some() && !matches!(src_kind, SourceKind::Code | SourceKind::Script) {
+    let has_symbol_anchor = anchor.symbol.is_some() || anchor.symbol_hash_normalized.is_some();
+    if has_symbol_anchor && !matches!(src_kind, SourceKind::Code | SourceKind::Script) {
         return Err(DraftError::Validation(
             "anchor.symbol is only valid for local code or script sources (.rs and .go only in M1); use quote anchoring for other sources".to_owned(),
         ));
@@ -1062,6 +1144,20 @@ fn validate_note_spec_static(
         let anchor_loc = strip_local_source_prefix(&anchor.source);
         if !is_safe_repo_relative_path(anchor_loc) {
             return Err(DraftError::UnsafePath(safe_error_text(&anchor.source)));
+        }
+        if has_symbol_anchor {
+            detect_language(anchor_loc).map_err(|_| {
+                DraftError::Validation(format!(
+                    "anchor.symbol only supports .rs and .go sources in M1; use quote/lines anchoring for other languages ({})",
+                    safe_error_text(anchor_loc)
+                ))
+            })?;
+            if anchor_loc != src_loc {
+                return Err(DraftError::Validation(
+                    "anchor.source must match note.source path when anchor.symbol is set"
+                        .to_owned(),
+                ));
+            }
         }
     }
     let pins = parse_all_pins(spec)?;

@@ -1,10 +1,11 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, BufRead};
 use std::path::PathBuf;
 
 use passdown::draft::{
-    approve_draft, dismiss_draft, list_drafts, redact_if_sensitive, DismissOutcome,
-    DraftListReport, DraftStatus, ProposalEnvelope,
+    approve_draft_expected, dismiss_draft_expected, list_drafts, redact_if_sensitive,
+    DismissOutcome, DraftListReport, DraftStatus, ProposalEnvelope, ProposalKind,
 };
 use passdown::note::CalendarDate;
 use passdown::sanitize::{escape_wrapper_tags, sanitize_text};
@@ -12,11 +13,11 @@ use passdown::store::{extra_notes_dirs, EventLog, NoteStore};
 
 use super::draft::{
     draft_err, log_approved_draft_event, parse_draft_date, parse_draft_format, parse_status_filter,
-    safe_line, take_draft_arg, write_json_line,
+    resolve_draft_project, safe_line, take_draft_arg, take_draft_path_arg, write_json_line,
 };
 use super::{
-    current_utc_date, reject_inline_value, require_project, resolve_data_root, resolve_repo_dir,
-    split_flag_inline, usage_err, write_stdout, CliResult, Parsed, StatusFormat,
+    current_utc_date, reject_inline_value, split_flag_inline, usage_err, write_stdout, CliResult,
+    Parsed, StatusFormat,
 };
 
 const INBOX_USAGE: &str = "Usage: passdown inbox [--list] [--status pending|approved|dismissed|all] [--format plain|json] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n";
@@ -45,9 +46,8 @@ pub(crate) fn run_inbox(args: &[String]) -> CliResult<()> {
             "--format json requires --list on `passdown inbox`",
         ));
     }
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (repo, cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let report = list_drafts(&paths.state_dir, parsed.status_filter).map_err(|e| draft_err(&e))?;
 
     if parsed.list {
@@ -108,18 +108,10 @@ fn parse_inbox_args(args: &[String]) -> CliResult<Parsed<InboxArgs>> {
                 parsed.format = parse_draft_format(raw, "inbox")?;
             }
             "--repo" => {
-                parsed.repo = Some(PathBuf::from(take_draft_arg(
-                    args, &mut i, inline, "--repo", false,
-                )?));
+                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(PathBuf::from(take_draft_arg(
-                    args,
-                    &mut i,
-                    inline,
-                    "--data-dir",
-                    false,
-                )?));
+                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" => {
                 parsed.today = Some(parse_draft_date(take_draft_arg(
@@ -136,6 +128,20 @@ fn parse_inbox_args(args: &[String]) -> CliResult<Parsed<InboxArgs>> {
         i += 1;
     }
     Ok(Parsed::Value(parsed))
+}
+
+fn effective_action_and_target(draft: &ProposalEnvelope) -> (&'static str, &str) {
+    let target = draft
+        .note
+        .target_note_id
+        .as_deref()
+        .unwrap_or(&draft.note.id);
+    let action = match draft.proposal_kind {
+        ProposalKind::RefreshNote if target == draft.note.id => "replace",
+        ProposalKind::NewNote | ProposalKind::RefreshNote => "create",
+        ProposalKind::RetireNote => "withdraw",
+    };
+    (action, target)
 }
 
 fn render_inbox_list(report: &DraftListReport, filter: Option<DraftStatus>) -> String {
@@ -158,15 +164,18 @@ fn render_inbox_list(report: &DraftListReport, filter: Option<DraftStatus>) -> S
             .grounding
             .as_ref()
             .map_or_else(|| "none".to_owned(), |g| safe_line(&g.verdict, 40));
+        let (action, target) = effective_action_and_target(d);
         let _ = writeln!(
             out,
-            "[{}/{}] {}  {}  {}  {}  note={}  origin={}:{}  anchor={}  grounding={}",
+            "[{}/{}] {}  {}  {}  {}  action={}  target={}  note={}  origin={}:{}  anchor={}  grounding={}",
             idx + 1,
             total,
             safe_line(&d.draft_id, 64),
             d.proposal_kind.as_str(),
             d.trust_tier.as_str(),
             d.status.as_str(),
+            action,
+            safe_line(target, 64),
             safe_line(&d.note.id, 64),
             safe_line(&d.provenance.origin_type, 40),
             safe_line(&d.provenance.origin_ref, 80),
@@ -246,6 +255,12 @@ fn render_triage_card(draft: &ProposalEnvelope, index: usize, total: usize) -> S
         }
         None => out.push_str("grounding: none\n"),
     }
+    let (action, target) = effective_action_and_target(draft);
+    let _ = write!(out, "action: {action} target={}", safe_line(target, 64));
+    if target != draft.note.id {
+        let _ = write!(out, " (note_id={})", safe_line(&draft.note.id, 64));
+    }
+    out.push('\n');
     let _ = writeln!(
         out,
         "note: {} ({}) source={} pin={}",
@@ -281,7 +296,7 @@ struct TriageState {
     index: usize,
     approved: usize,
     dismissed: usize,
-    skipped: usize,
+    skipped_ids: BTreeSet<String>,
     show_card: bool,
 }
 
@@ -306,8 +321,9 @@ fn handle_triage_command(
     match cmd {
         "" => state.show_card = false,
         "a" => {
-            let id = &state.drafts[state.index].draft_id;
-            match approve_draft(repo_root, store, extra_dirs, id, today) {
+            let displayed = state.drafts[state.index].clone();
+            let id = displayed.draft_id.as_str();
+            match approve_draft_expected(repo_root, store, extra_dirs, id, today, &displayed) {
                 Ok(outcome) => {
                     log_approved_draft_event(event_log, &outcome);
                     let msg = format!(
@@ -316,6 +332,7 @@ fn handle_triage_command(
                         outcome.action.as_str(),
                         outcome.applied_note_id.as_str()
                     );
+                    state.skipped_ids.remove(&outcome.draft.draft_id);
                     state.drafts[state.index] = outcome.draft;
                     state.approved += 1;
                     write_stdout(&msg)?;
@@ -330,10 +347,12 @@ fn handle_triage_command(
             }
         }
         "d" => {
-            let id = &state.drafts[state.index].draft_id;
-            match dismiss_draft(store.state_dir(), id) {
+            let displayed = state.drafts[state.index].clone();
+            let id = displayed.draft_id.as_str();
+            match dismiss_draft_expected(store.state_dir(), id, &displayed) {
                 Ok(DismissOutcome::Dismissed(updated)) => {
                     let done_id = updated.draft_id.clone();
+                    state.skipped_ids.remove(&done_id);
                     state.drafts[state.index] = updated;
                     state.dismissed += 1;
                     write_stdout(&format!("Dismissed draft {done_id}.\n"))?;
@@ -341,6 +360,7 @@ fn handle_triage_command(
                 }
                 Ok(DismissOutcome::AlreadyDismissed(updated)) => {
                     let done_id = updated.draft_id.clone();
+                    state.skipped_ids.remove(&done_id);
                     state.drafts[state.index] = updated;
                     write_stdout(&format!("Draft {done_id} was already dismissed.\n"))?;
                     state.advance();
@@ -354,8 +374,8 @@ fn handle_triage_command(
             }
         }
         "s" => {
-            let id = &state.drafts[state.index].draft_id;
-            state.skipped += 1;
+            let id = state.drafts[state.index].draft_id.clone();
+            state.skipped_ids.insert(id.clone());
             write_stdout(&format!("Skipped draft {id}.\n"))?;
             state.advance();
         }
@@ -416,7 +436,7 @@ fn run_triage_loop(
         index: 0,
         approved: 0,
         dismissed: 0,
-        skipped: 0,
+        skipped_ids: BTreeSet::new(),
         show_card: true,
     };
 
@@ -455,7 +475,9 @@ fn run_triage_loop(
 
     write_stdout(&format!(
         "Summary: approved={}, dismissed={}, skipped={}\n",
-        state.approved, state.dismissed, state.skipped
+        state.approved,
+        state.dismissed,
+        state.skipped_ids.len()
     ))
 }
 

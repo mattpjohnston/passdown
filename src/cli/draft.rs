@@ -10,6 +10,7 @@ use passdown::draft::{
     ProposalEnvelope, StageOutcome, MAX_DRAFT_BYTES,
 };
 use passdown::note::CalendarDate;
+use passdown::project::{ProjectConfig, ProjectPaths, RepoInfo};
 use passdown::read_bounded;
 use passdown::sanitize::{escape_wrapper_tags, sanitize_single_line_capped, sanitize_text};
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore};
@@ -135,6 +136,56 @@ pub(super) fn take_draft_arg<'a>(
     Ok(val)
 }
 
+pub(super) fn take_draft_path_arg(
+    args: &[String],
+    index: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> CliResult<PathBuf> {
+    let val = take_draft_arg(args, index, inline, flag, false)?;
+    if val.trim().is_empty() {
+        return Err(usage_err(format!("{flag} must not be empty")));
+    }
+    Ok(PathBuf::from(val))
+}
+
+fn redact_diagnostic_preserving_context(msg: &str) -> String {
+    if redact_if_sensitive("path", msg, 300) != "[redacted]" {
+        return sanitize_single_line_capped(msg, 300);
+    }
+    let cleaned: Vec<String> = msg
+        .split_whitespace()
+        .map(|tok| {
+            let trimmed = tok.trim_end_matches([':', ',', ';', ')']);
+            let suffix = tok.get(trimmed.len()..).unwrap_or("");
+            if redact_if_sensitive("path", trimmed, 300) == "[redacted]" {
+                format!("[redacted]{suffix}")
+            } else {
+                tok.to_owned()
+            }
+        })
+        .collect();
+    let joined = cleaned.join(" ");
+    if redact_if_sensitive("error", &joined, 300) == "[redacted]" {
+        "[redacted]".to_owned()
+    } else {
+        sanitize_single_line_capped(&joined, 300)
+    }
+}
+
+pub(super) fn redact_cli_err((code, msg): CliError) -> CliError {
+    (code, redact_diagnostic_preserving_context(&msg))
+}
+
+pub(super) fn resolve_draft_project(
+    repo: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> CliResult<(RepoInfo, ProjectConfig, ProjectPaths)> {
+    let repo_dir = resolve_repo_dir(repo).map_err(redact_cli_err)?;
+    let data_root = resolve_data_root(data_dir).map_err(redact_cli_err)?;
+    require_project(&repo_dir, &data_root).map_err(redact_cli_err)
+}
+
 pub(super) fn parse_draft_date(raw: &str) -> CliResult<CalendarDate> {
     raw.parse().map_err(|_| {
         usage_err(format!(
@@ -165,9 +216,8 @@ fn run_draft_add(args: &[String]) -> CliResult<()> {
         .as_deref()
         .ok_or_else(|| usage_err("missing required --json <path|->"))?;
     let raw_bytes = read_draft_json_input(json_source)?;
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (repo, cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let today = match parsed.today {
         Some(date) => date,
         None => current_utc_date()?,
@@ -225,18 +275,10 @@ fn parse_draft_add_args(args: &[String]) -> CliResult<Parsed<DraftAddArgs>> {
                     Some(take_draft_arg(args, &mut i, inline, "--json", true)?.to_owned());
             }
             "--repo" => {
-                parsed.repo = Some(PathBuf::from(take_draft_arg(
-                    args, &mut i, inline, "--repo", false,
-                )?));
+                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(PathBuf::from(take_draft_arg(
-                    args,
-                    &mut i,
-                    inline,
-                    "--data-dir",
-                    false,
-                )?));
+                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" => {
                 parsed.today = Some(parse_draft_date(take_draft_arg(
@@ -330,9 +372,8 @@ fn run_draft_list(args: &[String]) -> CliResult<()> {
     let Parsed::Value(parsed) = parse_draft_list_args(args)? else {
         return write_stdout(DRAFT_USAGE_LIST);
     };
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (_repo, _cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (_repo, _cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let report = list_drafts(&paths.state_dir, parsed.status_filter).map_err(|e| draft_err(&e))?;
     match parsed.format {
         StatusFormat::Json => write_json_line(&report),
@@ -394,18 +435,10 @@ fn parse_draft_list_args(args: &[String]) -> CliResult<Parsed<DraftListArgs>> {
                 parsed.status_filter = parse_status_filter(raw)?;
             }
             "--repo" => {
-                parsed.repo = Some(PathBuf::from(take_draft_arg(
-                    args, &mut i, inline, "--repo", false,
-                )?));
+                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(PathBuf::from(take_draft_arg(
-                    args,
-                    &mut i,
-                    inline,
-                    "--data-dir",
-                    false,
-                )?));
+                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--format" => {
                 parsed.format = parse_draft_format(
@@ -454,9 +487,8 @@ fn run_draft_show(args: &[String]) -> CliResult<()> {
         .as_deref()
         .ok_or_else(|| usage_err(DRAFT_USAGE_SHOW.trim()))?;
     let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (_repo, _cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (_repo, _cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let draft = load_draft(&paths.state_dir, raw_id).map_err(|e| draft_err(&e))?;
     match parsed.format {
         StatusFormat::Json => write_json_line(&draft),
@@ -513,9 +545,8 @@ fn run_draft_approve(args: &[String]) -> CliResult<()> {
         .as_deref()
         .ok_or_else(|| usage_err(DRAFT_USAGE_APPROVE.trim()))?;
     let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (repo, cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let today = match parsed.today {
         Some(date) => date,
         None => current_utc_date()?,
@@ -558,9 +589,8 @@ fn run_draft_dismiss(args: &[String]) -> CliResult<()> {
         .as_deref()
         .ok_or_else(|| usage_err(DRAFT_USAGE_DISMISS.trim()))?;
     let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (_repo, _cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (_repo, _cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let outcome = dismiss_draft(&paths.state_dir, raw_id).map_err(|e| draft_err(&e))?;
     let (label, draft) = match &outcome {
         DismissOutcome::Dismissed(d) => ("dismissed", d),
@@ -617,18 +647,10 @@ fn parse_draft_id_args(
                 return Ok(Parsed::Help);
             }
             "--repo" => {
-                parsed.repo = Some(PathBuf::from(take_draft_arg(
-                    args, &mut i, inline, "--repo", false,
-                )?));
+                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(PathBuf::from(take_draft_arg(
-                    args,
-                    &mut i,
-                    inline,
-                    "--data-dir",
-                    false,
-                )?));
+                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" if allow_today => {
                 parsed.today = Some(parse_draft_date(take_draft_arg(

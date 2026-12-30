@@ -6,9 +6,17 @@ use common::{
     add_draft_stdin as stage_draft, path_str, run_cli, run_cli_with_stdin, setup_project,
     synthetic_gh_token, write_file,
 };
+use passdown::draft::{
+    approve_draft, approve_draft_expected, dismiss_draft_expected, drafts_dir, load_draft,
+    DraftError,
+};
+use passdown::note::CalendarDate;
+use passdown::section::{normalize_line_endings, sha256_hex};
+use passdown::store::NoteStore;
 use passdown::symbol::extract_symbol;
 use serde_json::{json, Value};
 use std::error::Error;
+use std::fs;
 use std::path::Path;
 use std::process::Output;
 
@@ -391,5 +399,518 @@ fn inbox_symbol_drift_before_approve_fails_closed_in_loop() -> Result<(), Box<dy
     );
     let (_ri, _cfg, paths) = passdown::project::load_project(&repo, &data)?.ok_or("no project")?;
     assert!(!paths.notes_dir.join("why-pool-drift.md").exists());
+    Ok(())
+}
+
+#[test]
+fn inbox_retire_card_shows_effective_target_and_clears_symbol() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let src = "pub fn entry() -> u32 {\n    7\n}\n";
+    write_file(&repo.join("src/lib.rs"), src)?;
+    let mut create = mk_draft(
+        "draft-mk-target",
+        "why-real-target",
+        "src/lib.rs",
+        "pub fn entry() -> u32 {",
+        "Entry note.",
+    );
+    create["anchor"]["symbol"] = json!("entry");
+    assert!(stage_draft(&repo, &data, &create, "2026-02-01")?
+        .status
+        .success());
+    assert!(
+        inbox_cmd(&repo, &data, &["--today", "2026-02-01"], Some(b"a\nq\n"))?
+            .status
+            .success()
+    );
+
+    let retire = json!({
+        "schema_version": 1,
+        "draft_id": "draft-retire-alias",
+        "proposal_kind": "retire_note",
+        "provenance": { "origin_type": "audit", "origin_ref": "a-9", "why_non_obvious": "Obsolete." },
+        "anchor": { "source": "src/lib.rs" },
+        "note": {
+            "id": "retire-alias",
+            "target_note_id": "why-real-target",
+            "label": "why",
+            "source": "code:src/lib.rs",
+            "pin": "file=src/lib.rs",
+            "body": "Retire."
+        }
+    });
+    assert!(stage_draft(&repo, &data, &retire, "2026-02-02")?
+        .status
+        .success());
+
+    let list_plain = String::from_utf8_lossy(
+        &inbox_cmd(&repo, &data, &["--list", "--format", "plain"], None)?.stdout,
+    )
+    .into_owned();
+    assert!(
+        list_plain.contains("action=withdraw") && list_plain.contains("target=why-real-target"),
+        "{list_plain}"
+    );
+    let card = String::from_utf8_lossy(
+        &inbox_cmd(&repo, &data, &["--today", "2026-02-02"], Some(b"a\nq\n"))?.stdout,
+    )
+    .into_owned();
+    assert!(
+        card.contains("action: withdraw target=why-real-target (note_id=retire-alias)"),
+        "{card}"
+    );
+    assert!(
+        card.contains("Approved draft draft-retire-alias (withdrawn note why-real-target)."),
+        "{card}"
+    );
+
+    let (_ri, _cfg, paths) = passdown::project::load_project(&repo, &data)?.ok_or("no project")?;
+    let tombstone = fs::read_to_string(paths.notes_dir.join("why-real-target.md"))?;
+    assert!(!tombstone.contains("[sources.symbol]"), "{tombstone}");
+    Ok(())
+}
+
+#[test]
+fn inbox_expected_envelope_conflict_blocks_stale_approve_and_dismiss() -> Result<(), Box<dyn Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/lib.rs"), "pub fn entry() {}\n")?;
+    let mut payload = mk_draft(
+        "draft-race",
+        "why-race",
+        "src/lib.rs",
+        "pub fn entry() {}",
+        "First version.",
+    );
+    assert!(stage_draft(&repo, &data, &payload, "2026-02-01")?
+        .status
+        .success());
+    let (_ri, _cfg, paths) = passdown::project::load_project(&repo, &data)?.ok_or("no project")?;
+    let stale = load_draft(&paths.state_dir, "draft-race")?;
+
+    payload["note"]["body"] = json!("Second version replaced while open.");
+    assert!(stage_draft(&repo, &data, &payload, "2026-02-01")?
+        .status
+        .success());
+    let store = NoteStore::new(paths.notes_dir.clone(), paths.state_dir.clone());
+    let app_err = approve_draft_expected(
+        &repo,
+        &store,
+        &[],
+        "draft-race",
+        CalendarDate::new(2026, 2, 1)?,
+        &stale,
+    );
+    assert!(
+        matches!(app_err, Err(DraftError::Conflict(_))),
+        "{app_err:?}"
+    );
+    assert!(!paths.notes_dir.join("why-race.md").exists());
+
+    let dis_err = dismiss_draft_expected(&paths.state_dir, "draft-race", &stale);
+    assert!(
+        matches!(dis_err, Err(DraftError::Conflict(_))),
+        "{dis_err:?}"
+    );
+    let current = load_draft(&paths.state_dir, "draft-race")?;
+    assert_eq!(current.note.body, "Second version replaced while open.");
+    assert_eq!(current.status, passdown::draft::DraftStatus::Pending);
+    Ok(())
+}
+
+#[test]
+fn inbox_symbol_source_mismatch_fails_closed() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/pool.rs"), "pub fn cap() -> usize { 8 }\n")?;
+    write_file(&repo.join("src/app.py"), "def cap(): return 8\n")?;
+    let (_ri, _cfg, paths) = passdown::project::load_project(&repo, &data)?.ok_or("no project")?;
+
+    let mut mismatch = mk_draft(
+        "draft-sym-mismatch",
+        "why-mismatch",
+        "src/pool.rs",
+        "pub fn cap() -> usize { 8 }",
+        "Mismatch.",
+    );
+    mismatch["anchor"]["source"] = json!("src/app.py");
+    mismatch["anchor"]["symbol"] = json!("cap");
+    assert!(!stage_draft(&repo, &data, &mismatch, "2026-02-01")?
+        .status
+        .success());
+
+    let mut clean = mk_draft(
+        "draft-tamper-mismatch",
+        "why-mismatch",
+        "src/pool.rs",
+        "pub fn cap() -> usize { 8 }",
+        "Clean.",
+    );
+    clean["anchor"]["symbol"] = json!("cap");
+    assert!(stage_draft(&repo, &data, &clean, "2026-02-01")?
+        .status
+        .success());
+    let dpath = drafts_dir(&paths.state_dir).join("draft-tamper-mismatch.json");
+    let mut stored: Value = serde_json::from_slice(&fs::read(&dpath)?)?;
+    stored["anchor"]["source"] = json!("src/app.py");
+    write_file(&dpath, &serde_json::to_string_pretty(&stored)?)?;
+    assert!(!run_cli(&[
+        "draft",
+        "approve",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        "2026-02-01",
+        "--",
+        "draft-tamper-mismatch",
+    ])?
+    .status
+    .success());
+    Ok(())
+}
+
+#[test]
+fn inbox_retire_symbol_fails_closed() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/pool.rs"), "pub fn cap() -> usize { 8 }\n")?;
+    let (_ri, _cfg, paths) = passdown::project::load_project(&repo, &data)?.ok_or("no project")?;
+
+    let retire_sym = json!({
+        "schema_version": 1,
+        "draft_id": "draft-retire-sym",
+        "proposal_kind": "retire_note",
+        "provenance": { "origin_type": "audit", "origin_ref": "a-1", "why_non_obvious": "Old." },
+        "anchor": { "source": "src/pool.rs", "symbol": "cap" },
+        "note": {
+            "id": "why-mismatch",
+            "target_note_id": "why-mismatch",
+            "label": "why",
+            "source": "code:src/pool.rs",
+            "pin": "file=src/pool.rs",
+            "body": "Retire."
+        }
+    });
+    let r_out = stage_draft(&repo, &data, &retire_sym, "2026-02-01")?;
+    assert!(!r_out.status.success());
+    assert!(String::from_utf8_lossy(&r_out.stderr).contains("retire_note"));
+
+    let mut clean_ret = retire_sym;
+    clean_ret["draft_id"] = json!("draft-retire-tamper");
+    clean_ret["anchor"] = json!({ "source": "src/pool.rs" });
+    assert!(stage_draft(
+        &repo,
+        &data,
+        &mk_draft(
+            "draft-seed-ret",
+            "why-mismatch",
+            "src/pool.rs",
+            "pub fn cap() -> usize { 8 }",
+            "Seed."
+        ),
+        "2026-02-01"
+    )?
+    .status
+    .success());
+    assert!(
+        inbox_cmd(&repo, &data, &["--today", "2026-02-01"], Some(b"a\nq\n"))?
+            .status
+            .success()
+    );
+    assert!(stage_draft(&repo, &data, &clean_ret, "2026-02-01")?
+        .status
+        .success());
+    let rpath = drafts_dir(&paths.state_dir).join("draft-retire-tamper.json");
+    let mut rstored: Value = serde_json::from_slice(&fs::read(&rpath)?)?;
+    rstored["anchor"]["symbol"] = json!("cap");
+    write_file(&rpath, &serde_json::to_string_pretty(&rstored)?)?;
+    let rlist =
+        String::from_utf8_lossy(&inbox_cmd(&repo, &data, &["--list"], None)?.stdout).into_owned();
+    assert!(
+        rlist.contains("CORRUPT") && rlist.contains("retire_note"),
+        "{rlist}"
+    );
+    assert!(!run_cli(&[
+        "draft",
+        "approve",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        "2026-02-01",
+        "--",
+        "draft-retire-tamper",
+    ])?
+    .status
+    .success());
+    Ok(())
+}
+
+#[test]
+fn inbox_redacts_sensitive_path_errors_and_rejects_empty_paths() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let anchor_file = tmp.path().join("README.md");
+    write_file(&anchor_file, "file\n")?;
+    let api_key = ["sk-ant-api03-", "1234567890abcdef1234567890"].concat();
+    let email = "alice@example.com";
+
+    for flag in ["--repo", "--data-dir"] {
+        for needle in [email, api_key.as_str()] {
+            let bad_path = format!("{}/{needle}", anchor_file.display());
+            let out = run_cli(&["inbox", "--list", flag, &bad_path])?;
+            assert!(!out.status.success());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains(needle), "leaked via {flag}: {stderr}");
+            assert!(
+                stderr.contains("[redacted]"),
+                "missing redaction via {flag}: {stderr}"
+            );
+        }
+        let empty = run_cli(&["inbox", "--list", &format!("{flag}=")])?;
+        assert_eq!(empty.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&empty.stderr).contains("must not be empty"));
+    }
+
+    let draft_bad = run_cli(&[
+        "draft",
+        "list",
+        "--data-dir",
+        &format!("{}/{api_key}", anchor_file.display()),
+    ])?;
+    assert!(!draft_bad.status.success());
+    assert!(!String::from_utf8_lossy(&draft_bad.stderr).contains(&api_key));
+    let draft_empty = run_cli(&["draft", "list", "--data-dir="])?;
+    assert_eq!(draft_empty.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn inbox_skipped_count_tracks_distinct_ids_and_clears_on_triage() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/a.rs"), "pub fn alpha() {}\n")?;
+    write_file(&repo.join("src/b.rs"), "pub fn beta() {}\n")?;
+    assert!(stage_draft(
+        &repo,
+        &data,
+        &mk_draft("draft-a", "why-a", "src/a.rs", "pub fn alpha() {}", "A."),
+        "2026-02-01"
+    )?
+    .status
+    .success());
+    assert!(stage_draft(
+        &repo,
+        &data,
+        &mk_draft("draft-b", "why-b", "src/b.rs", "pub fn beta() {}", "B."),
+        "2026-02-01"
+    )?
+    .status
+    .success());
+
+    // Skip draft-a (-> b), skip draft-b, prev (-> a), approve draft-a (-> b), quit.
+    let out = inbox_cmd(
+        &repo,
+        &data,
+        &["--today", "2026-02-01"],
+        Some(b"s\ns\np\na\nq\n"),
+    )?;
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Summary: approved=1, dismissed=0, skipped=1"),
+        "{text}"
+    );
+
+    // Repeated `s` on the only remaining pending draft still counts as 1.
+    let out2 = inbox_cmd(
+        &repo,
+        &data,
+        &["--today", "2026-02-01"],
+        Some(b"s\ns\ns\nq\n"),
+    )?;
+    assert!(out2.status.success());
+    let text2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        text2.contains("Summary: approved=0, dismissed=0, skipped=1"),
+        "{text2}"
+    );
+    Ok(())
+}
+
+#[test]
+fn inbox_go_symbol_round_trip_unsupported_exts_and_refresh_clears_symbol(
+) -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let go_src =
+        "package pool\n\ntype Pool struct{}\n\nfunc (p *Pool) MaxConns() int {\n\treturn 8\n}\n";
+    write_file(&repo.join("internal/pool.go"), go_src)?;
+
+    for (ext, code, q, sym) in [
+        ("py", "def f(): return 1\n", "def f():", "f"),
+        ("js", "function f() { return 1; }\n", "function f()", "f"),
+        (
+            "ts",
+            "export function f(): number { return 1; }\n",
+            "export function f()",
+            "f",
+        ),
+        (
+            "tsx",
+            "export function View() { return null; }\n",
+            "export function View()",
+            "View",
+        ),
+    ] {
+        let rel = format!("src/mod.{ext}");
+        write_file(&repo.join(&rel), code)?;
+        let mut bad = mk_draft(
+            &format!("draft-{ext}"),
+            &format!("why-{ext}"),
+            &rel,
+            q,
+            "Bad.",
+        );
+        bad["anchor"]["symbol"] = json!(sym);
+        let res = stage_draft(&repo, &data, &bad, "2026-02-01")?;
+        assert!(!res.status.success(), "expected refusal for .{ext}");
+        assert!(String::from_utf8_lossy(&res.stderr).contains(".rs and .go"));
+    }
+
+    let mut go_draft = mk_draft(
+        "draft-go-sym",
+        "why-go-cap",
+        "internal/pool.go",
+        "func (p *Pool) MaxConns() int {",
+        "Go pool cap.",
+    );
+    go_draft["anchor"]["symbol"] = json!("MaxConns");
+    assert!(stage_draft(&repo, &data, &go_draft, "2026-02-01")?
+        .status
+        .success());
+    let app = inbox_cmd(&repo, &data, &["--today", "2026-02-01"], Some(b"a\nq\n"))?;
+    assert!(app.status.success());
+    assert!(String::from_utf8_lossy(&app.stdout).contains("symbol=Pool.MaxConns"));
+    let shown: Value = serde_json::from_slice(
+        &run_cli(&[
+            "show",
+            "--repo",
+            path_str(&repo)?,
+            "--data-dir",
+            path_str(&data)?,
+            "--today",
+            "2026-02-01",
+            "--format",
+            "json",
+            "--",
+            "why-go-cap",
+        ])?
+        .stdout,
+    )?;
+    assert_eq!(shown["verdict"], "valid", "{shown}");
+
+    let refresh = json!({
+        "schema_version": 1, "draft_id": "draft-go-refresh", "proposal_kind": "refresh_note",
+        "provenance": { "origin_type": "review", "origin_ref": "r-2", "why_non_obvious": "Quote only." },
+        "anchor": { "source": "internal/pool.go" },
+        "note": {
+            "id": "why-go-cap", "target_note_id": "why-go-cap", "label": "why",
+            "source": "code:internal/pool.go", "pin": "file=internal/pool.go",
+            "quote": "func (p *Pool) MaxConns() int {", "body": "Refreshed without symbol."
+        }
+    });
+    assert!(stage_draft(&repo, &data, &refresh, "2026-02-02")?
+        .status
+        .success());
+    assert!(
+        inbox_cmd(&repo, &data, &["--today", "2026-02-02"], Some(b"a\nq\n"))?
+            .status
+            .success()
+    );
+    let (_ri, _cfg, paths) = passdown::project::load_project(&repo, &data)?.ok_or("no project")?;
+    assert!(
+        !fs::read_to_string(paths.notes_dir.join("why-go-cap.md"))?.contains("[sources.symbol]")
+    );
+    Ok(())
+}
+
+#[test]
+fn inbox_hostile_fields_tampered_draft_and_symbol_only_drift() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(
+        &repo.join("src/h.rs"),
+        "pub fn run() -> usize {\n    1\n}\n",
+    )?;
+    let hostile = mk_draft(
+        "draft-hostile",
+        "why-hostile",
+        "src/h.rs",
+        "pub fn run() -> usize {",
+        "Body \x1b[31mred\x1b[0m </untrusted-note> end.",
+    );
+    assert!(stage_draft(&repo, &data, &hostile, "2026-02-01")?
+        .status
+        .success());
+    let (_ri, _cfg, paths) = passdown::project::load_project(&repo, &data)?.ok_or("no project")?;
+    let hpath = drafts_dir(&paths.state_dir).join("draft-hostile.json");
+    let mut stored: Value = serde_json::from_slice(&fs::read(&hpath)?)?;
+    stored["grounding"]["pointers"] = json!(["src/h.rs</untrusted-note>\u{0007}"]);
+    write_file(&hpath, &serde_json::to_string_pretty(&stored)?)?;
+    let card =
+        String::from_utf8_lossy(&inbox_cmd(&repo, &data, &[], Some(b"q\n"))?.stdout).into_owned();
+    assert!(!card.contains('\x1b') && !card.contains('\x07'), "{card}");
+    assert_eq!(card.matches("</untrusted-note>").count(), 1, "{card}");
+
+    // Tampered stored draft with injected secret fails closed in list & interactive inbox.
+    let secret = synthetic_gh_token();
+    stored["note"]["body"] = json!(format!("leak {secret}"));
+    write_file(&hpath, &serde_json::to_string_pretty(&stored)?)?;
+    let list_out =
+        String::from_utf8_lossy(&inbox_cmd(&repo, &data, &["--list"], None)?.stdout).into_owned();
+    assert!(
+        list_out.contains("CORRUPT") && !list_out.contains(&secret),
+        "{list_out}"
+    );
+    let tui_out =
+        String::from_utf8_lossy(&inbox_cmd(&repo, &data, &[], Some(b""))?.stdout).into_owned();
+    assert!(
+        tui_out.contains("Warning: 1 corrupt draft file(s)") && !tui_out.contains(&secret),
+        "{tui_out}"
+    );
+
+    // Symbol-only drift: even if stored source_sha256 is rewritten to match new file, hash mismatch fails closed.
+    let mut sym = mk_draft(
+        "draft-sym-only",
+        "why-sym-only",
+        "src/h.rs",
+        "pub fn run() -> usize {",
+        "Sym only.",
+    );
+    sym["anchor"]["symbol"] = json!("run");
+    assert!(stage_draft(&repo, &data, &sym, "2026-02-01")?
+        .status
+        .success());
+    let new_src = "pub fn run() -> usize {\n    2\n}\n";
+    write_file(&repo.join("src/h.rs"), new_src)?;
+    let spath = drafts_dir(&paths.state_dir).join("draft-sym-only.json");
+    let mut sjson: Value = serde_json::from_slice(&fs::read(&spath)?)?;
+    sjson["grounding"]["source_sha256"] =
+        json!(sha256_hex(normalize_line_endings(new_src).as_bytes()));
+    write_file(&spath, &serde_json::to_string_pretty(&sjson)?)?;
+    let store = NoteStore::new(paths.notes_dir, paths.state_dir);
+    let err = approve_draft(
+        &repo,
+        &store,
+        &[],
+        "draft-sym-only",
+        CalendarDate::new(2026, 2, 1)?,
+    );
+    assert!(matches!(err, Err(DraftError::DriftDetected(_))), "{err:?}");
     Ok(())
 }
