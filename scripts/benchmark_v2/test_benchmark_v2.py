@@ -663,6 +663,10 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                 "stub_codex_invalid_json.py",
                 "print('not json')\nprint('[1, 2]')\n",
             )
+            codex_invalid_json_fail = make_stub(
+                "stub_codex_invalid_json_fail.py",
+                "import sys\nprint('not json')\nprint('[1, 2]')\nprint('REAL_CODEX_STDERR', file=sys.stderr)\nsys.exit(3)\n",
+            )
 
             with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}):
                 codex_rec = runner.run_single(
@@ -795,8 +799,21 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     model=None,
                     timeout_s=10,
                 )
+                codex_invalid_fail_rec = runner.run_single(
+                    task,
+                    "raw",
+                    agent="codex",
+                    trial=1,
+                    agent_bin=codex_invalid_json_fail,
+                    passdown_bin="/bin/false",
+                    model=None,
+                    timeout_s=10,
+                )
             self.assertTrue(codex_invalid_rec["is_error"])
             self.assertEqual(codex_invalid_rec["error"], "invalid codex json output")
+            self.assertTrue(codex_invalid_fail_rec["is_error"])
+            self.assertIn("REAL_CODEX_STDERR", codex_invalid_fail_rec["error"])
+            self.assertNotIn("invalid codex json output", codex_invalid_fail_rec["error"])
 
     def test_dry_run_pilot_and_sanitize_home_paths(self) -> None:
         buf = io.StringIO()
