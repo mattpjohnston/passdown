@@ -184,14 +184,12 @@ fn seed_cache_note(repo: &Path, data: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn create_private_dir(path: &Path) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::DirBuilderExt;
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    builder.mode(0o700);
     builder.create(path)?;
     Ok(())
 }
@@ -253,6 +251,7 @@ fn draft_new_note_stays_isolated_with_private_modes() -> Result<(), Box<dyn Erro
 
     let (_ri, _cfg, paths) = load_project(&repo, &data)?.ok_or("missing project")?;
     let ddir = drafts_dir(&paths.state_dir);
+    assert!(ddir.is_dir());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
