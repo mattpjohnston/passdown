@@ -25,30 +25,37 @@ Passdown is a standalone, offline Rust CLI that passes what one coding agent lea
 
 ## Checks and tooling
 
-Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib only, for `scripts/check-arch`, `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, and `packaging/homebrew/render-tap.py`).
+Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib only, for `scripts/check-arch`, `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, and `packaging/homebrew/render-tap.py`).
 
-Run the full repository check suite (same command as CI):
+### Verification tiers
 
-```bash
-./scripts/check
-```
-
-Or run it via the project check runner (use `--probe` to run in a fresh temp directory with `TZ=America/Los_Angeles`):
-
-```bash
-./scripts/project-check --plan
-./scripts/project-check --run
-PASSDOWN_REQUIRE_NETNS=1 ./scripts/project-check --run --probe
-```
-
-`./scripts/check` runs:
-1. `bash -n` syntax checks on shell scripts (`scripts/check`, `scripts/check_no_network.sh`, `packaging/install.sh`, `scripts/check-arch`, `scripts/test-check-arch`)
-2. `cargo fmt --check`
-3. `cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings`
-4. `cargo deny check`
-5. `cargo test --locked --workspace`
-6. `scripts/check_no_network.sh` (static, AST Clippy, and runtime netns isolation check)
-7. `scripts/check-arch` and `scripts/test-check-arch` (architecture and duplicate-code gates)
-8. `python3 -m py_compile` and `unittest` for `scripts/check_pr_blast_radius.py` (with `scripts/test_check_pr_blast_radius.py`), `scripts/hook-probes/`, and `packaging/homebrew/render-tap.py` (with `packaging/homebrew/test_render_tap.py`)
+- **Focused (single target/test while iterating):**
+  ```bash
+  cargo test --locked --test note_truth_check <test_filter>
+  python3 -m unittest scripts/test_check_pr_blast_radius.py
+  ```
+- **Fast local loop (deterministic core subset; not a merge gate):**
+  ```bash
+  ./scripts/test-fast
+  ./scripts/project-check --run --fast
+  ```
+  Runs shell syntax checks, `cargo fmt --check`, static zero-network scan (`scripts/check_no_network.sh --static-only src`), library/binary unit tests, and fast core boundary suites (`hook_boundary`, `note_truth_check`, `project_and_secrets`, `hooks_engine`, `stage4_guards`).
+- **Full merge gate (exact CI check suite):**
+  ```bash
+  ./scripts/check
+  ./scripts/project-check --plan
+  ./scripts/project-check --run
+  PASSDOWN_REQUIRE_NETNS=1 ./scripts/project-check --run --probe
+  ```
+  `./scripts/check` runs:
+  1. `bash -n` single-operand syntax checks on `scripts/check`, `scripts/test-fast`, `scripts/project-check`, `scripts/check_no_network.sh`, `packaging/install.sh`, `scripts/check-arch`, and `scripts/test-check-arch`
+  2. `cargo fmt --check`
+  3. `cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings`
+  4. `cargo deny check`
+  5. `cargo test --locked --workspace`
+  6. `scripts/check_no_network.sh` (static scan, AST Clippy `disallowed-types`/`disallowed-methods`, and runtime netns `self-test`)
+  7. `scripts/check-arch` and `scripts/test-check-arch` (architecture and duplicate-code gates)
+  8. `python3 -m py_compile` and `unittest` for `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, and `packaging/homebrew/render-tap.py`
+- **Real-app CLI QA:** Follow `.agents/skills/verify-passdown/SKILL.md` to run an isolated local CLI round-trip (init, keep/show/search/open, secret block, source drift, fail-open hook vs fail-closed inspect-hook, reverify/wrong/replace-wrong/withdraw recovery, cleanup) in a throwaway temp workspace without installing hooks on the host.
 
 Note: `Cargo.toml` keeps `publish = false` until a crates.io release is explicitly approved.
