@@ -134,6 +134,12 @@ pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoDirectiveMode {
+    Current,
+    LegacyV020,
+}
+
 /// Normalize a symbol body for semantics-preserving, formatting-tolerant hashing.
 ///
 /// Never strips commas in any language:
@@ -151,12 +157,6 @@ pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
 ///   blank/comment-only lines, trims leading/trailing horizontal whitespace per
 ///   line, collapses internal horizontal whitespace, and preserves `\n` line
 ///   boundaries.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GoDirectiveMode {
-    Current,
-    LegacyV020,
-}
-
 #[must_use]
 pub fn normalize_symbol_body(lang: SymbolLang, raw: &str) -> String {
     let normalized = normalize_line_endings(raw);

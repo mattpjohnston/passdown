@@ -701,7 +701,7 @@ fn check_symbol_anchor(
         && extract_symbol_exact_legacy_go_v020(&source.location, normalized, &sym_ref.name)
             .is_ok_and(|legacy| {
                 legacy.sha256 == sym_ref.sha256
-                    || legacy.normalized_sha256 == sym_ref.normalized_sha256
+                    && legacy.normalized_sha256 == sym_ref.normalized_sha256
             });
     if !hash_matches && !legacy_v020_matches {
         return SourceState::Changed {
