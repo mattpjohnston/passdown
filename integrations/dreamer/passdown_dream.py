@@ -48,7 +48,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.DOTALL),
         "[redacted-pem-block]",
     ),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[redacted-pem-header]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*", re.DOTALL), "[redacted-pem-block]"),
     (re.compile(r"-----BEGIN [A-Z0-9 ]+-----"), "[redacted-pem]"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b"), "[redacted-token]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b"), "[redacted-token]"),
@@ -60,6 +60,12 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r'(?i)"[^"\n]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[^"\n]*"\s*:\s*"(?:\\.|[^"\\])*"'
+        ),
+        '"<redacted-key>": "[redacted]"',
+    ),
+    (
+        re.compile(
+            r'(?i)"[^"\n]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[^"\n]*"\s*:\s*"[^\r\n"]*'
         ),
         '"<redacted-key>": "[redacted]"',
     ),
@@ -237,9 +243,9 @@ def read_bounded_utf8(path: Path, max_bytes: int, label: str) -> str:
 
 
 def build_excerpt(repo_root: Path, rel_path: str, symbol_hint: str | None = None) -> dict[str, Any]:
-    """Return a bounded, redacted live excerpt for a repo-relative file."""
+    """Return a bounded, redacted live excerpt (redacted before slicing/truncation)."""
     target = safe_repo_rel_path(repo_root, rel_path)
-    text = read_bounded_utf8(target, MAX_SOURCE_READ_BYTES, "repository source")
+    text = redact_untrusted_text(read_bounded_utf8(target, MAX_SOURCE_READ_BYTES, "repository source"))
     lines = text.splitlines()
     start_idx = 0
     if symbol_hint and rel_path.lower().endswith(_SYMBOL_EXTS):
@@ -257,7 +263,7 @@ def build_excerpt(repo_root: Path, rel_path: str, symbol_hint: str | None = None
         "start_line": start_idx + 1,
         "end_line": end_idx,
         "symbol_hint": redact_untrusted_text(symbol_hint) if symbol_hint else None,
-        "text": redact_untrusted_text(snippet),
+        "text": snippet,
     }
 
 
@@ -583,7 +589,19 @@ def gather_heal_context(args: argparse.Namespace) -> tuple[dict[str, Any], dict[
                 "sources": sources_ctx,
             }
         )
-        items.append(item)
+        candidate_items = [*items, item]
+        if (
+            len(
+                build_prompt(
+                    "heal",
+                    {"stale_notes": candidate_items, "omitted_stale_notes": omitted_count},
+                ).encode("utf-8")
+            )
+            <= MAX_PROMPT_BYTES
+        ):
+            items.append(item)
+        else:
+            omitted_count += 1
 
     while items:
         candidate = {"stale_notes": items, "omitted_stale_notes": omitted_count}
@@ -627,8 +645,9 @@ def _runner_env(provider: str) -> dict[str, str]:
         env.pop("CODEX_API_KEY", None)
     else:
         env.pop("ANTHROPIC_API_KEY", None)
-        if not env.get("CODEX_API_KEY") and env.get("OPENAI_API_KEY"):
-            env["CODEX_API_KEY"] = env["OPENAI_API_KEY"]
+        openai_key = env.pop("OPENAI_API_KEY", None)
+        if not env.get("CODEX_API_KEY") and openai_key:
+            env["CODEX_API_KEY"] = openai_key
     return env
 
 

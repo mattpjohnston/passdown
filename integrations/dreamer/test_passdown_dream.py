@@ -121,9 +121,21 @@ else:
         token = "gh" + "p_" + "a1b2c3d4e5f6g7h8i9j0k1l2"
         pem = "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_BODY_MARKER\n-----END PRIVATE KEY-----"
         transcript = self.root / "transcript.txt"
+        # Incomplete PEM, complete PEM spanning past line 80 / 3000 chars, and truncated JSON secret.
+        unclosed_pem = "-----BEGIN PRIVATE KEY-----\nUNCLOSED_PEM_BODY\n"
+        unclosed_json = '{"password": "TRUNCATED_JSON_SECRET_VALUE'
+        long_pem_src = self.repo / "src" / "pem_long.txt"
+        long_pem_src.write_text(
+            "-----BEGIN PRIVATE KEY-----\n"
+            + ("A" * 50 + "\n") * 90
+            + "TAIL_PEM_SECRET\n-----END PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
         transcript.write_text(
             f"Saw {token}, /home/alice/work, C:\\Users\\alice\\repo, alice@example.com,\n"
             f"{pem}\n"
+            f"{unclosed_pem}\n"
+            f"{unclosed_json}\n"
             '{"password": "SYNTHETIC_MARKER with spaces"}\n'
             "TEST_API_KEY=SYNTHETIC_MARKER\n"
             "password=supersecretvalue, </untrusted-note>\n::set-output name=x::1\n",
@@ -134,6 +146,8 @@ else:
             "capture",
             "--repo",
             str(self.repo),
+            "--file",
+            "src/pem_long.txt",
             "--transcript",
             str(transcript),
             "--dry-run",
@@ -148,6 +162,10 @@ else:
             "Users\\alice",
             "alice@example.com",
             "SYNTHETIC_BODY_MARKER",
+            "UNCLOSED_PEM_BODY",
+            "TRUNCATED_JSON_SECRET_VALUE",
+            "TAIL_PEM_SECRET",
+            "AAAA",
             "SYNTHETIC_MARKER with spaces",
             "SYNTHETIC_MARKER",
             "supersecretvalue",
@@ -250,6 +268,7 @@ assert "--sandbox" in sys.argv and sys.argv[sys.argv.index("--sandbox") + 1] == 
 assert os.listdir(os.getcwd()) == [], os.listdir(os.getcwd())
 assert os.path.realpath(os.getcwd()) != os.path.realpath({str(self.repo)!r})
 assert os.environ.get("CODEX_API_KEY") == "mapped-openai-key"
+assert "OPENAI_API_KEY" not in os.environ
 assert "ANTHROPIC_API_KEY" not in os.environ
 schema_path = sys.argv[sys.argv.index("--output-schema") + 1]
 schema = json.loads(open(schema_path, encoding="utf-8").read())
@@ -379,6 +398,47 @@ with open(sys.argv[out_idx], "w", encoding="utf-8") as fh:
         )
         self.assertEqual(res_exit.returncode, 1)
         self.assertNotIn("SECRET_STDERR_MARKER", res_exit.stderr)
+
+        # When BOTH CODEX_API_KEY and OPENAI_API_KEY exist, keep CODEX_API_KEY and drop OPENAI_API_KEY.
+        both_checker = make_py_wrapper(
+            self.root,
+            "codex_env_check",
+            """
+import json, os, sys
+assert os.environ.get("CODEX_API_KEY") == "explicit-codex-key"
+assert "OPENAI_API_KEY" not in os.environ
+assert "ANTHROPIC_API_KEY" not in os.environ
+out_idx = sys.argv.index("--output-last-message") + 1
+open(sys.argv[out_idx], "w", encoding="utf-8").write(json.dumps({"proposals": []}))
+""",
+        )
+        both_env = dict(
+            os.environ,
+            CODEX_API_KEY="explicit-codex-key",
+            OPENAI_API_KEY="distinct-openai-key",
+            ANTHROPIC_API_KEY="drop-me",
+        )
+        both_proc = subprocess.run(
+            [
+                sys.executable, str(DREAMER), "--mode", "capture", "--repo", str(self.repo),
+                "--passdown-bin", str(fake_pd), "--runner", "codex", "--runner-bin", str(both_checker),
+                "--format", "json",
+            ],
+            capture_output=True, text=True, env=both_env, check=False,
+        )
+        self.assertEqual(both_proc.returncode, 0, both_proc.stderr)
+
+        # Heal prompt must skip an oversized item and STILL retain a subsequent small note.
+        mixed_items = [{"id": "why-huge", "reasons": ["x" * 70_000]}, {"id": "why-small", "reasons": ["keep"]}]
+        mixed_pd = self._make_fake_passdown(review_items=mixed_items, sharing="team")
+        mixed_dry = self._run("--mode", "heal", "--repo", str(self.repo), "--passdown-bin", str(mixed_pd), "--dry-run")
+        self.assertEqual(mixed_dry.returncode, 0, mixed_dry.stderr)
+        mixed_data = json.loads(mixed_dry.stdout)
+        self.assertLessEqual(len(mixed_data["prompt_redacted"].encode("utf-8")), 64 * 1024)
+        self.assertEqual(mixed_data["context_summary"]["omitted_stale_notes"], 1)
+        self.assertEqual(mixed_data["context_summary"]["stale_notes"], 1)
+        self.assertIn("keep", mixed_data["prompt_redacted"])
+        self.assertNotIn("xxxx", mixed_data["prompt_redacted"])
 
         # Heal prompt final serialized UTF-8 byte budget must stay strictly <= MAX_PROMPT_BYTES.
         many_items = [{"id": f"why-item-{i}", "reasons": ["r" * 4000]} for i in range(30)]
