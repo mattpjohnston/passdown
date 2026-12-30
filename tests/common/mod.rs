@@ -136,6 +136,32 @@ pub(crate) fn setup_project(
     Ok((repo, data))
 }
 
+pub(crate) fn add_draft_stdin(
+    repo: &Path,
+    data: &Path,
+    payload: &Value,
+    today: &str,
+) -> Result<Output, Box<dyn Error>> {
+    let raw = serde_json::to_vec(payload)?;
+    run_cli_with_stdin(
+        &[
+            "draft",
+            "add",
+            "--json",
+            "-",
+            "--repo",
+            path_str(repo)?,
+            "--data-dir",
+            path_str(data)?,
+            "--today",
+            today,
+            "--format",
+            "json",
+        ],
+        &raw,
+    )
+}
+
 pub(crate) fn synthetic_gh_token() -> String {
     let prefix = ["gh", "p", "_"].concat();
     let tail = ["a1b2c3", "d4e5f6", "g7h8i9", "j0k1l2"].concat();

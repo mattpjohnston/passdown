@@ -3,7 +3,8 @@
 mod common;
 
 use common::{
-    path_str, run_cli, run_cli_with_stdin, setup_project, synthetic_gh_token, write_file,
+    add_draft_stdin, path_str, run_cli, run_cli_with_stdin, setup_project, synthetic_gh_token,
+    write_file,
 };
 use passdown::draft::{compute_draft_id, drafts_dir, DraftNoteSpec, ProposalKind, MAX_DRAFT_BYTES};
 use passdown::note::Label;
@@ -57,32 +58,6 @@ fn draft_cmd(repo: &Path, data: &Path, extra: &[&str]) -> Result<Output, Box<dyn
         args.append(&mut tail);
     }
     run_cli(&args)
-}
-
-fn add_draft_stdin(
-    repo: &Path,
-    data: &Path,
-    payload: &Value,
-    today: &str,
-) -> Result<Output, Box<dyn Error>> {
-    let raw = serde_json::to_vec(payload)?;
-    run_cli_with_stdin(
-        &[
-            "draft",
-            "add",
-            "--json",
-            "-",
-            "--repo",
-            path_str(repo)?,
-            "--data-dir",
-            path_str(data)?,
-            "--today",
-            today,
-            "--format",
-            "json",
-        ],
-        &raw,
-    )
 }
 
 fn run_read_hook(
@@ -403,6 +378,7 @@ fn draft_refresh_and_new_note_protect_existing_and_shared_wrong_notes() -> Resul
     let mut dup_new = dup_new;
     dup_new["draft_id"] = json!("draft-dup-new");
     dup_new["anchor"]["source"] = json!("src/cache.rs");
+    dup_new["anchor"]["symbol"] = json!("TTL_SECS");
     dup_new["note"]["source"] = json!("code:src/cache.rs");
     dup_new["note"]["pin"] = json!("file=src/cache.rs");
     assert!(!add_draft_stdin(&repo, &data, &dup_new, "2026-02-02")?
@@ -694,8 +670,14 @@ fn draft_fails_closed_on_sensitive_inputs_and_cli_diagnostics() -> Result<(), Bo
         p["note"]["pin"] = json!("file=src/cfg.rs");
         match kind {
             "symbol" => p["anchor"]["symbol"] = val,
-            "email" => p["provenance"]["why_non_obvious"] = val,
-            _ => p["note"]["body"] = val,
+            "email" => {
+                p["anchor"]["symbol"] = json!("load_cfg");
+                p["provenance"]["why_non_obvious"] = val;
+            }
+            _ => {
+                p["anchor"]["symbol"] = json!("load_cfg");
+                p["note"]["body"] = val;
+            }
         }
         let out = add_draft_stdin(&repo, &data, &p, "2026-02-01")?;
         assert!(!out.status.success(), "expected refusal for {kind}");
@@ -809,6 +791,7 @@ fn draft_fails_closed_on_tampered_stored_reads() -> Result<(), Box<dyn Error>> {
     let mut clean = sample_new_note_payload("why-clean", "pub fn load_cfg() {}", "Clean body.");
     clean["draft_id"] = json!("draft-tamper-check");
     clean["anchor"]["source"] = json!("src/cfg.rs");
+    clean["anchor"]["symbol"] = json!("load_cfg");
     clean["note"]["source"] = json!("code:src/cfg.rs");
     clean["note"]["pin"] = json!("file=src/cfg.rs");
     assert!(add_draft_stdin(&repo, &data, &clean, "2026-02-01")?
@@ -916,6 +899,7 @@ fn draft_rejects_trigger_phrase_on_non_how_and_handles_dismiss_and_ids(
 
     let mut bad = sample_new_note_payload("why-build", "pub fn run_build() {}", "Build note.");
     bad["anchor"]["source"] = json!("src/build.rs");
+    bad["anchor"]["symbol"] = json!("run_build");
     bad["note"]["source"] = json!("code:src/build.rs");
     bad["note"]["pin"] = json!("file=src/build.rs");
     bad["note"]["trigger_phrase"] = json!("run the build");

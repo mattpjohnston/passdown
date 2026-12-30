@@ -10,6 +10,10 @@ use passdown::draft::{
     ProposalEnvelope, StageOutcome, MAX_DRAFT_BYTES,
 };
 use passdown::note::CalendarDate;
+use passdown::project::{
+    discover_repo, load_project, resolve_data_dir, ProjectConfig, ProjectError, ProjectPaths,
+    RepoInfo,
+};
 use passdown::read_bounded;
 use passdown::sanitize::{escape_wrapper_tags, sanitize_single_line_capped, sanitize_text};
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore};
@@ -18,8 +22,8 @@ use serde_json::json;
 
 use super::{
     current_unix_secs, current_utc_date, io_err, log_event_best_effort, reject_inline_value,
-    require_project, resolve_data_root, resolve_repo_dir, split_flag_inline, usage_err,
-    write_stdout, CliError, CliResult, Parsed, StatusFormat,
+    resolve_repo_dir, split_flag_inline, usage_err, write_stdout, CliError, CliResult, Parsed,
+    StatusFormat,
 };
 use crate::print_subcommand_help;
 
@@ -84,7 +88,7 @@ fn print_draft_subcommand_help(sub: &str) -> CliResult<()> {
     write_stdout(text)
 }
 
-fn draft_err(err: &DraftError) -> CliError {
+pub(super) fn draft_err(err: &DraftError) -> CliError {
     match err {
         DraftError::Io(_)
         | DraftError::Store(
@@ -101,7 +105,7 @@ fn unknown_draft_arg_err(subcmd: &str, arg: &str) -> CliError {
     ))
 }
 
-fn parse_draft_format(raw: &str, cmd_name: &str) -> CliResult<StatusFormat> {
+pub(super) fn parse_draft_format(raw: &str, cmd_name: &str) -> CliResult<StatusFormat> {
     match raw {
         "plain" => Ok(StatusFormat::Plain),
         "json" => Ok(StatusFormat::Json),
@@ -112,7 +116,7 @@ fn parse_draft_format(raw: &str, cmd_name: &str) -> CliResult<StatusFormat> {
     }
 }
 
-fn take_draft_arg<'a>(
+pub(super) fn take_draft_arg<'a>(
     args: &'a [String],
     index: &mut usize,
     inline: Option<&'a str>,
@@ -135,7 +139,61 @@ fn take_draft_arg<'a>(
     Ok(val)
 }
 
-fn parse_draft_date(raw: &str) -> CliResult<CalendarDate> {
+pub(super) fn take_draft_path_arg(
+    args: &[String],
+    index: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> CliResult<PathBuf> {
+    let val = take_draft_arg(args, index, inline, flag, false)?;
+    if val.trim().is_empty() {
+        return Err(usage_err(format!("{flag} must not be empty")));
+    }
+    Ok(PathBuf::from(val))
+}
+
+fn safe_project_err(err: &ProjectError) -> CliError {
+    // Emit path-free diagnostics so user-supplied `--repo`, `--data-dir`, or `cwd` bytes
+    // (including partial emails, dot-prefixed values, or long paths) never reach stderr.
+    match err {
+        ProjectError::DataDirUnavailable => usage_err(err.to_string()),
+        ProjectError::NotARepository(_) => {
+            usage_err("not inside a git repository; run `passdown init` inside a git repository")
+        }
+        ProjectError::NetworkFilesystem { fs_type, .. } => usage_err(format!(
+            "refusing to store Passdown data on network filesystem ({})",
+            redact_if_sensitive("fs_type", fs_type, 40)
+        )),
+        ProjectError::DataDirInsideRepository { .. } => {
+            usage_err("refusing to store Passdown data inside the repository")
+        }
+        ProjectError::InvalidGitMetadata { .. } => usage_err("invalid git metadata in repository"),
+        ProjectError::InvalidProjectConfig { .. } => usage_err("invalid project configuration"),
+        ProjectError::Io(_) => io_err("failed to access repository or data directory"),
+    }
+}
+
+pub(super) fn resolve_draft_project(
+    repo: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> CliResult<(RepoInfo, ProjectConfig, ProjectPaths)> {
+    let repo_dir =
+        resolve_repo_dir(repo).map_err(|(code, _)| (code, "cannot determine cwd".to_owned()))?;
+    let data_root = resolve_data_dir(data_dir).map_err(|err| safe_project_err(&err))?;
+    match load_project(&repo_dir, &data_root).map_err(|err| safe_project_err(&err))? {
+        Some(found) => Ok(found),
+        None => match discover_repo(&repo_dir).map_err(|err| safe_project_err(&err))? {
+            None => Err(usage_err(
+                "not inside a git repository; run `passdown init` inside a git repository",
+            )),
+            Some(_) => Err(usage_err(
+                "Passdown is not turned on for this repository. Run `passdown init` first.",
+            )),
+        },
+    }
+}
+
+pub(super) fn parse_draft_date(raw: &str) -> CliResult<CalendarDate> {
     raw.parse().map_err(|_| {
         usage_err(format!(
             "invalid date {:?}; expected YYYY-MM-DD",
@@ -165,9 +223,8 @@ fn run_draft_add(args: &[String]) -> CliResult<()> {
         .as_deref()
         .ok_or_else(|| usage_err("missing required --json <path|->"))?;
     let raw_bytes = read_draft_json_input(json_source)?;
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (repo, cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let today = match parsed.today {
         Some(date) => date,
         None => current_utc_date()?,
@@ -225,18 +282,10 @@ fn parse_draft_add_args(args: &[String]) -> CliResult<Parsed<DraftAddArgs>> {
                     Some(take_draft_arg(args, &mut i, inline, "--json", true)?.to_owned());
             }
             "--repo" => {
-                parsed.repo = Some(PathBuf::from(take_draft_arg(
-                    args, &mut i, inline, "--repo", false,
-                )?));
+                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(PathBuf::from(take_draft_arg(
-                    args,
-                    &mut i,
-                    inline,
-                    "--data-dir",
-                    false,
-                )?));
+                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" => {
                 parsed.today = Some(parse_draft_date(take_draft_arg(
@@ -330,9 +379,8 @@ fn run_draft_list(args: &[String]) -> CliResult<()> {
     let Parsed::Value(parsed) = parse_draft_list_args(args)? else {
         return write_stdout(DRAFT_USAGE_LIST);
     };
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (_repo, _cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (_repo, _cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let report = list_drafts(&paths.state_dir, parsed.status_filter).map_err(|e| draft_err(&e))?;
     match parsed.format {
         StatusFormat::Json => write_json_line(&report),
@@ -394,18 +442,10 @@ fn parse_draft_list_args(args: &[String]) -> CliResult<Parsed<DraftListArgs>> {
                 parsed.status_filter = parse_status_filter(raw)?;
             }
             "--repo" => {
-                parsed.repo = Some(PathBuf::from(take_draft_arg(
-                    args, &mut i, inline, "--repo", false,
-                )?));
+                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(PathBuf::from(take_draft_arg(
-                    args,
-                    &mut i,
-                    inline,
-                    "--data-dir",
-                    false,
-                )?));
+                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--format" => {
                 parsed.format = parse_draft_format(
@@ -420,7 +460,7 @@ fn parse_draft_list_args(args: &[String]) -> CliResult<Parsed<DraftListArgs>> {
     Ok(Parsed::Value(parsed))
 }
 
-fn parse_status_filter(raw: &str) -> CliResult<Option<DraftStatus>> {
+pub(super) fn parse_status_filter(raw: &str) -> CliResult<Option<DraftStatus>> {
     match raw {
         "pending" => Ok(Some(DraftStatus::Pending)),
         "approved" => Ok(Some(DraftStatus::Approved)),
@@ -454,9 +494,8 @@ fn run_draft_show(args: &[String]) -> CliResult<()> {
         .as_deref()
         .ok_or_else(|| usage_err(DRAFT_USAGE_SHOW.trim()))?;
     let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (_repo, _cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (_repo, _cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let draft = load_draft(&paths.state_dir, raw_id).map_err(|e| draft_err(&e))?;
     match parsed.format {
         StatusFormat::Json => write_json_line(&draft),
@@ -464,30 +503,7 @@ fn run_draft_show(args: &[String]) -> CliResult<()> {
     }
 }
 
-fn run_draft_approve(args: &[String]) -> CliResult<()> {
-    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft approve", true)? else {
-        return write_stdout(DRAFT_USAGE_APPROVE);
-    };
-    let raw_id = parsed
-        .draft_id
-        .as_deref()
-        .ok_or_else(|| usage_err(DRAFT_USAGE_APPROVE.trim()))?;
-    let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (repo, cfg, paths) = require_project(&repo_dir, &data_dir)?;
-    let today = match parsed.today {
-        Some(date) => date,
-        None => current_utc_date()?,
-    };
-    let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
-    let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
-    let store = NoteStore::new(paths.notes_dir, paths.state_dir);
-
-    let outcome: ApproveOutcome =
-        approve_draft(&repo.worktree_root, &store, &extra_dirs, raw_id, today)
-            .map_err(|e| draft_err(&e))?;
-
+pub(super) fn log_approved_draft_event(event_log: &EventLog, outcome: &ApproveOutcome) {
     let (ev_kind, msg) = match outcome.action {
         ApproveAction::Saved => (
             EventKind::Saved,
@@ -515,7 +531,7 @@ fn run_draft_approve(args: &[String]) -> CliResult<()> {
         ),
     };
     log_event_best_effort(
-        &event_log,
+        event_log,
         EventEntry::new(
             current_unix_secs(),
             ev_kind,
@@ -525,6 +541,32 @@ fn run_draft_approve(args: &[String]) -> CliResult<()> {
             msg,
         ),
     );
+}
+
+fn run_draft_approve(args: &[String]) -> CliResult<()> {
+    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft approve", true)? else {
+        return write_stdout(DRAFT_USAGE_APPROVE);
+    };
+    let raw_id = parsed
+        .draft_id
+        .as_deref()
+        .ok_or_else(|| usage_err(DRAFT_USAGE_APPROVE.trim()))?;
+    let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
+    let (repo, cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
+    let today = match parsed.today {
+        Some(date) => date,
+        None => current_utc_date()?,
+    };
+    let extra_dirs = extra_notes_dirs(&repo.worktree_root, cfg.external_notes_dir.as_deref());
+    let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
+    let store = NoteStore::new(paths.notes_dir, paths.state_dir);
+
+    let outcome: ApproveOutcome =
+        approve_draft(&repo.worktree_root, &store, &extra_dirs, raw_id, today)
+            .map_err(|e| draft_err(&e))?;
+
+    log_approved_draft_event(&event_log, &outcome);
 
     match parsed.format {
         StatusFormat::Json => {
@@ -554,9 +596,8 @@ fn run_draft_dismiss(args: &[String]) -> CliResult<()> {
         .as_deref()
         .ok_or_else(|| usage_err(DRAFT_USAGE_DISMISS.trim()))?;
     let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
-    let repo_dir = resolve_repo_dir(parsed.repo.as_deref())?;
-    let data_dir = resolve_data_root(parsed.data_dir.as_deref())?;
-    let (_repo, _cfg, paths) = require_project(&repo_dir, &data_dir)?;
+    let (_repo, _cfg, paths) =
+        resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
     let outcome = dismiss_draft(&paths.state_dir, raw_id).map_err(|e| draft_err(&e))?;
     let (label, draft) = match &outcome {
         DismissOutcome::Dismissed(d) => ("dismissed", d),
@@ -613,18 +654,10 @@ fn parse_draft_id_args(
                 return Ok(Parsed::Help);
             }
             "--repo" => {
-                parsed.repo = Some(PathBuf::from(take_draft_arg(
-                    args, &mut i, inline, "--repo", false,
-                )?));
+                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(PathBuf::from(take_draft_arg(
-                    args,
-                    &mut i,
-                    inline,
-                    "--data-dir",
-                    false,
-                )?));
+                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" if allow_today => {
                 parsed.today = Some(parse_draft_date(take_draft_arg(
@@ -655,7 +688,7 @@ fn set_positional_draft_id(slot: &mut Option<String>, raw: &str, cmd_name: &str)
     Ok(())
 }
 
-fn safe_line(raw: &str, max_chars: usize) -> String {
+pub(super) fn safe_line(raw: &str, max_chars: usize) -> String {
     escape_wrapper_tags(&sanitize_single_line_capped(raw, max_chars))
 }
 
@@ -757,7 +790,7 @@ fn render_draft_plain(draft: &ProposalEnvelope) -> String {
     out
 }
 
-fn write_json_line<T: serde::Serialize>(value: &T) -> CliResult<()> {
+pub(super) fn write_json_line<T: serde::Serialize>(value: &T) -> CliResult<()> {
     let text = serde_json::to_string(value)
         .map_err(|err| (ExitCode::from(1), format!("json error: {err}")))?;
     write_stdout(&format!("{text}\n"))

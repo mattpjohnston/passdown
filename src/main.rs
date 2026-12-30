@@ -12,6 +12,7 @@ use passdown::secrets::sanitize_or_redact_secret;
 use crate::cli::draft::run_draft;
 use crate::cli::guard::run_guard;
 use crate::cli::hooks_cmd::{run_hook_os, run_inspect_hook, run_mcp, run_setup_hooks};
+use crate::cli::inbox::run_inbox;
 use crate::cli::init_keep::{run_init, run_keep, run_mark_status};
 use crate::cli::query::{run_search, run_show};
 use crate::cli::status_open::{run_open, run_self_test_cmd, run_status};
@@ -37,6 +38,7 @@ Usage:
   passdown agents-index [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--write | --check] [--format plain|json]
   passdown pr-check [--repo <dir>] [--data-dir <dir>] [--notes-dir <dir>] (--diff <path>|- | --changed-file <path>...) [--today <YYYY-MM-DD>] [--warn-only] [--format plain|json]
   passdown draft <add|list|show|approve|dismiss> [options]
+  passdown inbox [--list] [--status pending|approved|dismissed|all] [--format plain|json] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]
   passdown guard <add|test|check|promote|record|list> [options]
   passdown status [--format plain|json] [--repo <dir>] [--data-dir <dir>]
   passdown hook <claude|agy|codex> <event> [--data-dir <dir>] [--today <YYYY-MM-DD>] [--blind-review] [--max-bytes <N>]
@@ -146,6 +148,7 @@ fn run(args: &[String]) -> CliResult<()> {
         "agents-index" => run_agents_index(rest),
         "pr-check" => run_pr_check(rest),
         "draft" => run_draft(rest),
+        "inbox" => run_inbox(rest),
         "guard" => run_guard(rest),
         "status" => run_status(rest),
         "setup-hooks" => run_setup_hooks(rest),
@@ -186,6 +189,7 @@ pub(crate) fn print_subcommand_help(cmd: &str) -> CliResult<()> {
         "agents-index" => "Usage: passdown agents-index [--repo <dir>] [--data-dir <dir>] [--external-repo <dir>] [--write | --check] [--format plain|json]\n  Reads team-shared layers only (.passdown/notes/ and optional external repo); private notes are excluded.\n",
         "pr-check" => "Usage: passdown pr-check [--repo <dir>] [--data-dir <dir>] [--notes-dir <dir>] (--diff <path>|- | --changed-file <path>...) [--today <YYYY-MM-DD>] [--warn-only] [--format plain|json]\n",
         "draft" => return crate::cli::draft::print_draft_help(),
+        "inbox" => return crate::cli::inbox::print_inbox_help(),
         "guard" => return crate::cli::guard::print_guard_help(),
         "status" => "Usage: passdown status [--format plain|json] [--repo <dir>] [--data-dir <dir>]\n",
         "hook" => "Usage: passdown hook <claude|agy|codex> <event> [--data-dir <dir>] [--today <YYYY-MM-DD>] [--blind-review] [--max-bytes <N>]\n",
