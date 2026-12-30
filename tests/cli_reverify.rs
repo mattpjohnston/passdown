@@ -7,7 +7,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use common::{path_str, run_cli, setup_project, snapshot_tree, synthetic_gh_token, write_file};
+use common::{
+    make_git_repo, path_str, run_cli, setup_project, snapshot_tree, synthetic_gh_token, write_file,
+};
 use passdown::hooks::quote_shell_arg;
 use passdown::note::{
     CalendarDate, Evidence, Label, Note, NoteHeader, NoteId, PinKind, PinTarget, Sharing, Source,
@@ -1416,5 +1418,445 @@ fn reverify_drifted_note_is_read_only_and_echoes_explicit_paths() -> Result<(), 
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(show_verdict_json("ro-drift", &repo, &data)?, "valid");
+    Ok(())
+}
+
+fn setup_project_at(repo: &Path, data: &Path, branch: &str) -> Result<(), Box<dyn Error>> {
+    make_git_repo(repo, branch, Some("ssh://git@example.test/org/demo.git"))?;
+    let init = run_cli(&[
+        "init",
+        "--repo",
+        path_str(repo)?,
+        "--data-dir",
+        path_str(data)?,
+    ])?;
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    Ok(())
+}
+
+fn build_code_note(
+    id: &str,
+    sharing: Sharing,
+    owner: &str,
+    src_rel: &str,
+    src_text: &str,
+    quote: &str,
+    body: &str,
+) -> Result<Note, Box<dyn Error>> {
+    Ok(Note {
+        header: NoteHeader {
+            id: NoteId::parse(id)?,
+            label: Label::Why,
+            evidence: Evidence::Measured,
+            owner: owner.to_owned(),
+            author: "agent".to_owned(),
+            status: Status::Active,
+            status_reason: None,
+            sharing,
+            created: CalendarDate::new(2026, 12, 29)?,
+            last_worked_on: None,
+            expires: None,
+            links: Vec::new(),
+            trigger_phrases: Vec::new(),
+            not_read: Vec::new(),
+            pinned_to: vec![PinTarget {
+                kind: PinKind::File,
+                value: src_rel.to_owned(),
+            }],
+            sources: vec![Source {
+                kind: SourceKind::Code,
+                location: src_rel.to_owned(),
+                version: None,
+                file_sha256: Some(sha256_normalized(src_text)),
+                quotes: vec![quote.to_owned()],
+                section: None,
+                command_claim: None,
+            }],
+        },
+        body: body.to_owned(),
+    })
+}
+
+fn write_drifted_team_note(
+    id: &str,
+    src_rel: &str,
+    repo: &Path,
+    data: &Path,
+    body: &str,
+) -> Result<(), Box<dyn Error>> {
+    write_file(&repo.join(src_rel), "pub fn entry() {}\n")?;
+    let keep = run_cli(&[
+        "keep",
+        "--id",
+        id,
+        "--label",
+        "why",
+        "--source",
+        &format!("code:{src_rel}"),
+        "--lines",
+        "1-1",
+        "--body",
+        body,
+        "--repo",
+        path_str(repo)?,
+        "--data-dir",
+        path_str(data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(
+        keep.status.success(),
+        "keep failed: {}",
+        String::from_utf8_lossy(&keep.stderr)
+    );
+    share_note_confirmed(id, repo, data)?;
+    write_file(&repo.join(src_rel), "// shifted\npub fn entry() {}\n")?;
+    Ok(())
+}
+
+#[test]
+fn reverify_team_secret_with_private_stale_blocks_commands() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let secret = synthetic_gh_token();
+    let src_v1 = "pub fn team_sec() { let v = 1; }\n";
+    let src_v2 = "pub fn team_sec() { let v = 2; }\n";
+    write_file(&repo.join("src/team_sec.rs"), src_v1)?;
+
+    let keep = run_cli(&[
+        "keep",
+        "--id",
+        "team-secret",
+        "--label",
+        "why",
+        "--source",
+        "code:src/team_sec.rs",
+        "--lines",
+        "1-1",
+        "--body",
+        "Clean private copy.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep.status.success());
+
+    // Advance the source so the private copy is stale, and write a secret-bearing team copy.
+    write_file(&repo.join("src/team_sec.rs"), src_v2)?;
+    let team_note = build_code_note(
+        "team-secret",
+        Sharing::Team,
+        "teammate",
+        "src/team_sec.rs",
+        src_v2,
+        "pub fn team_sec() { let v = 2; }",
+        &format!("leaked token {secret}"),
+    )?;
+    let serialized = passdown::note::serialize_note(&team_note)?;
+    write_file(&repo.join(".passdown/notes/team-secret.md"), &serialized)?;
+
+    let report = reverify_json("team-secret", &repo, &data)?;
+    assert_eq!(report["sharing"], "team");
+    assert_eq!(report["needs_refresh"], true);
+    assert_eq!(report["command_ready"], false);
+    assert!(report["suggested_command"].is_null());
+    assert!(report["follow_up"].is_null());
+    assert!(report["notices"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v
+            .as_str()
+            .unwrap_or_default()
+            .contains("team copy was blocked by secret detection"))));
+    assert!(!report.to_string().contains(&secret));
+
+    let plain = run_cli(&[
+        "reverify",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+        "team-secret",
+    ])?;
+    assert!(plain.status.success());
+    let plain_text = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        plain_text.contains("team copy was blocked by secret detection"),
+        "{plain_text}"
+    );
+    assert!(!plain_text.contains(&secret), "{plain_text}");
+    Ok(())
+}
+
+fn assert_secret_reverify_blocked(
+    id: &str,
+    expected_sharing: &str,
+    expected_notice: &str,
+    secret: &str,
+    repo: &Path,
+    data: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let report = reverify_json(id, repo, data)?;
+    assert_eq!(report["sharing"], expected_sharing);
+    assert_eq!(report["needs_refresh"], true);
+    assert_eq!(report["command_ready"], false);
+    assert!(report["suggested_command"].is_null());
+    assert!(report["follow_up"].is_null());
+    assert_eq!(report["sources"], serde_json::json!([]));
+    assert_eq!(report["notices"], serde_json::json!([expected_notice]));
+    assert!(!report.to_string().contains(secret));
+
+    let plain = run_cli(&[
+        "reverify",
+        "--repo",
+        path_str(repo)?,
+        "--data-dir",
+        path_str(data)?,
+        "--today",
+        TODAY,
+        id,
+    ])?;
+    assert!(plain.status.success());
+    let plain_text = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        plain_text.contains(&format!("Notice: {expected_notice}")),
+        "{plain_text}"
+    );
+    assert!(!plain_text.contains(secret), "{plain_text}");
+    Ok(())
+}
+
+#[test]
+fn reverify_private_secret_wording_with_and_without_team_copy() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let secret = synthetic_gh_token();
+    let src_text = "pub fn safe() {}\n";
+    write_file(&repo.join("src/priv_sec.rs"), src_text)?;
+
+    // Share a clean team copy, then overwrite the private copy with a synthetic secret.
+    let keep = run_cli(&[
+        "keep",
+        "--id",
+        "priv-sec-team",
+        "--label",
+        "why",
+        "--source",
+        "code:src/priv_sec.rs",
+        "--lines",
+        "1-1",
+        "--body",
+        "Clean team body.",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+    ])?;
+    assert!(keep.status.success());
+    share_note_confirmed("priv-sec-team", &repo, &data)?;
+
+    let private_secret_team = build_code_note(
+        "priv-sec-team",
+        Sharing::Private,
+        "self",
+        "src/priv_sec.rs",
+        src_text,
+        "pub fn safe() {}",
+        &format!("private copy secret {secret}"),
+    )?;
+    write_raw_private_note(&repo, &data, &private_secret_team)?;
+    assert_secret_reverify_blocked(
+        "priv-sec-team",
+        "team",
+        "blocked: secret detected in private copy; fields hidden",
+        &secret,
+        &repo,
+        &data,
+    )?;
+
+    // Private-only secret note without a team copy keeps the generic wording.
+    let private_only = build_code_note(
+        "priv-sec-only",
+        Sharing::Private,
+        "self",
+        "src/priv_sec.rs",
+        src_text,
+        "pub fn safe() {}",
+        &format!("private only secret {secret}"),
+    )?;
+    write_raw_private_note(&repo, &data, &private_only)?;
+    assert_secret_reverify_blocked(
+        "priv-sec-only",
+        "private",
+        "blocked: secret detected; fields hidden",
+        &secret,
+        &repo,
+        &data,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn reverify_quotes_paths_with_spaces_in_commands() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("my repo");
+    let data = tmp.path().join("my data");
+    setup_project_at(&repo, &data, "main")?;
+    write_drifted_team_note(
+        "space-note",
+        "src/sp.rs",
+        &repo,
+        &data,
+        "Spaced path team note.",
+    )?;
+
+    let report = reverify_json("space-note", &repo, &data)?;
+    let expected_suffix = format!(
+        " --repo {} --data-dir {}",
+        quote_shell_arg(path_str(&repo)?),
+        quote_shell_arg(path_str(&data)?)
+    );
+    let cmd = report["suggested_command"]
+        .as_str()
+        .ok_or("missing suggested_command")?;
+    assert!(cmd.ends_with(&expected_suffix), "{cmd}");
+    assert_eq!(
+        report["follow_up"],
+        format!(
+            "After refreshing the private note, update the team copy with: passdown share space-note{expected_suffix}"
+        )
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn reverify_shell_special_paths_execute_safely() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo 'a';$(touch injected_repo)");
+    let data = tmp.path().join("data 'b';$(touch injected_data)");
+    setup_project_at(&repo, &data, "main")?;
+    write_drifted_team_note(
+        "special-note",
+        "src/spec.rs",
+        &repo,
+        &data,
+        "Special path team note.",
+    )?;
+
+    let report = reverify_json("special-note", &repo, &data)?;
+    let cmd = report["suggested_command"]
+        .as_str()
+        .ok_or("missing suggested_command")?;
+    let follow_up = report["follow_up"].as_str().ok_or("missing follow_up")?;
+    let share_cmd = follow_up
+        .strip_prefix("After refreshing the private note, update the team copy with: ")
+        .ok_or("unexpected follow_up prefix")?;
+
+    let other_cwd = tmp.path().join("other");
+    fs::create_dir_all(&other_cwd)?;
+    let path_env = prepend_bin_to_path()?;
+    for shell_cmd in [cmd, share_cmd] {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(shell_cmd)
+            .current_dir(&other_cwd)
+            .env_remove("PASSDOWN_DATA_DIR")
+            .env("PATH", &path_env)
+            .output()?;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "shell command failed: {shell_cmd}\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!other_cwd.join("injected_repo").exists());
+    assert!(!other_cwd.join("injected_data").exists());
+    assert_eq!(show_verdict_json("special-note", &repo, &data)?, "valid");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn reverify_omits_commands_when_path_contains_bidi_override() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo-\u{202e}rtl");
+    let data = tmp.path().join("data-\u{202e}rtl");
+    setup_project_at(&repo, &data, "main")?;
+    write_drifted_team_note(
+        "bidi-path-note",
+        "src/bidi.rs",
+        &repo,
+        &data,
+        "Clean body with bidi path.",
+    )?;
+
+    let report = reverify_json("bidi-path-note", &repo, &data)?;
+    assert_eq!(report["needs_refresh"], true);
+    assert_eq!(report["command_ready"], false);
+    assert!(report["suggested_command"].is_null());
+    assert!(report["follow_up"].is_null());
+    let notices = report["notices"]
+        .as_array()
+        .ok_or("missing notices array")?;
+    assert!(
+        notices.iter().any(|v| v.as_str()
+            == Some(
+                "suggested command omitted because path contains control characters or escape sequences"
+            )),
+        "{notices:?}"
+    );
+    assert!(
+        notices.iter().any(|v| v.as_str()
+            == Some(
+                "follow-up command omitted because path contains control characters or escape sequences"
+            )),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|v| !v.as_str().unwrap_or_default().contains("note text")),
+        "{notices:?}"
+    );
+    assert!(!report.to_string().contains('\u{202e}'));
+
+    let plain = run_cli(&[
+        "reverify",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "--today",
+        TODAY,
+        "bidi-path-note",
+    ])?;
+    assert!(plain.status.success());
+    let plain_text = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        plain_text.contains(
+            "suggested command omitted because path contains control characters or escape sequences"
+        ),
+        "{plain_text}"
+    );
+    assert!(
+        plain_text.contains(
+            "follow-up command omitted because path contains control characters or escape sequences"
+        ),
+        "{plain_text}"
+    );
+    assert!(!plain_text.contains("note text"), "{plain_text}");
+    assert!(!plain_text.contains('\u{202e}'), "{plain_text:?}");
     Ok(())
 }
