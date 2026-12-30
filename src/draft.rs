@@ -1576,7 +1576,10 @@ fn ensure_safe_drafts_dir(state_dir: &Path, create: bool) -> Result<Option<PathB
             ));
         }
         Ok(meta) => {
+            #[cfg(unix)]
             check_owner_only_dir(&meta)?;
+            #[cfg(not(unix))]
+            let _ = meta;
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             if !create {
@@ -1597,19 +1600,15 @@ fn ensure_safe_drafts_dir(state_dir: &Path, create: bool) -> Result<Option<PathB
     Ok(Some(canon_drafts))
 }
 
+#[cfg(unix)]
 fn check_owner_only_dir(meta: &fs::Metadata) -> Result<(), DraftError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(DraftError::UnsafePath(format!(
-                "drafts directory permissions {mode:o} are too broad; expected owner-only (0700)"
-            )));
-        }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(DraftError::UnsafePath(format!(
+            "drafts directory permissions {mode:o} are too broad; expected owner-only (0700)"
+        )));
     }
-    #[cfg(not(unix))]
-    let _ = meta;
     Ok(())
 }
 
