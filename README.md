@@ -38,10 +38,10 @@ The release installers write to `~/.local/bin` (Linux/macOS) and `%LOCALAPPDATA%
 
 ## Status
 
-Local storage, secret scanning, search, offline Tier-2B blind-prompt recall, lexer-aware `--symbol` anchoring (`.rs` and `.go` in M1), private draft staging (`draft`), offline inbox triage (`inbox`), truth checking, hook wiring, layered team sharing, `pr-check`, offline syntax-aware guards, the stdio MCP server, and the static HTML hub are implemented in the strictly offline core (`src/`). An optional opt-in outer plane (`integrations/dreamer/` and `integrations/github-actions/passdown-dream-pr.yml`) uses your own `claude` or `codex` CLI outside `src/` to propose drafts without ever writing directly to `notes/`.
+Local storage, secret scanning, search, offline Tier-2B blind-prompt recall, lexer-aware `--symbol` anchoring (`.rs` and `.go`), private draft staging (`draft`), offline inbox triage (`inbox`), truth checking, hook wiring, layered team sharing, `pr-check`, offline syntax-aware guards, the stdio MCP server, and the static HTML hub are implemented in the strictly offline core (`src/`). An optional opt-in outer plane (`integrations/dreamer/` and `integrations/github-actions/passdown-dream-pr.yml`) uses your own `claude` or `codex` CLI outside `src/` to propose drafts without ever writing directly to `notes/`.
 
 - Claude Code and Antigravity hook handlers are wired and covered by end-to-end tests.
-- On `UserPromptSubmit`, when Tier-1 exact triggers match nothing, Passdown runs an offline Tier-2B BM25+ blind-prompt fallback (camelCase/snake_case splitting, lightweight suffix stemming, and character 4-gram matching; handoff notes are excluded so branch pins stay isolated; silent when Tier-1 already matched).
+- On `UserPromptSubmit` (and Antigravity's eligible `PreInvocation` event), when Tier-1 exact triggers match nothing, Passdown runs an offline Tier-2B BM25+ blind-prompt fallback (camelCase/snake_case splitting, lightweight suffix stemming, and character 4-gram matching; handoff notes are excluded so branch pins stay isolated; silent when Tier-1 already matched).
 - Codex hook handlers emit fixed-sentence pointers to `passdown show <id>` without raw note bodies on `SessionStart` (handoff), `UserPromptSubmit`, `PreToolUse` (hold-once deny on a large file with a map note for an explicit `Read` tool or a conservative single-file `cat`/`nl`/`bat`/`batcat`/`more`/`less` shell read; `codex-cli 0.180.0` was not observed to expose a `Read` tool), and `PostToolUse` across `Bash`, `apply_patch`, `webrun`, and MCP tools (live probes on `codex-cli 0.180.0` in `scripts/hook-probes/results/latest.json` confirmed `PreToolUse` `additionalContext` with `permissionDecision: "allow"` is ignored and untrusted project hooks are skipped without `--dangerously-bypass-hook-trust`).
 
 ## Commands
@@ -86,6 +86,15 @@ Local storage, secret scanning, search, offline Tier-2B blind-prompt recall, lex
 - Offline truth checks verify quotes and SHA-256 hashes before showing a note body. Stale, expired, or wrong notes drop to pointers only.
 - Output strips ANSI escapes, control characters, bidirectional overrides, and hidden Unicode characters, and wraps answers in `<untrusted-note>` tags marked as historical evidence rather than instructions.
 - `passdown hook` fails open on bad arguments, malformed JSON, duplicate keys, oversized stdin, invalid UTF-8, unsupported host environments, or corrupt state files so an agent session is never blocked.
+
+## Strategy, architecture, and roadmap
+
+- [docs/VISION.md](docs/VISION.md) covers why Passdown exists, 2025 to 2026 empirical research grounding, competitive positioning, and the four anti-Swimm rules.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers the offline core (`src/`), `ProposalEnvelope` v1, `--symbol` anchoring and the parser spike decision, Tier-2B recall, opt-in `integrations/`, planned private Git sync, and the optional external Path 3 control plane (`passdown-cloud`).
+- [docs/ROADMAP.md](docs/ROADMAP.md) tracks the shipped `v0.2.0` / PR `#66` baseline, near-term dogfooding polish, Path 2 Milestone 2, and gated Path 3 milestones.
+- [docs/COEXISTENCE.md](docs/COEXISTENCE.md) defines the single-owner split across instruction files, native agent memory, and Passdown.
+- [docs/DATA-SECURITY.md](docs/DATA-SECURITY.md) covers storage paths, file permissions, size caps, offline verification, and the threat model.
+- [docs/AGENT-SUPPORT.md](docs/AGENT-SUPPORT.md) records verified hook and MCP capability matrices across agent harnesses.
 
 ## Coexistence
 
