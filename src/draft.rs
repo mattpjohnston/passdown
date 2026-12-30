@@ -361,14 +361,32 @@ pub enum DraftError {
     IdMismatch { expected: String, found: String },
 }
 
-/// Return `"[redacted]"` if `raw` contains any secret or personal detail;
-/// otherwise return a sanitized single-line preview capped to `max_chars`.
+fn is_sensitive_diagnostic(field: &str, raw: &str) -> bool {
+    if raw.contains("/home/") || raw.contains("/Users/") {
+        return true;
+    }
+    if !scan_text(field, raw).is_empty()
+        || !scan_text(field, raw.trim_start_matches('-')).is_empty()
+    {
+        return true;
+    }
+    raw.split(['=', ':', ',']).any(|part| {
+        !part.is_empty()
+            && (!scan_text(field, part).is_empty()
+                || !scan_text(field, part.trim_start_matches('-')).is_empty())
+    })
+}
+
+/// Return `"[redacted]"` if `raw` contains any secret, personal detail, or
+/// home-path marker (including after stripping leading `-` or splitting on
+/// `=`, `:`, `,`); otherwise return a sanitized single-line preview capped to
+/// `max_chars`.
 #[must_use]
 pub fn redact_if_sensitive(field: &str, raw: &str, max_chars: usize) -> String {
-    if scan_text(field, raw).is_empty() {
-        sanitize_single_line_capped(raw, max_chars)
-    } else {
+    if is_sensitive_diagnostic(field, raw) {
         "[redacted]".to_owned()
+    } else {
+        sanitize_single_line_capped(raw, max_chars)
     }
 }
 

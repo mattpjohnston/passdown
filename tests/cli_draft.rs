@@ -634,15 +634,20 @@ fn draft_fails_closed_on_sensitive_inputs_and_cli_diagnostics() -> Result<(), Bo
     let flag_key = format!("--{synthetic_key}");
     let flag_home = format!("--{home}");
     let flag_email = format!("--{email}");
-    let cli_redaction_cases: [(Vec<&str>, &str); 6] = [
-        (vec!["show", "--", email], email),
-        (vec!["approve", "draft-test", "--today", email], email),
-        (vec!["list", "--status", &flag_email], email),
-        (vec!["list", "--status", &flag_home], home),
-        (vec!["list", "--status", &flag_key], &synthetic_key),
-        (vec!["list", &flag_home], home),
+    let prefixed_home = format!("x--{home}");
+    let cli_redaction_cases: [(Vec<&str>, &str, bool); 10] = [
+        (vec!["show", "--", email], email, true),
+        (vec!["approve", "draft-test", "--today", email], email, true),
+        (vec!["list", "--status", &flag_email], email, false),
+        (vec!["list", "--status", &flag_home], home, false),
+        (vec!["list", "--status", &flag_key], &synthetic_key, false),
+        (vec!["list", &flag_home], home, true),
+        (vec!["show", "--", &flag_home], home, true),
+        (vec!["approve", "--", &flag_key], &synthetic_key, true),
+        (vec!["dismiss", "--", &flag_home], home, true),
+        (vec!["show", "--", &prefixed_home], home, true),
     ];
-    for (args, needle) in cli_redaction_cases {
+    for (args, needle, expect_marker) in cli_redaction_cases {
         let out = draft_cmd(&repo, &data, &args)?;
         assert!(!out.status.success(), "expected failure for {args:?}");
         let combined = format!(
@@ -654,7 +659,19 @@ fn draft_fails_closed_on_sensitive_inputs_and_cli_diagnostics() -> Result<(), Bo
             !combined.contains(needle),
             "leaked sensitive value for {args:?}: {combined}"
         );
+        if expect_marker {
+            assert!(
+                combined.contains("[redacted]"),
+                "expected [redacted] for {args:?}: {combined}"
+            );
+        }
     }
+    let benign_flag = draft_cmd(&repo, &data, &["list", "--bogus-flag"])?;
+    assert!(!benign_flag.status.success());
+    assert!(String::from_utf8_lossy(&benign_flag.stderr).contains("--bogus-flag"));
+    let benign_id = draft_cmd(&repo, &data, &["show", "--", "bad-id"])?;
+    assert!(!benign_id.status.success());
+    assert!(String::from_utf8_lossy(&benign_id.stderr).contains("bad-id"));
 
     // Direct `draft add` refuses secrets, emails, and home paths without echoing them.
     let direct_cases: [(&str, Value, &str); 4] = [
