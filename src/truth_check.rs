@@ -14,7 +14,7 @@ use crate::secrets::{redact_if_secret, sanitize_or_redact_secret};
 use crate::section::{
     find_section, is_valid_sha256_hex, normalize_line_endings, sha256_normalized, split_sections,
 };
-use crate::symbol::{extract_symbol_exact, SymbolError};
+use crate::symbol::{extract_symbol_exact, extract_symbol_exact_legacy_go_v020, SymbolError};
 
 pub use crate::git_tree::compute_repo_tree_hash;
 
@@ -694,9 +694,16 @@ fn check_symbol_anchor(
             };
         }
     };
-    if extracted.sha256 != sym_ref.sha256
-        && extracted.normalized_sha256 != sym_ref.normalized_sha256
-    {
+    let hash_matches = extracted.sha256 == sym_ref.sha256
+        || extracted.normalized_sha256 == sym_ref.normalized_sha256;
+    let legacy_v020_matches = !hash_matches
+        && source.file_sha256.as_deref() == Some(actual_file_hash)
+        && extract_symbol_exact_legacy_go_v020(&source.location, normalized, &sym_ref.name)
+            .is_ok_and(|legacy| {
+                legacy.sha256 == sym_ref.sha256
+                    || legacy.normalized_sha256 == sym_ref.normalized_sha256
+            });
+    if !hash_matches && !legacy_v020_matches {
         return SourceState::Changed {
             reason: format!("symbol {safe_sym} changed"),
         };

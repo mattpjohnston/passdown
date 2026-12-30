@@ -151,12 +151,18 @@ pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
 ///   blank/comment-only lines, trims leading/trailing horizontal whitespace per
 ///   line, collapses internal horizontal whitespace, and preserves `\n` line
 ///   boundaries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoDirectiveMode {
+    Current,
+    LegacyV020,
+}
+
 #[must_use]
 pub fn normalize_symbol_body(lang: SymbolLang, raw: &str) -> String {
     let normalized = normalize_line_endings(raw);
     match lang {
         SymbolLang::Rust => normalize_rust(&normalized),
-        SymbolLang::Go => normalize_go_for_symbol(&normalized, None),
+        SymbolLang::Go => normalize_go_for_symbol(&normalized, None, GoDirectiveMode::Current),
     }
 }
 
@@ -194,7 +200,7 @@ fn normalize_rust(text: &str) -> String {
     out
 }
 
-fn normalize_go_for_symbol(text: &str, symbol_name: Option<&str>) -> String {
+fn normalize_go_for_symbol(text: &str, symbol_name: Option<&str>, mode: GoDirectiveMode) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut state = LineNormState::default();
@@ -214,8 +220,10 @@ fn normalize_go_for_symbol(text: &str, symbol_name: Option<&str>) -> String {
             }
             // Drop excluded directives and foreign targeted linknames before the
             // declaration's first code token, while preserving in-body directives.
+            // LegacyV020 retains all directives verbatim to validate v0.2.0 anchors.
             TokenKind::Directive
-                if !saw_code
+                if mode == GoDirectiveMode::Current
+                    && !saw_code
                     && (!is_go_declaration_directive(slice)
                         || symbol_name.is_some_and(|sym| {
                             go_linkname_target(slice).is_some_and(|target| target.as_ref() != sym)
@@ -281,7 +289,7 @@ pub fn list_symbols(
 ) -> Result<Vec<SymbolExtraction>, SymbolError> {
     let lang = detect_language(path_or_ext)?;
     let normalized = normalize_line_endings(source_text);
-    let raw_items = scan_raw_symbols(lang, &normalized)?;
+    let raw_items = scan_raw_symbols_with_mode(lang, &normalized, GoDirectiveMode::Current)?;
     let mut total_bytes = 0usize;
     let mut out = Vec::with_capacity(raw_items.len());
     let mut last_hashes: Option<((usize, usize), String, String)> = None;
@@ -293,14 +301,9 @@ pub fn list_symbols(
                 "cumulative extracted symbol bodies exceed 32 MiB".to_owned(),
             ));
         }
-        let extraction = if item.shared_leading.is_none()
-            && item.linkname_leading.is_none()
-            && (lang != SymbolLang::Go
-                || !normalized
-                    .get(item.start_byte..item.end_byte)
-                    .unwrap_or_default()
-                    .contains("//go:linkname"))
-        {
+        // attach_go_linknames sets linkname_leading = Some(...) on every symbol targeted by
+        // //go:linkname(std), so items sharing a span with None drop the same linknames.
+        let extraction = if item.shared_leading.is_none() && item.linkname_leading.is_none() {
             let span = (item.start_byte, item.end_byte);
             if let Some((_, prev_sha, prev_norm)) =
                 last_hashes.as_ref().filter(|(s, _, _)| *s == span)
@@ -316,13 +319,13 @@ pub fn list_symbols(
                     normalized_sha256: prev_norm.clone(),
                 }
             } else {
-                let ext = finalize_extraction(lang, &normalized, item);
+                let ext = finalize_extraction(lang, &normalized, item, GoDirectiveMode::Current);
                 last_hashes = Some((span, ext.sha256.clone(), ext.normalized_sha256.clone()));
                 ext
             }
         } else {
             last_hashes = None;
-            finalize_extraction(lang, &normalized, item)
+            finalize_extraction(lang, &normalized, item, GoDirectiveMode::Current)
         };
         out.push(extraction);
     }
@@ -344,7 +347,13 @@ pub fn extract_symbol(
     source_text: &str,
     query: &str,
 ) -> Result<SymbolExtraction, SymbolError> {
-    extract_symbol_impl(path_or_ext, source_text, query, true)
+    extract_symbol_impl(
+        path_or_ext,
+        source_text,
+        query,
+        true,
+        GoDirectiveMode::Current,
+    )
 }
 
 /// Extract a single symbol matching `qualified_name` exactly (no bare-name
@@ -362,7 +371,33 @@ pub fn extract_symbol_exact(
     source_text: &str,
     qualified_name: &str,
 ) -> Result<SymbolExtraction, SymbolError> {
-    extract_symbol_impl(path_or_ext, source_text, qualified_name, false)
+    extract_symbol_impl(
+        path_or_ext,
+        source_text,
+        qualified_name,
+        false,
+        GoDirectiveMode::Current,
+    )
+}
+
+/// Extract a Go symbol using `v0.2.0` directive-attachment and normalization
+/// semantics so unchanged files anchored by `v0.2.0` remain valid after the
+/// fail-safe denylist and file-wide `//go:linkname` change.
+pub(crate) fn extract_symbol_exact_legacy_go_v020(
+    path_or_ext: &str,
+    source_text: &str,
+    qualified_name: &str,
+) -> Result<SymbolExtraction, SymbolError> {
+    if detect_language(path_or_ext)? != SymbolLang::Go {
+        return Err(SymbolError::UnsupportedLanguage(redact_path(path_or_ext)));
+    }
+    extract_symbol_impl(
+        path_or_ext,
+        source_text,
+        qualified_name,
+        false,
+        GoDirectiveMode::LegacyV020,
+    )
 }
 
 fn extract_symbol_impl(
@@ -370,23 +405,24 @@ fn extract_symbol_impl(
     source_text: &str,
     query: &str,
     allow_bare_fallback: bool,
+    mode: GoDirectiveMode,
 ) -> Result<SymbolExtraction, SymbolError> {
     validate_symbol_name(query)?;
     let lang = detect_language(path_or_ext)?;
     let normalized = normalize_line_endings(source_text);
-    let raw_items = scan_raw_symbols(lang, &normalized)?;
+    let raw_items = scan_raw_symbols_with_mode(lang, &normalized, mode)?;
 
     let exact: Vec<&RawSymbol> = raw_items
         .iter()
         .filter(|sym| sym.qualified_name == query)
         .collect();
-    if let Some(res) = resolve_raw_matches(lang, &normalized, query, exact) {
+    if let Some(res) = resolve_raw_matches(lang, &normalized, query, exact, mode) {
         return res;
     }
 
     if allow_bare_fallback {
         let bare: Vec<&RawSymbol> = raw_items.iter().filter(|sym| sym.name == query).collect();
-        if let Some(res) = resolve_raw_matches(lang, &normalized, query, bare) {
+        if let Some(res) = resolve_raw_matches(lang, &normalized, query, bare, mode) {
             return res;
         }
     }
@@ -399,13 +435,14 @@ fn resolve_raw_matches(
     normalized: &str,
     query: &str,
     matches: Vec<&RawSymbol>,
+    mode: GoDirectiveMode,
 ) -> Option<Result<SymbolExtraction, SymbolError>> {
     match matches.len() {
         0 => None,
         1 => matches
             .into_iter()
             .next()
-            .map(|sym| Ok(finalize_extraction(lang, normalized, sym.clone()))),
+            .map(|sym| Ok(finalize_extraction(lang, normalized, sym.clone(), mode))),
         _ => {
             let mut candidates: Vec<String> = matches
                 .into_iter()
@@ -426,17 +463,24 @@ fn resolve_raw_matches(
     }
 }
 
-fn scan_raw_symbols(lang: SymbolLang, normalized: &str) -> Result<Vec<RawSymbol>, SymbolError> {
+fn scan_raw_symbols_with_mode(
+    lang: SymbolLang,
+    normalized: &str,
+    mode: GoDirectiveMode,
+) -> Result<Vec<RawSymbol>, SymbolError> {
     let lines = LineIndex::new(normalized);
     let all_tokens = lex(lang, normalized)?;
-    let toks = build_significant_tokens(lang, normalized, &all_tokens);
+    let toks = build_significant_tokens(lang, normalized, &all_tokens, mode);
     let delim_matches = compute_delim_matches(normalized, &toks)?;
     let mut budget = ScanBudget::new();
     match lang {
         SymbolLang::Rust => extract_rust(normalized, &lines, &toks, &delim_matches, &mut budget),
         SymbolLang::Go => {
-            let mut items = extract_go(normalized, &lines, &toks, &delim_matches, &mut budget)?;
-            attach_go_linknames(normalized, &lines, &all_tokens, &mut items);
+            let mut items =
+                extract_go(normalized, &lines, &toks, &delim_matches, mode, &mut budget)?;
+            if mode == GoDirectiveMode::Current {
+                attach_go_linknames(normalized, &lines, &all_tokens, &mut items);
+            }
             Ok(items)
         }
     }
@@ -550,12 +594,17 @@ fn build_raw_body(text: &str, item: &RawSymbol) -> String {
     raw_body
 }
 
-fn finalize_extraction(lang: SymbolLang, text: &str, item: RawSymbol) -> SymbolExtraction {
+fn finalize_extraction(
+    lang: SymbolLang,
+    text: &str,
+    item: RawSymbol,
+    mode: GoDirectiveMode,
+) -> SymbolExtraction {
     let raw_body = build_raw_body(text, &item);
     let sha256 = sha256_normalized(&raw_body);
     let norm_body = match lang {
         SymbolLang::Rust => normalize_rust(&raw_body),
-        SymbolLang::Go => normalize_go_for_symbol(&raw_body, Some(&item.qualified_name)),
+        SymbolLang::Go => normalize_go_for_symbol(&raw_body, Some(&item.qualified_name), mode),
     };
     let normalized_sha256 = sha256_normalized(&norm_body);
     SymbolExtraction {
@@ -1069,7 +1118,12 @@ fn scan_escaped_quote(bytes: &[u8], mut i: usize, quote: u8) -> usize {
 /// Filter tokens to code tokens in one linear pass while attaching leading
 /// Rust outer doc comments (`///`, `/** */`) or Go declaration-bound `//go:`
 /// directives across intervening blank lines and ordinary comments.
-fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> Vec<SigTok> {
+fn build_significant_tokens(
+    lang: SymbolLang,
+    text: &str,
+    tokens: &[Token],
+    mode: GoDirectiveMode,
+) -> Vec<SigTok> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut pending_start: Option<usize> = None;
 
@@ -1083,8 +1137,9 @@ fn build_significant_tokens(lang: SymbolLang, text: &str, tokens: &[Token]) -> V
             }
             TokenKind::Directive
                 if lang == SymbolLang::Go
-                    && is_go_declaration_directive(tok.slice(text))
-                    && go_linkname_target(tok.slice(text)).is_none() =>
+                    && (mode == GoDirectiveMode::LegacyV020
+                        || (is_go_declaration_directive(tok.slice(text))
+                            && go_linkname_target(tok.slice(text)).is_none())) =>
             {
                 if pending_start.is_none() {
                     pending_start = Some(tok.start);
@@ -1771,8 +1826,15 @@ fn extract_go(
     lines: &LineIndex,
     toks: &[SigTok],
     delim_matches: &[usize],
+    mode: GoDirectiveMode,
     budget: &mut ScanBudget,
 ) -> Result<Vec<RawSymbol>, SymbolError> {
+    let ctx = GoScanCtx {
+        text,
+        lines,
+        toks,
+        mode,
+    };
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
@@ -1782,9 +1844,7 @@ fn extract_go(
             "func" => i = handle_go_func(text, lines, toks, delim_matches, i, budget, &mut out)?,
             "type" => {
                 i = handle_go_group_or_single(
-                    text,
-                    lines,
-                    toks,
+                    &ctx,
                     delim_matches,
                     i,
                     GoDecl::Type,
@@ -1794,9 +1854,7 @@ fn extract_go(
             }
             "const" => {
                 i = handle_go_group_or_single(
-                    text,
-                    lines,
-                    toks,
+                    &ctx,
                     delim_matches,
                     i,
                     GoDecl::Const,
@@ -1806,9 +1864,7 @@ fn extract_go(
             }
             "var" => {
                 i = handle_go_group_or_single(
-                    text,
-                    lines,
-                    toks,
+                    &ctx,
                     delim_matches,
                     i,
                     GoDecl::Var,
@@ -2040,6 +2096,7 @@ struct GoScanCtx<'a> {
     text: &'a str,
     lines: &'a LineIndex,
     toks: &'a [SigTok],
+    mode: GoDirectiveMode,
 }
 
 fn collect_go_group_shared_directives(
@@ -2090,17 +2147,17 @@ fn emit_go_group_specs(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_go_group_or_single(
-    text: &str,
-    lines: &LineIndex,
-    toks: &[SigTok],
+    ctx: &GoScanCtx<'_>,
     delim_matches: &[usize],
     kw_idx: usize,
     decl: GoDecl,
     budget: &mut ScanBudget,
     out: &mut Vec<RawSymbol>,
 ) -> Result<usize, SymbolError> {
+    let text = ctx.text;
+    let lines = ctx.lines;
+    let toks = ctx.toks;
     let is_type = decl == GoDecl::Type;
     let block_start = toks[kw_idx].attached_start;
     if toks.get(kw_idx + 1).map(|t| t.slice(text)) == Some("(") {
@@ -2137,14 +2194,16 @@ fn handle_go_group_or_single(
                 .iter()
                 .any(|t| t.kind() == TokenKind::Ident && t.slice(text) == "iota")
                 || specs.iter().any(|(_, _, has_eq)| !has_eq));
-        let shared = if !anchor_whole_block && block_start < toks[kw_idx].start() {
+        let shared = if ctx.mode == GoDirectiveMode::Current
+            && !anchor_whole_block
+            && block_start < toks[kw_idx].start()
+        {
             collect_go_group_shared_directives(text, block_start, toks[kw_idx].start())?
         } else {
             None
         };
-        let ctx = GoScanCtx { text, lines, toks };
         emit_go_group_specs(
-            &ctx,
+            ctx,
             &specs,
             (block_start, toks[close_idx].end()),
             anchor_whole_block,
@@ -2244,7 +2303,7 @@ mod tests {
             ),
         ];
         for (label, src) in cases {
-            let items = scan_raw_symbols(SymbolLang::Go, src)?;
+            let items = scan_raw_symbols_with_mode(SymbolLang::Go, src, GoDirectiveMode::Current)?;
             assert!(!items.is_empty(), "{label}");
             for item in items {
                 assert_eq!(

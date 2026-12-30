@@ -933,15 +933,72 @@ fn go_foreign_linkname_embedded_dedup_and_trailing_linkname_reverify() -> TestRe
     let emb_sym = extract_symbol("emb.go", embedded, "F")?;
     assert_eq!(emb_sym.raw_body.matches("//go:linkname F q.Old").count(), 1);
 
-    // iota const block with foreign leading linkname must not share normalized_sha256 across A and B.
+    // iota const block with foreign leading linkname must not share normalized_sha256 across A and B,
+    // while untargeted A and C still share the same normalized_sha256.
     let iota_src =
-        "package p\n//go:noinline\n//go:linkname B q.Old\nconst (\n    A = iota\n    B\n)\n";
+        "package p\n//go:noinline\n//go:linkname B q.Old\nconst (\n    A = iota\n    B\n    C\n)\n";
     let iota_syms = list_symbols("iota_link.go", iota_src)?;
-    assert_eq!(iota_syms.len(), 2);
+    assert_eq!(iota_syms.len(), 3);
+    assert_eq!(
+        iota_syms[0].normalized_sha256, iota_syms[2].normalized_sha256,
+        "iota A and C should share normalized hash when linkname targets only B"
+    );
     assert_ne!(
         iota_syms[0].normalized_sha256, iota_syms[1].normalized_sha256,
         "iota A and B must not share normalized hash when linkname targets B"
     );
+    Ok(())
+}
+
+#[test]
+fn v020_go_anchor_with_leading_generate_stays_valid_when_file_unchanged() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let before = "package p\n//go:generate go run gen.go\nfunc F() {}\n";
+    let legacy_sha = "217f2662c5c39dfe5b161c04a156e75777278490d90eaeb8e7219e90adb34ccc";
+    let file_path = dir.path().join("gen.go");
+    fs::write(&file_path, before)?;
+
+    let valid_note = build_sample_note(
+        SourceKind::Code,
+        "gen.go",
+        &sha256_normalized(before),
+        Vec::new(),
+        Some(SymbolRef {
+            name: "F".to_owned(),
+            sha256: legacy_sha.to_owned(),
+            normalized_sha256: legacy_sha.to_owned(),
+        }),
+        Label::Why,
+    )?;
+    assert_eq!(check_at(dir.path(), &valid_note)?, Verdict::Valid);
+
+    // Tampered hashes on an unchanged file still fail closed.
+    let tampered_note = build_sample_note(
+        SourceKind::Code,
+        "gen.go",
+        &sha256_normalized(before),
+        Vec::new(),
+        Some(SymbolRef {
+            name: "F".to_owned(),
+            sha256: "0".repeat(64),
+            normalized_sha256: "0".repeat(64),
+        }),
+        Label::Why,
+    )?;
+    assert!(matches!(
+        check_at(dir.path(), &tampered_note)?,
+        Verdict::PointersOnly { .. }
+    ));
+
+    // Editing the function invalidates the v0.2.0 anchor.
+    fs::write(
+        &file_path,
+        "package p\n//go:generate go run gen.go\nfunc F() { _ = 1 }\n",
+    )?;
+    assert!(matches!(
+        check_at(dir.path(), &valid_note)?,
+        Verdict::PointersOnly { .. }
+    ));
     Ok(())
 }
 
