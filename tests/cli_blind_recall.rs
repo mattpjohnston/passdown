@@ -322,6 +322,8 @@ fn blind_prompt_fail_closed_for_drifted_wrong_and_withdrawn_notes() -> Result<()
         "wrong note leaked hidden body: {wrong_ctx}"
     );
 
+    // Query retained tombstone ID/path tokens so abstention proves Withdrawn exclusion itself
+    // rather than an empty body failing to score.
     let withdrawn_out = run_hook(
         "claude",
         "UserPromptSubmit",
@@ -330,7 +332,7 @@ fn blind_prompt_fail_closed_for_drifted_wrong_and_withdrawn_notes() -> Result<()
             "hook_event_name": "UserPromptSubmit",
             "session_id": "s-safety-3",
             "cwd": cwd,
-            "prompt": "quarantined audit retention policy"
+            "prompt": "withdrawn audit sink"
         }),
     )?;
     assert_eq!(withdrawn_out, json!({}));
@@ -468,7 +470,7 @@ fn blind_prompt_non_prompt_events_and_agy_pre_invocation() -> Result<(), Box<dyn
 #[test]
 fn blind_prompt_does_not_leak_unrelated_branch_handoff() -> Result<(), Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
-    let (repo, data) = setup_project(tmp.path(), "feat/other-branch")?;
+    let (repo, data) = setup_project(tmp.path(), "feat/different")?;
     let cwd = path_str(&repo)?;
     seed_blind_recall_corpus(&repo, &data)?;
     keep_note(
@@ -477,7 +479,7 @@ fn blind_prompt_does_not_leak_unrelated_branch_handoff() -> Result<(), Box<dyn E
         &FixtureNote {
             id: "handoff-other",
             label: "handoff",
-            pin: "branch=feat/other-branch",
+            pin: "branch=feat/different",
             src: "src/work.rs",
             file_text: "pub fn finish_settlement_migration() {}\n",
             quote: "pub fn finish_settlement_migration() {}",
@@ -485,8 +487,9 @@ fn blind_prompt_does_not_leak_unrelated_branch_handoff() -> Result<(), Box<dyn E
         },
     )?;
 
+    // On main (include_handoff = false): must stay silent.
     write_file(&repo.join(".git/HEAD"), "ref: refs/heads/main\n")?;
-    let out = run_hook(
+    let main_out = run_hook(
         "claude",
         "UserPromptSubmit",
         &data,
@@ -497,6 +500,87 @@ fn blind_prompt_does_not_leak_unrelated_branch_handoff() -> Result<(), Box<dyn E
             "prompt": "settlement migration backfill ledger reconciliation"
         }),
     )?;
-    assert_eq!(out, json!({}));
+    assert_eq!(main_out, json!({}));
+
+    // On another feature branch feat/a (include_handoff = true): must STILL stay silent!
+    write_file(&repo.join(".git/HEAD"), "ref: refs/heads/feat/a\n")?;
+    let other_feat_out = run_hook(
+        "claude",
+        "UserPromptSubmit",
+        &data,
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s-feat-a",
+            "cwd": cwd,
+            "prompt": "settlement migration backfill ledger reconciliation"
+        }),
+    )?;
+    assert_eq!(other_feat_out, json!({}));
+
+    // On the matching feature branch feat/different: Tier-1 branch_handoff still delivers.
+    write_file(&repo.join(".git/HEAD"), "ref: refs/heads/feat/different\n")?;
+    let matching_feat_out = run_hook(
+        "claude",
+        "UserPromptSubmit",
+        &data,
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s-feat-diff",
+            "cwd": cwd,
+            "prompt": "status update"
+        }),
+    )?;
+    let ctx = matching_feat_out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("expected matching branch handoff")?;
+    assert!(ctx.contains("handoff-other"), "{ctx}");
+    Ok(())
+}
+
+#[test]
+fn already_shown_tier1_match_still_suppresses_fresh_tier2b_candidate() -> Result<(), Box<dyn Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let cwd = path_str(&repo)?;
+    seed_blind_recall_corpus(&repo, &data)?;
+
+    let first = run_hook(
+        "claude",
+        "UserPromptSubmit",
+        &data,
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s-t1-shown",
+            "cwd": cwd,
+            "prompt": "inspect src/export/csv.rs"
+        }),
+    )?;
+    assert!(first["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .is_some_and(|ctx| ctx.contains("csv-formula")));
+
+    // Second prompt matches already-shown csv-formula via Tier-1 AND strongly matches
+    // unshown replay-window lexically; Tier-2B must stay silent.
+    let second = run_hook(
+        "claude",
+        "UserPromptSubmit",
+        &data,
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s-t1-shown",
+            "cwd": cwd,
+            "prompt": "inspect src/export/csv.rs for duplicate request replay window"
+        }),
+    )?;
+    assert_eq!(second, json!({}));
+
+    let events = read_events(&repo, &data)?;
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.kind == EventKind::Shown && e.note_id.as_deref() == Some("replay-window")),
+        "fresh Tier-2B candidate must not fire when Tier-1 matched an already-shown note"
+    );
     Ok(())
 }
