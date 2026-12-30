@@ -10,6 +10,7 @@ pub mod note;
 pub mod open_hub;
 pub mod pr_check;
 pub mod project;
+pub mod recall;
 pub mod receipts;
 pub mod render;
 pub mod sanitize;

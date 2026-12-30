@@ -3,10 +3,11 @@
 mod common;
 
 use common::{
-    path_str, run_cli, run_cli_with_stdin, setup_project, synthetic_gh_token, write_file,
+    path_str, read_events, read_status_json, run_cli, run_cli_with_stdin, setup_project,
+    synthetic_gh_token, write_file,
 };
 use passdown::project::load_project;
-use passdown::store::{EventEntry, EventKind, EventLog, HoldSkipReason, MatchSource, ToolClass};
+use passdown::store::{EventEntry, EventKind, HoldSkipReason, MatchSource, ToolClass};
 use serde_json::{json, Value};
 use std::error::Error;
 use std::fmt::Write as _;
@@ -85,25 +86,6 @@ fn run_hook(
         "hook failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
-
-fn read_events(repo: &Path, data: &Path) -> Result<Vec<EventEntry>, Box<dyn Error>> {
-    let (_, _, paths) = load_project(repo, data)?.ok_or("project not found")?;
-    Ok(EventLog::new(paths.state_dir.join("events.jsonl")).read_all()?)
-}
-
-fn read_status_json(repo: &Path, data: &Path) -> Result<Value, Box<dyn Error>> {
-    let out = run_cli(&[
-        "status",
-        "--repo",
-        path_str(repo)?,
-        "--data-dir",
-        path_str(data)?,
-        "--format",
-        "json",
-    ])?;
-    assert!(out.status.success());
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 

@@ -2362,6 +2362,7 @@ pub enum MatchSource {
     PromptText,
     BranchHandoff,
     HoldOnceMap,
+    SemanticLexical,
     Multiple,
 }
 
@@ -2378,6 +2379,7 @@ impl MatchSource {
             Self::PromptText => "prompt_text",
             Self::BranchHandoff => "branch_handoff",
             Self::HoldOnceMap => "hold_once_map",
+            Self::SemanticLexical => "semantic_lexical",
             Self::Multiple => "multiple",
         }
     }
@@ -2836,6 +2838,7 @@ mod tests {
             (MatchSource::PromptText, "prompt_text"),
             (MatchSource::BranchHandoff, "branch_handoff"),
             (MatchSource::HoldOnceMap, "hold_once_map"),
+            (MatchSource::SemanticLexical, "semantic_lexical"),
             (MatchSource::Multiple, "multiple"),
         ] {
             assert_eq!(variant.as_str(), expected);
