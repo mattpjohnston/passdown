@@ -9,6 +9,7 @@
 //! team-shared notes containing `[sources.symbol]` require `v0.2.0+` because
 //! `v0.1.3` deserializes `Source` with `#[serde(deny_unknown_fields)]`.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -139,10 +140,13 @@ pub fn detect_language(path_or_ext: &str) -> Result<SymbolLang, SymbolError> {
 ///   comments), string/char literals verbatim, and collapses other whitespace
 ///   runs to a single ASCII space.
 /// - **Go:** strips ordinary comments (replacing multiline block comments with
-///   `\n` for ASI semantics) while preserving `//go:` compiler directives and
-///   string/rune literals verbatim, drops blank/comment-only lines, trims
-///   leading/trailing horizontal whitespace per line, collapses internal
-///   horizontal whitespace, and preserves `\n` line boundaries.
+///   `\n` for ASI semantics), preserves declaration-bound leading `//go:`
+///   directives and all in-body `//go:` directives, drops leading file/tool
+///   directives (`//go:build`, `//go:debug`, `//go:generate`, and file-level
+///   cgo linker directives), preserves string/rune literals verbatim, drops
+///   blank/comment-only lines, trims leading/trailing horizontal whitespace per
+///   line, collapses internal horizontal whitespace, and preserves `\n` line
+///   boundaries.
 #[must_use]
 pub fn normalize_symbol_body(lang: SymbolLang, raw: &str) -> String {
     let normalized = normalize_line_endings(raw);
@@ -272,15 +276,40 @@ pub fn list_symbols(
     let raw_items = scan_raw_symbols(lang, &normalized)?;
     let mut total_bytes = 0usize;
     let mut out = Vec::with_capacity(raw_items.len());
+    let mut last_hashes: Option<((usize, usize), String, String)> = None;
     for item in raw_items {
-        let body_len = item.end_byte.saturating_sub(item.start_byte);
+        let body_len = raw_symbol_body_len(&item);
         total_bytes = total_bytes.saturating_add(body_len);
         if total_bytes > MAX_LIST_BODY_BYTES {
             return Err(SymbolError::ParseLimitExceeded(
                 "cumulative extracted symbol bodies exceed 32 MiB".to_owned(),
             ));
         }
-        out.push(finalize_extraction(lang, &normalized, item));
+        let extraction = if item.leading_spans.is_empty() {
+            let span = (item.start_byte, item.end_byte);
+            if let Some((_, prev_sha, prev_norm)) =
+                last_hashes.as_ref().filter(|(s, _, _)| *s == span)
+            {
+                let raw_body = build_raw_body(&normalized, &item);
+                SymbolExtraction {
+                    name: item.name,
+                    qualified_name: item.qualified_name,
+                    start_line: item.start_line,
+                    end_line: item.end_line,
+                    raw_body,
+                    sha256: prev_sha.clone(),
+                    normalized_sha256: prev_norm.clone(),
+                }
+            } else {
+                let ext = finalize_extraction(lang, &normalized, item);
+                last_hashes = Some((span, ext.sha256.clone(), ext.normalized_sha256.clone()));
+                ext
+            }
+        } else {
+            last_hashes = None;
+            finalize_extraction(lang, &normalized, item)
+        };
+        out.push(extraction);
     }
     Ok(out)
 }
@@ -402,13 +431,33 @@ struct RawSymbol {
     end_line: usize,
     start_byte: usize,
     end_byte: usize,
+    leading_spans: Vec<(usize, usize)>,
+}
+
+fn raw_symbol_body_len(item: &RawSymbol) -> usize {
+    let mut len = item.end_byte.saturating_sub(item.start_byte);
+    for &(s, e) in &item.leading_spans {
+        len = len.saturating_add(e.saturating_sub(s)).saturating_add(1);
+    }
+    len
+}
+
+fn build_raw_body(text: &str, item: &RawSymbol) -> String {
+    let body = text.get(item.start_byte..item.end_byte).unwrap_or_default();
+    if item.leading_spans.is_empty() {
+        return body.to_owned();
+    }
+    let mut raw_body = String::with_capacity(raw_symbol_body_len(item));
+    for &(s, e) in &item.leading_spans {
+        raw_body.push_str(text.get(s..e).unwrap_or_default());
+        raw_body.push('\n');
+    }
+    raw_body.push_str(body);
+    raw_body
 }
 
 fn finalize_extraction(lang: SymbolLang, text: &str, item: RawSymbol) -> SymbolExtraction {
-    let raw_body = text
-        .get(item.start_byte..item.end_byte)
-        .unwrap_or_default()
-        .to_owned();
+    let raw_body = build_raw_body(text, &item);
     let sha256 = sha256_normalized(&raw_body);
     let norm_body = normalize_symbol_body(lang, &raw_body);
     let normalized_sha256 = sha256_normalized(&norm_body);
@@ -509,10 +558,37 @@ fn push_bounded_symbol(
     end_byte: usize,
     out: &mut Vec<RawSymbol>,
 ) {
+    push_bounded_symbol_with_leading(
+        lines,
+        prefix,
+        sep,
+        name,
+        start_byte,
+        end_byte,
+        Vec::new(),
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_bounded_symbol_with_leading(
+    lines: &LineIndex,
+    prefix: Option<&str>,
+    sep: &str,
+    name: &str,
+    start_byte: usize,
+    end_byte: usize,
+    leading_spans: Vec<(usize, usize)>,
+    out: &mut Vec<RawSymbol>,
+) {
     let Some(qualified_name) = join_path_bounded(prefix, sep, name) else {
         return;
     };
-    let (start_line, end_line) = lines.span_lines(start_byte, end_byte);
+    let line_start = leading_spans
+        .first()
+        .map_or(start_byte, |(s, _)| (*s).min(start_byte));
+    let start_line = lines.line_of(line_start);
+    let end_line = lines.span_lines(start_byte, end_byte).1;
     out.push(RawSymbol {
         name: name.to_owned(),
         qualified_name,
@@ -520,6 +596,7 @@ fn push_bounded_symbol(
         end_line,
         start_byte,
         end_byte,
+        leading_spans,
     });
 }
 
@@ -1804,6 +1881,102 @@ fn parse_go_receiver_type<'a>(
     Ok(last_ident)
 }
 
+fn go_linkname_target(directive: &str) -> Option<&str> {
+    for prefix in ["//go:linknamestd", "//go:linkname"] {
+        if let Some(rest) = directive.strip_prefix(prefix) {
+            if rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) {
+                return rest.split_ascii_whitespace().next();
+            }
+        }
+    }
+    None
+}
+
+type ByteSpan = (usize, usize);
+
+#[derive(Default)]
+struct GoGroupDirectives<'a> {
+    shared: Vec<ByteSpan>,
+    targeted: HashMap<&'a str, Vec<ByteSpan>>,
+}
+
+fn collect_go_group_directives(
+    text: &str,
+    block_start: usize,
+    kw_start: usize,
+) -> Result<GoGroupDirectives<'_>, SymbolError> {
+    let mut dirs = GoGroupDirectives::default();
+    let prefix = text.get(block_start..kw_start).unwrap_or_default();
+    for tok in lex(SymbolLang::Go, prefix)? {
+        if tok.kind != TokenKind::Directive {
+            continue;
+        }
+        let slice = prefix.get(tok.start..tok.end).unwrap_or_default();
+        if !is_go_declaration_directive(slice) {
+            continue;
+        }
+        let span = (block_start + tok.start, block_start + tok.end);
+        if let Some(target) = go_linkname_target(slice) {
+            dirs.targeted.entry(target).or_default().push(span);
+        } else {
+            dirs.shared.push(span);
+        }
+    }
+    Ok(dirs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_go_group_specs(
+    text: &str,
+    lines: &LineIndex,
+    toks: &[SigTok],
+    specs: &[(usize, usize, bool)],
+    block_start: usize,
+    close_end: usize,
+    anchor_whole_block: bool,
+    dirs: &GoGroupDirectives<'_>,
+    budget: &mut ScanBudget,
+    out: &mut Vec<RawSymbol>,
+) -> Result<(), SymbolError> {
+    for &(spec_idx, spec_end, _) in specs {
+        let name = toks[spec_idx].slice(text);
+        if name == "_" {
+            continue;
+        }
+        if anchor_whole_block {
+            push_bounded_symbol(lines, None, "", name, block_start, close_end, out);
+            continue;
+        }
+        let targeted = dirs.targeted.get(name);
+        let has_both = !dirs.shared.is_empty() && targeted.is_some_and(|v| !v.is_empty());
+        let mut matched = Vec::with_capacity(dirs.shared.len() + targeted.map_or(0, Vec::len));
+        for &span in &dirs.shared {
+            budget.step()?;
+            matched.push(span);
+        }
+        if let Some(spans) = targeted {
+            for &span in spans {
+                budget.step()?;
+                matched.push(span);
+            }
+        }
+        if has_both {
+            matched.sort_unstable_by_key(|&(s, _)| s);
+        }
+        push_bounded_symbol_with_leading(
+            lines,
+            None,
+            "",
+            name,
+            toks[spec_idx].attached_start,
+            toks[spec_end].end(),
+            matched,
+            out,
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_go_group_or_single(
     text: &str,
@@ -1846,25 +2019,28 @@ fn handle_go_group_or_single(
                 i += 1;
             }
         }
-        let has_leading_directive = block_start < toks[kw_idx].start();
-        let anchor_whole_block = has_leading_directive
-            || (decl == GoDecl::Const
-                && (toks[kw_idx + 2..close_idx]
-                    .iter()
-                    .any(|t| t.kind() == TokenKind::Ident && t.slice(text) == "iota")
-                    || specs.iter().any(|(_, _, has_eq)| !has_eq)));
-        for (spec_idx, spec_end, _) in specs {
-            let name = toks[spec_idx].slice(text);
-            if name == "_" {
-                continue;
-            }
-            let (start_byte, end_byte) = if anchor_whole_block {
-                (block_start, toks[close_idx].end())
-            } else {
-                (toks[spec_idx].attached_start, toks[spec_end].end())
-            };
-            push_bounded_symbol(lines, None, "", name, start_byte, end_byte, out);
-        }
+        let anchor_whole_block = decl == GoDecl::Const
+            && (toks[kw_idx + 2..close_idx]
+                .iter()
+                .any(|t| t.kind() == TokenKind::Ident && t.slice(text) == "iota")
+                || specs.iter().any(|(_, _, has_eq)| !has_eq));
+        let dirs = if !anchor_whole_block && block_start < toks[kw_idx].start() {
+            collect_go_group_directives(text, block_start, toks[kw_idx].start())?
+        } else {
+            GoGroupDirectives::default()
+        };
+        emit_go_group_specs(
+            text,
+            lines,
+            toks,
+            &specs,
+            block_start,
+            toks[close_idx].end(),
+            anchor_whole_block,
+            &dirs,
+            budget,
+            out,
+        )?;
         return Ok(close_idx + 1);
     }
     let Some(name_tok) = toks

@@ -726,6 +726,76 @@ fn go_mixed_directives_and_added_compiler_pragmas() -> TestResult {
 }
 
 #[test]
+fn go_large_directive_group_scales_linearly_and_isolates_linkname_targets() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut members = String::new();
+    for i in 0..2000 {
+        let _ = writeln!(members, "    V{i} int");
+    }
+    let targeted_before = format!(
+        "package p\n//go:linkname V0 example.com/q.Old\n//go:linkname V1999 example.com/q.Other\nvar (\n{members})\n"
+    );
+    assert!(targeted_before.len() > 20_000);
+    assert_eq!(list_symbols("big_link.go", &targeted_before)?.len(), 2000);
+
+    let link_changed = targeted_before.replace("q.Old", "q.New");
+    assert_symbol_drift(
+        dir.path(),
+        "big_link_v0.go",
+        &targeted_before,
+        &link_changed,
+        "V0",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "big_link_v1.go",
+        &targeted_before,
+        &link_changed,
+        "V1",
+        true,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "big_link_v1999.go",
+        &targeted_before,
+        &link_changed,
+        "V1999",
+        true,
+    )?;
+    let v1_changed = targeted_before.replace("    V1 int", "    V1 string");
+    assert_symbol_drift(
+        dir.path(),
+        "big_link_v0_iso.go",
+        &targeted_before,
+        &v1_changed,
+        "V0",
+        true,
+    )?;
+
+    let shared_before = format!("package p\n//go:notinheap\nvar (\n{members})\n");
+    let shared_after = format!("package p\n//go:notinheap updated\nvar (\n{members})\n");
+    assert_eq!(list_symbols("big_shared.go", &shared_before)?.len(), 2000);
+    assert_symbol_drift(
+        dir.path(),
+        "big_shared_v0.go",
+        &shared_before,
+        &shared_after,
+        "V0",
+        false,
+    )?;
+    assert_symbol_drift(
+        dir.path(),
+        "big_shared_v1999.go",
+        &shared_before,
+        &shared_after,
+        "V1999",
+        false,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn rust_macro_rules_bodies_are_skipped_without_leaking_attrs_or_swallowing_items() -> TestResult {
     let dir = tempfile::tempdir()?;
     let src = r"#[macro_export]
