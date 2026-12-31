@@ -799,18 +799,21 @@ fn round2_regressions_unowned_leaks_ambient_exports_jsx_sep_and_var_splits() -> 
 
     let exp_var = "export declare const f: () => number;\n";
     let priv_var = "declare const f: () => number;\n";
-    // Verify ambient const declarations with or without initializers preserve export.
-    if let Ok(sym) = extract_symbol("amb.ts", "export declare const f = () => 1;\n", "f") {
-        assert!(sym.raw_body.starts_with("export declare const f"));
-        assert_norm_ne(
-            "amb.ts",
-            "f",
-            "export declare const f = () => 1;\n",
-            "declare const f = () => 1;\n",
-        )?;
-    } else {
-        assert_norm_ne("amb.ts", "f", exp_var, priv_var)?;
-    }
+    assert!(extract_symbol("amb.ts", exp_var, "f")?
+        .raw_body
+        .starts_with("export declare const f"));
+    assert_norm_ne("amb.ts", "f", exp_var, priv_var)?;
+    assert!(
+        extract_symbol("amb.ts", "export declare const f = () => 1;\n", "f")?
+            .raw_body
+            .starts_with("export declare const f")
+    );
+    assert_norm_ne(
+        "amb.ts",
+        "f",
+        "export declare const f = () => 1;\n",
+        "declare const f = () => 1;\n",
+    )?;
 
     // Round 2 #3: adjacent jsx_text boundaries stay distinct across comment-only jsx_expression.
     assert_norm_ne(
@@ -832,12 +835,12 @@ fn round2_regressions_unowned_leaks_ambient_exports_jsx_sep_and_var_splits() -> 
         "function View({ x }) { return <p>Hi {x}</p>; }\n",
     )?;
 
-    // Round 2 #4: single owner of span-boundary separation across multi-to-single splits.
+    // Round 2 #4 + Round 3 #5: semicolon-terminated multi-to-single splits normalize identically.
     for kw in ["const", "let", "var"] {
-        let multi = format!("export {kw} f=()=>1,g=()=>2\n");
-        let single = format!("export {kw} g = () => 2\n");
+        let multi = format!("export {kw} f=()=>1,g=()=>2;\n");
+        let single = format!("export {kw} g=()=>2;\n");
         assert_norm_eq("split.js", "g", &multi, &single)?;
-        let no_exp = format!("{kw} g = () => 2\n");
+        let no_exp = format!("{kw} g=()=>2;\n");
         assert_norm_ne("split.js", "g", &multi, &no_exp)?;
     }
     assert_norm_ne(
@@ -846,5 +849,101 @@ fn round2_regressions_unowned_leaks_ambient_exports_jsx_sep_and_var_splits() -> 
         "export const f=()=>1,g=()=>2;\n",
         "export let f=()=>1,g=()=>2;\n",
     )?;
+    Ok(())
+}
+
+#[test]
+fn round3_regressions_modules_jsx_refs_multiline_cmt_and_unowned_fns() -> TestResult {
+    // Round 3 #2: declare module "a" subtrees do not leak unqualified declarations.
+    let mod_decl = "declare module \"a\" { export interface C { x: number } }\n";
+    assert!(matches!(
+        extract_symbol_exact("m.d.ts", mod_decl, "C"),
+        Err(SymbolError::NotFound(_))
+    ));
+    assert!(matches!(
+        extract_symbol("m.d.ts", mod_decl, "C"),
+        Err(SymbolError::NotFound(_))
+    ));
+
+    // Round 3 #3: JSX whitespace preserved (including nested elements and fragments).
+    assert_norm_ne(
+        "ws.jsx",
+        "View",
+        "function View({ x }) { return <p>Hi {x}</p>; }\n",
+        "function View({ x }) { return <p>Hi{x}</p>; }\n",
+    )?;
+    assert_norm_ne(
+        "ws.jsx",
+        "View",
+        "function View({ x }) { return <>Hi {x}</>; }\n",
+        "function View({ x }) { return <>Hi{x}</>; }\n",
+    )?;
+    assert_norm_ne(
+        "ws.jsx",
+        "View",
+        "function View() { return <p><span>a</span> <span>b</span></p>; }\n",
+        "function View() { return <p><span>a</span><span>b</span></p>; }\n",
+    )?;
+    assert_norm_eq(
+        "ws.jsx",
+        "View",
+        "function View({ x }) { return <p>{x}</p>; }\n",
+        "function View({ x }) { return <p>{ x }</p>; }\n",
+    )?;
+
+    // Round 3 #4: html_character_reference preserves NeedsSep boundary across comment-only expr.
+    assert_norm_ne(
+        "ent.jsx",
+        "View",
+        "function View() { return <Box>A{/* note */}&amp;B</Box>; }\n",
+        "function View() { return <Box>A&amp;B</Box>; }\n",
+    )?;
+    assert_norm_eq(
+        "ent.jsx",
+        "View",
+        "function View() { return <Box>A{/* a */}&amp;B</Box>; }\n",
+        "function View() { return <Box>A{/* b */}&amp;B</Box>; }\n",
+    )?;
+
+    // Round 3 #7: multiline JSX comments do not inject ASI newlines.
+    assert_norm_eq(
+        "ml.jsx",
+        "View",
+        "function View({ x }) { return <p>Hi {/* note */}{x}</p>; }\n",
+        "function View({ x }) { return <p>Hi {/*\n note \n*/}{x}</p>; }\n",
+    )?;
+
+    // Round 3 #6: unowned function expressions and arrow callbacks do not leak helper functions.
+    for (path, src) in [
+        (
+            "obj_fn.js",
+            "const obj = { run: function() { function helper() { return 1; } } };\n",
+        ),
+        (
+            "cb.js",
+            "arr.map(() => { function helper() { return 1; } });\n",
+        ),
+    ] {
+        assert!(
+            matches!(
+                extract_symbol_exact(path, src, "helper"),
+                Err(SymbolError::NotFound(_))
+            ),
+            "{path}: unowned helper leaked to exact lookup"
+        );
+        assert!(
+            matches!(
+                extract_symbol(path, src, "helper"),
+                Err(SymbolError::NotFound(_))
+            ),
+            "{path}: unowned helper leaked to bare lookup"
+        );
+    }
+    // Owned wrapped callable still permits nested helper extraction.
+    let owned = "const f = (/* c */ () => { function inner() { return 1; } return inner(); });\n";
+    assert_eq!(
+        extract_symbol_exact("own.js", owned, "f.inner")?.qualified_name,
+        "f.inner"
+    );
     Ok(())
 }

@@ -22,7 +22,7 @@ use crate::section::sha256_normalized;
 use super::{
     check_depth, join_path_bounded, redact_candidate, redact_symbol, ByteSpan, LineIndex,
     ScanBudget, SymbolError, SymbolExtraction, SymbolLang, MAX_AMBIGUITY_CANDIDATES,
-    MAX_NESTING_DEPTH, MAX_SCAN_STEPS,
+    MAX_NESTING_DEPTH,
 };
 
 /// Cooperative wall-clock deadline enforced via progress callback, chunk reads,
@@ -114,13 +114,11 @@ fn parse_with_timeout(
     })?;
     let max_steps = budget.scan.remaining();
     let steps = Cell::new(0usize);
-    let budget_exceeded = Cell::new(false);
     let timed_out = Cell::new(false);
     let mut progress_cb = |_state: &tree_sitter::ParseState| {
         let next = steps.get().saturating_add(1);
         steps.set(next);
         if next > max_steps {
-            budget_exceeded.set(true);
             ControlFlow::Break(())
         } else if Instant::now() >= deadline {
             timed_out.set(true);
@@ -134,7 +132,6 @@ fn parse_with_timeout(
         let next = steps.get().saturating_add(1);
         steps.set(next);
         if next > max_steps {
-            budget_exceeded.set(true);
             return &[];
         }
         if Instant::now() >= deadline {
@@ -151,11 +148,6 @@ fn parse_with_timeout(
     let used_steps = steps.get();
     budget.scan.charge(used_steps)?;
     budget.ticks = budget.ticks.saturating_add(used_steps);
-    if budget_exceeded.get() {
-        return Err(SymbolError::ParseLimitExceeded(format!(
-            "scan exceeded {MAX_SCAN_STEPS} steps"
-        )));
-    }
     if timed_out.get() || Instant::now() >= deadline {
         return Err(SymbolError::ParseLimitExceeded(format!(
             "parse exceeded {} ms deadline",
@@ -673,36 +665,39 @@ fn unwrap_expr_skip_comments<'a>(
     Ok(node)
 }
 
-fn is_callable_init(node: Node<'_>, budget: &mut ExtraBudget) -> Result<bool, SymbolError> {
+fn find_callable_init_node<'a>(
+    node: Node<'a>,
+    budget: &mut ExtraBudget,
+) -> Result<Option<Node<'a>>, SymbolError> {
     let mut cur = node;
     for _ in 0..MAX_CALLABLE_UNWRAP_STEPS {
         budget.step()?;
         match cur.kind() {
             "arrow_function" | "function_expression" | "generator_function" | "function" => {
-                return Ok(true);
+                return Ok(Some(cur));
             }
             "call_expression" => {
                 let Some(func) = cur.child_by_field_name("function") else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 cur = func;
             }
             "member_expression" => {
                 let Some(obj) = cur.child_by_field_name("object") else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 cur = obj;
             }
             "parenthesized_expression" | "as_expression" | "satisfies_expression" => {
                 let Some(inner) = first_non_comment_named_child(cur, budget)? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 cur = inner;
             }
-            _ => return Ok(false),
+            _ => return Ok(None),
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn cjs_export_name<'a>(lhs: Node<'_>, text: &'a str) -> Option<&'a str> {
@@ -723,27 +718,6 @@ fn cjs_export_name<'a>(lhs: Node<'_>, text: &'a str) -> Option<&'a str> {
             .child_by_field_name("property")
             .is_some_and(|p| node_text(p, text) == "exports");
     (is_exports_obj || is_module_exports).then(|| node_text(prop, text))
-}
-
-fn count_named_kind(
-    parent: Node<'_>,
-    target_kind: &str,
-    budget: &mut ExtraBudget,
-) -> Result<usize, SymbolError> {
-    let mut count = 0usize;
-    let mut cur = parent.walk();
-    if cur.goto_first_child() {
-        loop {
-            budget.step()?;
-            if cur.node().kind() == target_kind {
-                count += 1;
-            }
-            if !cur.goto_next_sibling() {
-                break;
-            }
-        }
-    }
-    Ok(count)
 }
 
 fn find_first_child_by_kind<'a>(
@@ -834,7 +808,9 @@ struct JsWalkState<'a> {
     pending_span: Option<PendingSpan>,
     export_prefix_starts: Vec<(usize, usize)>,
     decl_prefixes: Vec<DeclPrefix>,
+    ambient_depths: Vec<usize>,
     pending_class_owner: Option<PendingClassOwner>,
+    pending_fn_owner: Option<PendingClassOwner>,
 }
 
 impl JsWalkState<'_> {
@@ -869,7 +845,7 @@ impl JsWalkState<'_> {
                     frame.pending_decorator_start = None;
                 }
             }
-            "export_statement" => self.visit_export_statement(node, depth, budget)?,
+            "export_statement" => self.visit_export_statement(node, depth),
             "ambient_declaration" => self.visit_ambient_declaration(node, depth, budget)?,
             "lexical_declaration" | "variable_declaration" => {
                 self.visit_var_decl(node, depth, budget)?;
@@ -897,6 +873,17 @@ impl JsWalkState<'_> {
             "class" | "class_expression" if node.is_named() => {
                 return Ok(self.visit_class_expr(node, depth));
             }
+            "function_expression" | "generator_function" | "arrow_function" if node.is_named() => {
+                let matched_owner = self
+                    .pending_fn_owner
+                    .as_ref()
+                    .is_some_and(|p| p.target_node_id == node.id());
+                if matched_owner {
+                    self.pending_fn_owner = None;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
             "internal_module" => {
                 let span = consume_pending_span(&mut self.pending_span, depth, node);
                 if let Some(name_node) = node.child_by_field_name("name") {
@@ -908,7 +895,9 @@ impl JsWalkState<'_> {
             "method_definition" => return Ok(self.visit_method_def(node, depth)),
             "variable_declarator" => self.visit_var_declarator(node, depth, budget)?,
             "assignment_expression" => self.visit_cjs_assignment(node, depth, budget)?,
-            "comment" | "string" | "regex" | "jsx_text" if node.is_named() => return Ok(false),
+            "module" | "comment" | "string" | "regex" | "jsx_text" if node.is_named() => {
+                return Ok(false);
+            }
             _ => {}
         }
         Ok(true)
@@ -920,8 +909,7 @@ impl JsWalkState<'_> {
         outer_start: usize,
         outer_end: usize,
         decl: Node<'_>,
-        budget: &mut ExtraBudget,
-    ) -> Result<(), SymbolError> {
+    ) {
         let dk = decl.kind();
         if is_js_decl_kind(dk) || dk == "ambient_declaration" {
             self.pending_span = Some(PendingSpan {
@@ -932,29 +920,13 @@ impl JsWalkState<'_> {
                 end_byte: outer_end,
             });
         } else if matches!(dk, "lexical_declaration" | "variable_declaration") {
-            if count_named_kind(decl, "variable_declarator", budget)? == 1 {
-                self.pending_span = Some(PendingSpan {
-                    owner_depth,
-                    target_depth: owner_depth + 1,
-                    node_id: decl.id(),
-                    start_byte: outer_start,
-                    end_byte: outer_end,
-                });
-            } else {
-                self.export_prefix_starts.push((owner_depth, outer_start));
-            }
+            self.export_prefix_starts.push((owner_depth, outer_start));
         }
-        Ok(())
     }
 
-    fn visit_export_statement(
-        &mut self,
-        node: Node<'_>,
-        depth: usize,
-        budget: &mut ExtraBudget,
-    ) -> Result<(), SymbolError> {
+    fn visit_export_statement(&mut self, node: Node<'_>, depth: usize) {
         if let Some(decl) = node.child_by_field_name("declaration") {
-            self.wrap_decl_or_vars(depth, node.start_byte(), node.end_byte(), decl, budget)?;
+            self.wrap_decl_or_vars(depth, node.start_byte(), node.end_byte(), decl);
         } else if let Some(val) = node.child_by_field_name("value") {
             if is_js_decl_kind(val.kind()) || val.kind() == "ambient_declaration" {
                 self.pending_span = Some(PendingSpan {
@@ -966,7 +938,6 @@ impl JsWalkState<'_> {
                 });
             }
         }
-        Ok(())
     }
 
     fn visit_ambient_declaration(
@@ -975,9 +946,10 @@ impl JsWalkState<'_> {
         depth: usize,
         budget: &mut ExtraBudget,
     ) -> Result<(), SymbolError> {
+        self.ambient_depths.push(depth);
         let (outer_start, outer_end) = consume_pending_span(&mut self.pending_span, depth, node);
         if let Some(inner) = first_non_comment_named_child(node, budget)? {
-            self.wrap_decl_or_vars(depth, outer_start, outer_end, inner, budget)?;
+            self.wrap_decl_or_vars(depth, outer_start, outer_end, inner);
         }
         Ok(())
     }
@@ -988,31 +960,21 @@ impl JsWalkState<'_> {
         depth: usize,
         budget: &mut ExtraBudget,
     ) -> Result<(), SymbolError> {
-        let (outer_start, outer_end) = consume_pending_span(&mut self.pending_span, depth, node);
+        let (outer_start, _outer_end) = consume_pending_span(&mut self.pending_span, depth, node);
         let Some(first_decl) = find_first_child_by_kind(node, "variable_declarator", budget)?
         else {
             return Ok(());
         };
-        if count_named_kind(node, "variable_declarator", budget)? == 1 {
-            self.pending_span = Some(PendingSpan {
-                owner_depth: depth,
-                target_depth: depth + 1,
-                node_id: first_decl.id(),
-                start_byte: outer_start,
-                end_byte: outer_end,
-            });
-        } else {
-            let prefix_start = self
-                .export_prefix_starts
-                .last()
-                .filter(|&&(d, _)| d + 1 == depth)
-                .map_or(outer_start, |&(_, ps)| ps);
-            self.decl_prefixes.push(DeclPrefix {
-                owner_depth: depth,
-                start_byte: prefix_start,
-                end_byte: first_decl.start_byte(),
-            });
-        }
+        let prefix_start = self
+            .export_prefix_starts
+            .last()
+            .filter(|&&(d, _)| d + 1 == depth)
+            .map_or(outer_start, |&(_, ps)| ps);
+        self.decl_prefixes.push(DeclPrefix {
+            owner_depth: depth,
+            start_byte: prefix_start,
+            end_byte: first_decl.start_byte(),
+        });
         Ok(())
     }
 
@@ -1127,16 +1089,26 @@ impl JsWalkState<'_> {
             .last()
             .filter(|p| p.owner_depth + 1 == depth)
             .map(|p| (p.start_byte, p.end_byte));
-        let (Some(name_node), Some(val_node)) = (
-            node.child_by_field_name("name"),
-            node.child_by_field_name("value"),
-        ) else {
+        let Some(name_node) = node.child_by_field_name("name") else {
             return Ok(());
         };
         if name_node.kind() != "identifier" {
             return Ok(());
         }
         let name = node_text(name_node, self.text);
+        let Some(val_node) = node.child_by_field_name("value") else {
+            if !self.ambient_depths.is_empty() && node.child_by_field_name("type").is_some() {
+                push_extra_symbol(
+                    self.lines,
+                    &self.scopes,
+                    name,
+                    prefix_span,
+                    span,
+                    &mut self.out,
+                );
+            }
+            return Ok(());
+        };
         let unwrapped = unwrap_expr_skip_comments(val_node, budget)?;
         if matches!(unwrapped.kind(), "class" | "class_expression") {
             push_extra_symbol(
@@ -1152,7 +1124,7 @@ impl JsWalkState<'_> {
                 owner_depth: depth,
                 target_node_id: unwrapped.id(),
             });
-        } else if is_callable_init(val_node, budget)? {
+        } else if let Some(fn_node) = find_callable_init_node(val_node, budget)? {
             push_extra_symbol(
                 self.lines,
                 &self.scopes,
@@ -1162,6 +1134,10 @@ impl JsWalkState<'_> {
                 &mut self.out,
             );
             push_child_scope(&mut self.scopes, depth, name);
+            self.pending_fn_owner = Some(PendingClassOwner {
+                owner_depth: depth,
+                target_node_id: fn_node.id(),
+            });
         }
         Ok(())
     }
@@ -1190,9 +1166,13 @@ impl JsWalkState<'_> {
                 owner_depth: depth,
                 target_node_id: unwrapped.id(),
             });
-        } else if is_callable_init(rhs, budget)? {
+        } else if let Some(fn_node) = find_callable_init_node(rhs, budget)? {
             push_extra_symbol(self.lines, &self.scopes, name, None, span, &mut self.out);
             push_child_scope(&mut self.scopes, depth, name);
+            self.pending_fn_owner = Some(PendingClassOwner {
+                owner_depth: depth,
+                target_node_id: fn_node.id(),
+            });
         }
         Ok(())
     }
@@ -1213,7 +1193,9 @@ fn extract_js_like(
         pending_span: None,
         export_prefix_starts: Vec::new(),
         decl_prefixes: Vec::new(),
+        ambient_depths: Vec::new(),
         pending_class_owner: None,
+        pending_fn_owner: None,
     };
     let mut cursor = tree.walk();
     let mut depth = 0usize;
@@ -1250,12 +1232,22 @@ fn extract_js_like(
             {
                 state.decl_prefixes.pop();
             }
+            while state.ambient_depths.last() == Some(&leaving_depth) {
+                state.ambient_depths.pop();
+            }
             if state
                 .pending_class_owner
                 .as_ref()
                 .is_some_and(|p| p.owner_depth == leaving_depth)
             {
                 state.pending_class_owner = None;
+            }
+            if state
+                .pending_fn_owner
+                .as_ref()
+                .is_some_and(|p| p.owner_depth == leaving_depth)
+            {
+                state.pending_fn_owner = None;
             }
             clear_pending_span_on_leave(&mut state.pending_span, leaving_depth);
         })? {
@@ -1511,8 +1503,9 @@ fn is_comment_only_jsx_expression(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum JsxTextState {
+enum JsxChildState {
     None,
+    AfterChild,
     AfterText,
     NeedsSep,
 }
@@ -1524,7 +1517,7 @@ struct JsNormState<'a> {
     prev_end_byte: Option<usize>,
     pending_newline: bool,
     prev_was_jsx_open_brace: bool,
-    jsx_text: JsxTextState,
+    jsx_child: JsxChildState,
     jsx_expr_depths: Vec<usize>,
     raw_state: Option<RawSliceState>,
 }
@@ -1575,9 +1568,13 @@ impl JsNormState<'_> {
             return Ok(false);
         }
         if kind == "jsx_expression" && is_comment_only_jsx_expression(node, budget)? {
-            if self.jsx_text == JsxTextState::AfterText {
-                self.jsx_text = JsxTextState::NeedsSep;
+            if self.jsx_child == JsxChildState::AfterText {
+                self.jsx_child = JsxChildState::NeedsSep;
             }
+            // Advance past multiline JSX comments so internal newlines do not
+            // trigger ASI line-break detection on the next node.
+            self.prev_end_row = Some(node.end_position().row);
+            self.prev_end_byte = Some(node.end_byte());
             return Ok(false);
         }
         if kind == "template_string" {
@@ -1588,7 +1585,7 @@ impl JsNormState<'_> {
                 false,
             );
             self.prev_was_jsx_open_brace = false;
-            self.jsx_text = JsxTextState::None;
+            self.jsx_child = JsxChildState::None;
             self.raw_state = Some(RawSliceState {
                 depth,
                 emit_pos: node.start_byte(),
@@ -1598,12 +1595,15 @@ impl JsNormState<'_> {
             self.prev_end_byte = Some(node.end_byte());
             return Ok(true);
         }
-        if matches!(kind, "string" | "regex" | "jsx_text") {
-            if kind == "jsx_text" {
-                if self.jsx_text == JsxTextState::NeedsSep {
+        if matches!(
+            kind,
+            "string" | "regex" | "jsx_text" | "html_character_reference"
+        ) {
+            if matches!(kind, "jsx_text" | "html_character_reference") {
+                if self.jsx_child == JsxChildState::NeedsSep {
                     self.out.push('\x1f');
                 }
-                self.jsx_text = JsxTextState::AfterText;
+                self.jsx_child = JsxChildState::AfterText;
             } else {
                 self.emit_separator(
                     node.start_position().row,
@@ -1611,7 +1611,7 @@ impl JsNormState<'_> {
                     self.prev_was_jsx_open_brace,
                     false,
                 );
-                self.jsx_text = JsxTextState::None;
+                self.jsx_child = JsxChildState::None;
             }
             self.out.push_str(node_text(node, self.text));
             self.prev_was_jsx_open_brace = false;
@@ -1629,11 +1629,26 @@ impl JsNormState<'_> {
                     self.jsx_expr_depths.last() == Some(&depth.saturating_sub(1));
                 let is_jsx_open = in_jsx_expr_brace && slice == "{";
                 let is_jsx_close = in_jsx_expr_brace && slice == "}";
-                let tight = self.prev_was_jsx_open_brace || is_jsx_close;
+                let in_jsx_tag = node.parent().is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        "jsx_opening_element"
+                            | "jsx_closing_element"
+                            | "jsx_self_closing_element"
+                            | "jsx_fragment"
+                    )
+                });
+                let is_jsx_boundary = self.jsx_child != JsxChildState::None
+                    && (is_jsx_open || (in_jsx_tag && matches!(slice, "<" | "</")));
+                let tight = self.prev_was_jsx_open_brace || is_jsx_close || is_jsx_boundary;
                 self.emit_separator(node.start_position().row, node.start_byte(), tight, tight);
                 self.out.push_str(slice);
                 self.prev_was_jsx_open_brace = is_jsx_open;
-                self.jsx_text = JsxTextState::None;
+                self.jsx_child = if is_jsx_close || (in_jsx_tag && slice == ">") {
+                    JsxChildState::AfterChild
+                } else {
+                    JsxChildState::None
+                };
                 self.prev_end_row = Some(node.end_position().row);
                 self.prev_end_byte = Some(node.end_byte());
             }
@@ -1656,7 +1671,7 @@ fn normalize_js_like_spans(
         prev_end_byte: None,
         pending_newline: false,
         prev_was_jsx_open_brace: false,
-        jsx_text: JsxTextState::None,
+        jsx_child: JsxChildState::None,
         jsx_expr_depths: Vec::new(),
         raw_state: None,
     };
