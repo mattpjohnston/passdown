@@ -948,6 +948,66 @@ fn round3_regressions_modules_jsx_refs_multiline_cmt_and_unowned_fns() -> TestRe
     Ok(())
 }
 
+fn reverify_after_edit(
+    id: &str,
+    rel: &str,
+    sym: &str,
+    before: &str,
+    after: &str,
+) -> Result<String, Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&repo)?;
+    std::fs::create_dir_all(&data)?;
+    let init_status = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&repo)
+        .status()?;
+    assert!(init_status.success());
+    let file_path = repo.join(rel);
+    std::fs::write(&file_path, before)?;
+    let bin = env!("CARGO_BIN_EXE_passdown");
+    let run = |args: &[&str]| -> Result<std::process::Output, Box<dyn Error>> {
+        Ok(std::process::Command::new(bin)
+            .args(args)
+            .current_dir(&repo)
+            .env("PASSDOWN_DATA_DIR", &data)
+            .env("TZ", "UTC")
+            .output()?)
+    };
+    assert!(run(&["init"])?.status.success());
+    let source = format!("code:{rel}");
+    let kept = run(&[
+        "keep",
+        "--id",
+        id,
+        "--label",
+        "why",
+        "--source",
+        &source,
+        "--symbol",
+        sym,
+        "--body",
+        "Regression anchor.",
+        "--today",
+        "2026-12-30",
+    ])?;
+    assert!(
+        kept.status.success(),
+        "keep failed: {}",
+        String::from_utf8_lossy(&kept.stderr)
+    );
+    std::fs::write(&file_path, after)?;
+    let rev = run(&["reverify", "--today", "2026-12-30", id])?;
+    assert!(
+        rev.status.success(),
+        "reverify failed: {}",
+        String::from_utf8_lossy(&rev.stderr)
+    );
+    Ok(String::from_utf8(rev.stdout)?)
+}
+
 #[test]
 fn round4_regressions_self_closing_jsx_and_multiline_prefix_lines() -> TestResult {
     // Round 4 #1: self-closing JSX elements preserve spacing in both JSX and TSX.
@@ -977,59 +1037,37 @@ fn round4_regressions_self_closing_jsx_and_multiline_prefix_lines() -> TestResul
     assert_eq!(sym_after.end_line, 2);
     assert_ne!(sym_before.normalized_sha256, sym_after.normalized_sha256);
 
-    let tmp = tempfile::tempdir()?;
-    let repo = tmp.path().join("repo");
-    let data = tmp.path().join("data");
-    std::fs::create_dir_all(&repo)?;
-    std::fs::create_dir_all(&data)?;
-    let init_status = std::process::Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(&repo)
-        .status()?;
-    assert!(init_status.success());
-    let file_path = repo.join("ml.js");
-    std::fs::write(&file_path, ml_before)?;
-    let bin = env!("CARGO_BIN_EXE_passdown");
-    let run = |args: &[&str]| -> Result<std::process::Output, Box<dyn Error>> {
-        Ok(std::process::Command::new(bin)
-            .args(args)
-            .current_dir(&repo)
-            .env("PASSDOWN_DATA_DIR", &data)
-            .env("TZ", "UTC")
-            .output()?)
-    };
-    assert!(run(&["init"])?.status.success());
-    let kept = run(&[
-        "keep",
-        "--id",
-        "ml-mod-1",
-        "--label",
-        "why",
-        "--source",
-        "code:ml.js",
-        "--symbol",
-        "g",
-        "--body",
-        "Exported callback.",
-        "--today",
-        "2026-12-30",
-    ])?;
-    assert!(
-        kept.status.success(),
-        "keep failed: {}",
-        String::from_utf8_lossy(&kept.stderr)
-    );
-    std::fs::write(&file_path, ml_after)?;
-    let rev = run(&["reverify", "--today", "2026-12-30", "ml-mod-1"])?;
-    assert!(
-        rev.status.success(),
-        "reverify failed: {}",
-        String::from_utf8_lossy(&rev.stderr)
-    );
-    let rev_out = String::from_utf8(rev.stdout)?;
+    let rev_out = reverify_after_edit("ml-mod-1", "ml.js", "g", ml_before, ml_after)?;
     assert!(
         rev_out.contains("export let"),
         "expected reverify snippet to include line 1 'export let', got:\n{rev_out}"
+    );
+    Ok(())
+}
+
+#[test]
+fn round5_regression_multi_declarator_subsequent_start_line() -> TestResult {
+    // Round 5: subsequent declarators in multi-declarator statements report their own start_line
+    // (not line 1) so reverify's 20-line snippet window includes them.
+    let pad = "  // filler\n".repeat(25);
+    let multi_before =
+        format!("export const f = () => {{\n{pad}  return 1;\n}},\n  g = () => 2;\n");
+    let multi_after = multi_before.replace("g = () => 2;", "g = () => 3;");
+    let sym_f = extract_symbol("multi.js", &multi_before, "f")?;
+    let sym_g_before = extract_symbol("multi.js", &multi_before, "g")?;
+    let sym_g_after = extract_symbol("multi.js", &multi_after, "g")?;
+    assert_eq!(sym_f.start_line, 1);
+    assert_eq!(sym_g_before.start_line, 29);
+    assert_eq!(sym_g_after.start_line, 29);
+    assert_ne!(
+        sym_g_before.normalized_sha256,
+        sym_g_after.normalized_sha256
+    );
+
+    let rev_g_out = reverify_after_edit("multi-g-1", "multi.js", "g", &multi_before, &multi_after)?;
+    assert!(
+        rev_g_out.contains("g = () => 3;"),
+        "expected reverify snippet to include g on line 29, got:\n{rev_g_out}"
     );
     Ok(())
 }

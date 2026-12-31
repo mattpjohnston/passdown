@@ -388,6 +388,7 @@ struct DeclPrefix {
     owner_depth: usize,
     start_byte: usize,
     end_byte: usize,
+    first_declarator_seen: bool,
 }
 
 /// Owner binding carried from `variable_declarator` / `assignment_expression`
@@ -448,6 +449,7 @@ fn push_extra_symbol(
     scopes: &[ScopeFrame],
     name: &str,
     prefix_span: Option<ByteSpan>,
+    include_prefix_in_line: bool,
     span: ByteSpan,
     out: &mut Vec<ExtraSymbolRecord>,
 ) {
@@ -459,7 +461,11 @@ fn push_extra_symbol(
         return;
     };
     let (start_byte, end_byte) = span;
-    let report_start = prefix_span.map_or(start_byte, |(ps, _)| ps.min(start_byte));
+    let report_start = if include_prefix_in_line {
+        prefix_span.map_or(start_byte, |(ps, _)| ps.min(start_byte))
+    } else {
+        start_byte
+    };
     let (start_line, end_line) = lines.span_lines(report_start, end_byte);
     out.push(ExtraSymbolRecord {
         name: name.to_owned(),
@@ -598,7 +604,7 @@ fn extract_python(
                 let span = consume_pending_span(&mut pending_span, depth, node);
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = node_text(name_node, text);
-                    push_extra_symbol(lines, &scopes, name, None, span, &mut out);
+                    push_extra_symbol(lines, &scopes, name, None, false, span, &mut out);
                     push_child_scope(&mut scopes, depth, name);
                 } else {
                     descend = false;
@@ -889,7 +895,15 @@ impl JsWalkState<'_> {
                 let span = consume_pending_span(&mut self.pending_span, depth, node);
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = extract_ts_namespace_name(name_node, self.text, budget)?;
-                    push_extra_symbol(self.lines, &self.scopes, &name, None, span, &mut self.out);
+                    push_extra_symbol(
+                        self.lines,
+                        &self.scopes,
+                        &name,
+                        None,
+                        false,
+                        span,
+                        &mut self.out,
+                    );
                     push_child_scope(&mut self.scopes, depth, &name);
                 }
             }
@@ -975,6 +989,7 @@ impl JsWalkState<'_> {
             owner_depth: depth,
             start_byte: prefix_start,
             end_byte: first_decl.start_byte(),
+            first_declarator_seen: false,
         });
         Ok(())
     }
@@ -992,7 +1007,15 @@ impl JsWalkState<'_> {
             return matches!(kind, "class_declaration" | "abstract_class_declaration");
         };
         let name = node_text(name_node, self.text);
-        push_extra_symbol(self.lines, &self.scopes, name, None, span, &mut self.out);
+        push_extra_symbol(
+            self.lines,
+            &self.scopes,
+            name,
+            None,
+            false,
+            span,
+            &mut self.out,
+        );
         if matches!(kind, "class_declaration" | "abstract_class_declaration") {
             self.class_frames.push(ClassFrame {
                 depth: None,
@@ -1071,6 +1094,7 @@ impl JsWalkState<'_> {
             &self.scopes,
             name,
             None,
+            false,
             (start_byte, node.end_byte()),
             &mut self.out,
         );
@@ -1085,11 +1109,18 @@ impl JsWalkState<'_> {
         budget: &mut ExtraBudget,
     ) -> Result<(), SymbolError> {
         let span = consume_pending_span(&mut self.pending_span, depth, node);
-        let prefix_span = self
+        let (prefix_span, include_prefix_in_line) = match self
             .decl_prefixes
-            .last()
+            .last_mut()
             .filter(|p| p.owner_depth + 1 == depth)
-            .map(|p| (p.start_byte, p.end_byte));
+        {
+            Some(p) => {
+                let is_first = !p.first_declarator_seen;
+                p.first_declarator_seen = true;
+                (Some((p.start_byte, p.end_byte)), is_first)
+            }
+            None => (None, false),
+        };
         let Some(name_node) = node.child_by_field_name("name") else {
             return Ok(());
         };
@@ -1104,6 +1135,7 @@ impl JsWalkState<'_> {
                     &self.scopes,
                     name,
                     prefix_span,
+                    include_prefix_in_line,
                     span,
                     &mut self.out,
                 );
@@ -1117,6 +1149,7 @@ impl JsWalkState<'_> {
                 &self.scopes,
                 name,
                 prefix_span,
+                include_prefix_in_line,
                 span,
                 &mut self.out,
             );
@@ -1131,6 +1164,7 @@ impl JsWalkState<'_> {
                 &self.scopes,
                 name,
                 prefix_span,
+                include_prefix_in_line,
                 span,
                 &mut self.out,
             );
@@ -1161,14 +1195,30 @@ impl JsWalkState<'_> {
         };
         let unwrapped = unwrap_expr_skip_comments(rhs, budget)?;
         if matches!(unwrapped.kind(), "class" | "class_expression") {
-            push_extra_symbol(self.lines, &self.scopes, name, None, span, &mut self.out);
+            push_extra_symbol(
+                self.lines,
+                &self.scopes,
+                name,
+                None,
+                false,
+                span,
+                &mut self.out,
+            );
             push_child_scope(&mut self.scopes, depth, name);
             self.pending_class_owner = Some(PendingClassOwner {
                 owner_depth: depth,
                 target_node_id: unwrapped.id(),
             });
         } else if let Some(fn_node) = find_callable_init_node(rhs, budget)? {
-            push_extra_symbol(self.lines, &self.scopes, name, None, span, &mut self.out);
+            push_extra_symbol(
+                self.lines,
+                &self.scopes,
+                name,
+                None,
+                false,
+                span,
+                &mut self.out,
+            );
             push_child_scope(&mut self.scopes, depth, name);
             self.pending_fn_owner = Some(PendingClassOwner {
                 owner_depth: depth,
