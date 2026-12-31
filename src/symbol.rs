@@ -190,6 +190,14 @@ enum GoDirectiveMode {
     LegacyV020,
 }
 
+fn normalize_line_endings_cow(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(normalize_line_endings(text))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// Normalize a symbol body for semantics-preserving, formatting-tolerant hashing.
 ///
 /// Never strips commas in any language:
@@ -219,14 +227,6 @@ enum GoDirectiveMode {
 ///   `comment` subtrees inside substitutions) verbatim, omits extra spaces
 ///   around `{`/`}` inside `jsx_expression` nodes, and falls back to the
 ///   line-normalized input if parsing hits a safety limit.
-fn normalize_line_endings_cow(text: &str) -> Cow<'_, str> {
-    if !text.contains('\r') {
-        Cow::Borrowed(text)
-    } else {
-        Cow::Owned(normalize_line_endings(text))
-    }
-}
-
 #[must_use]
 pub fn normalize_symbol_body(lang: SymbolLang, raw: &str) -> String {
     let normalized = normalize_line_endings_cow(raw);
