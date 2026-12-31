@@ -56,6 +56,8 @@ EXIT_CONFLICT = 3
 
 PROJECT_ID_HEX_LEN = 16
 _PROJECT_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_RULE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
 _SAFE_NOTE_ID_RE = re.compile(r"^[a-z0-9_][a-z0-9_-]{0,63}$")
 _SAFE_DRAFT_ID_RE = re.compile(r"^draft-[a-z0-9_-]{1,58}$")
 _SCP_REMOTE_RE = re.compile(r"^[A-Za-z0-9._-]+@(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):.+$")
@@ -145,6 +147,10 @@ class OfflineError(RuntimeError):
     """Remote repository could not be reached due to network/DNS/connect failure."""
 
 
+class SubprocessTimeoutError(SyncError):
+    """Subprocess exceeded its configured timeout."""
+
+
 class NonFastForwardError(SyncError):
     """Remote branch advanced between fetch and push."""
 
@@ -153,11 +159,13 @@ class NonFastForwardError(SyncError):
         message: str,
         *,
         committed: bool = False,
+        created_commit_sha: str | None = None,
         pre_head: str | None = None,
         pre_vault_bytes: dict[str, bytes | None] | None = None,
     ) -> None:
         super().__init__(message)
         self.committed = committed
+        self.created_commit_sha = created_commit_sha
         self.pre_head = pre_head
         self.pre_vault_bytes = pre_vault_bytes or {}
 
@@ -203,21 +211,41 @@ def _safe_token(text: str, limit: int = 80) -> str:
     return cleaned if len(cleaned) <= limit else cleaned[:limit] + "..."
 
 
+def _strip_query_and_fragment(text: str) -> str:
+    for sep in ("?", "#"):
+        idx = text.find(sep)
+        if idx >= 0:
+            text = text[:idx]
+    return text
+
+
 def _describe_remote(raw: str) -> str:
-    """Return a credential-free, path-safe remote description for diagnostics."""
+    """Return a credential-free, query/fragment-free, path-safe remote description."""
     trimmed = raw.strip()
     scheme_pair = _split_url_scheme(trimmed)
     if scheme_pair is not None:
         scheme, rest = scheme_pair
-        if _ascii_lower(scheme) == "file":
+        scheme_l = _ascii_lower(scheme)
+        if scheme_l == "file":
             return "file://<local>"
-        authority, _, path = rest.partition("/")
+        rest_clean = _strip_query_and_fragment(rest)
+        authority, _, path = rest_clean.partition("/")
         host_port = authority.rsplit("@", 1)[-1]
-        return f"{_ascii_lower(scheme)}://{_safe_token(host_port, 64)}/{_safe_token(path, 80)}" if path else f"{_ascii_lower(scheme)}://{_safe_token(host_port, 64)}"
+        if path:
+            return f"{scheme_l}://{_safe_token(host_port, 64)}/{_safe_token(path, 80)}"
+        return f"{scheme_l}://{_safe_token(host_port, 64)}"
     if _SCP_REMOTE_RE.match(trimmed):
-        after_at = trimmed.split("@", 1)[1]
+        after_at = _strip_query_and_fragment(trimmed.split("@", 1)[1])
         return _safe_token(after_at, 120)
     return "<local-remote>"
+
+
+def _is_non_ff_stderr(stderr_text: str) -> bool:
+    """Match genuine non-fast-forward rejections only (never server hook rejections)."""
+    low = _ascii_lower(stderr_text)
+    if "pre-receive hook" in low or "hook declined" in low:
+        return False
+    return "non-fast-forward" in low or "fetch first" in low or "cannot lock ref" in low
 
 
 def _classify_git_error(stderr_text: str) -> str:
@@ -228,8 +256,10 @@ def _classify_git_error(stderr_text: str) -> str:
         return "host key verification failed"
     if "repository not found" in low or "does not appear to be a git repository" in low:
         return "repository not found"
-    if "non-fast-forward" in low or "fetch first" in low:
+    if _is_non_ff_stderr(stderr_text):
         return "non-fast-forward"
+    if "pre-receive hook" in low or "hook declined" in low:
+        return "server hook rejected"
     if "rejected" in low:
         return "push rejected"
     if "would be overwritten" in low:
@@ -507,24 +537,6 @@ def normalize_remote_url(raw: str, base_dir: Path | None = None) -> str:
     return _strip_trailing_git_and_slashes(_ascii_lower(trimmed))
 
 
-def _canonical_stored_remote(stored: str) -> str:
-    """Preserve already-normalized `project.toml` remote URLs without re-stripping `.git`."""
-    trimmed = stored.strip()
-    if not trimmed:
-        return ""
-    if (
-        trimmed != stored
-        or _split_url_scheme(trimmed) is not None
-        or _is_windows_drive_path(trimmed)
-        or _is_unc_path(trimmed)
-        or _split_scp_url(trimmed)[0] == "scp"
-        or trimmed.startswith(("./", "../", "~/", "~\\"))
-        or "\\" in trimmed
-    ):
-        return normalize_remote_url(trimmed)
-    return trimmed
-
-
 def compute_project_id_from_remote(remote_url: str) -> str | None:
     """Return `sha256("remote:<normalized>")[:16]` matching `src/project.rs`."""
     normalized = normalize_remote_url(remote_url)
@@ -534,11 +546,11 @@ def compute_project_id_from_remote(remote_url: str) -> str | None:
 
 
 def compute_project_id_from_stored_remote(stored_remote_url: str) -> str | None:
-    """Compute `project_id` from a `project.toml` / `meta.toml` `remote_url` without double-normalizing."""
-    canonical = _canonical_stored_remote(stored_remote_url)
-    if not canonical:
+    """Compute `project_id` directly from stored `project.toml`/`meta.toml` `remote_url` without re-normalizing."""
+    cleaned = stored_remote_url.strip()
+    if not cleaned:
         return None
-    return _sha256_hex(f"remote:{canonical}".encode("utf-8"))[:PROJECT_ID_HEX_LEN]
+    return _sha256_hex(f"remote:{cleaned}".encode("utf-8"))[:PROJECT_ID_HEX_LEN]
 
 
 # ---------------------------------------------------------------------------
@@ -1003,7 +1015,7 @@ def run_subprocess_bounded(
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        raise SyncError(f"{label} timed out") from exc
+        raise SubprocessTimeoutError(f"{label} timed out") from exc
     finally:
         t_out.join(timeout=2)
         t_err.join(timeout=2)
@@ -1081,14 +1093,19 @@ def _git(
     if vault is not None:
         cmd.extend(["-C", str(vault)])
     cmd.extend(args)
-    rc, stdout_b, stderr_b = run_subprocess_bounded(
-        cmd,
-        timeout_secs=GIT_TIMEOUT_SECS,
-        max_stdout_bytes=MAX_GIT_OUTPUT_BYTES,
-        max_stderr_bytes=MAX_STDERR_BYTES,
-        label="git",
-        env=_sanitized_env(for_git=True),
-    )
+    try:
+        rc, stdout_b, stderr_b = run_subprocess_bounded(
+            cmd,
+            timeout_secs=GIT_TIMEOUT_SECS,
+            max_stdout_bytes=MAX_GIT_OUTPUT_BYTES,
+            max_stderr_bytes=MAX_STDERR_BYTES,
+            label="git",
+            env=_sanitized_env(for_git=True),
+        )
+    except SubprocessTimeoutError as exc:
+        if allow_offline:
+            raise OfflineError("remote operation timed out") from exc
+        raise
     stderr_s = stderr_b.decode("utf-8", errors="replace")
     if rc != 0:
         if allow_offline and _is_offline_stderr(stderr_s):
@@ -1099,12 +1116,26 @@ def _git(
     return rc, stdout_b, stderr_s
 
 
-def _get_vault_origin_url(vault: Path) -> str:
-    rc, stdout_b, _ = _git(["config", "--local", "--get", "remote.origin.url"], vault=vault, check=False)
-    url = stdout_b.decode("utf-8", errors="replace").strip() if rc == 0 else ""
-    if not url:
-        raise SyncError("vault repository has no configured 'origin' remote")
-    return url
+def _get_vault_effective_urls(vault: Path) -> tuple[list[str], list[str]]:
+    """Return resolved `(fetch_urls, push_urls)` for `origin` (honoring pushurl/insteadOf/pushInsteadOf)."""
+    rc_f, fetch_b, _ = _git(["remote", "get-url", "--all", "origin"], vault=vault, check=False)
+    fetch_urls = [line.strip() for line in fetch_b.decode("utf-8", errors="replace").splitlines() if line.strip()] if rc_f == 0 else []
+    if not fetch_urls:
+        raise SyncError("vault repository has no configured 'origin' fetch URL")
+    rc_p, push_b, _ = _git(["remote", "get-url", "--push", "--all", "origin"], vault=vault, check=False)
+    push_urls = [line.strip() for line in push_b.decode("utf-8", errors="replace").splitlines() if line.strip()] if rc_p == 0 else []
+    if not push_urls:
+        raise SyncError("vault repository has no configured 'origin' push URL")
+    return fetch_urls, push_urls
+
+
+def _validate_vault_remotes(vault: Path, *, allow_local_remote: bool) -> tuple[list[str], list[str]]:
+    fetch_urls, push_urls = _get_vault_effective_urls(vault)
+    for url in fetch_urls:
+        validate_remote_transport(url, allow_local_remote=allow_local_remote)
+    for url in push_urls:
+        validate_remote_transport(url, allow_local_remote=allow_local_remote)
+    return fetch_urls, push_urls
 
 
 def _get_vault_branch(vault: Path) -> str:
@@ -1158,26 +1189,40 @@ def _parse_porcelain_z(raw: bytes) -> list[tuple[str, str]]:
 
 
 def _inspect_vault_status(vault: Path) -> tuple[list[str], set[str]]:
-    """Return `(disallowed_dirty_tracked, allowlisted_uncommitted_paths)`."""
+    """Return `(disallowed_dirty, allowlisted_recoverable)` from strict porcelain-z parsing."""
     _, status_b, _ = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], vault=vault)
-    disallowed_dirty: list[str] = []
-    allowlisted_dirty: set[str] = set()
+    disallowed: list[str] = []
+    allowlisted_recoverable: set[str] = set()
     for code, rel in _parse_porcelain_z(status_b):
         if rel == ".conflicts" or rel.startswith(".conflicts/"):
             continue
-        if _STAGED_PATH_RE.match(rel):
-            allowlisted_dirty.add(rel)
+        x_code = code[0] if len(code) >= 1 else " "
+        # Refuse any pre-staged index entry, deletion, rename, copy, or unmerged state.
+        if x_code not in (" ", "?") or "D" in code or "R" in code or "C" in code or "U" in code or code in ("AA", "DD"):
+            disallowed.append(rel)
+            continue
+        if code in ("??", " M") and _STAGED_PATH_RE.match(rel):
+            allowlisted_recoverable.add(rel)
             continue
         if code != "??":
-            disallowed_dirty.append(rel)
-    return disallowed_dirty, allowlisted_dirty
+            disallowed.append(rel)
+    return disallowed, allowlisted_recoverable
 
 
-def _check_vault_clean(vault: Path) -> set[str]:
-    disallowed_dirty, allowlisted_dirty = _inspect_vault_status(vault)
-    if disallowed_dirty:
-        raise SyncError("vault working tree has uncommitted non-allowlisted tracked changes")
-    return allowlisted_dirty
+def _check_vault_clean(vault: Path, *, allow_recoverable: bool = True) -> set[str]:
+    disallowed, allowlisted_recoverable = _inspect_vault_status(vault)
+    if disallowed:
+        raise SyncError("vault working tree has disallowed staged, deleted, renamed, or uncommitted changes")
+    if not allow_recoverable:
+        tracked_mod = [p for p in allowlisted_recoverable if _is_tracked_in_index(vault, p)]
+        if tracked_mod:
+            raise SyncError("vault working tree has uncommitted tracked changes")
+    return allowlisted_recoverable
+
+
+def _is_tracked_in_index(vault: Path, rel_path: str) -> bool:
+    rc, _, _ = _git(["ls-files", "--error-unmatch", "--", rel_path], vault=vault, check=False)
+    return rc == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1256,9 +1301,11 @@ def scan_payload_fail_closed(
             has_secret_finding = True
         else:
             has_pii_finding = True
-        finding_labels.append(f"{sev}:{_safe_token(field, 40)}:{_safe_token(rule, 48)}")
+        safe_rule = rule if _SAFE_RULE_RE.match(rule) else "rule"
+        finding_labels.append(f"{sev}:{safe_rule}")
 
-    detail = ", ".join(finding_labels[:6]) if finding_labels else "blocked"
+    summary_suffix = ", ".join(finding_labels[:6]) if finding_labels else "blocked"
+    detail = f"{len(findings)} finding(s): {summary_suffix}"
     if report["has_secrets"] or has_secret_finding:
         raise SyncError(f"secret blocked in {label} ({detail})")
     if scan_kind == "draft" and (report["has_personal_details"] or has_pii_finding):
@@ -1528,12 +1575,12 @@ def _plan_artifact_dir(
             continue
 
         assert lbytes is not None and vbytes is not None
-        if lbytes == vbytes:
+        if lbytes == vbytes or (spec.kind == "guard" and _strict_equal(lmeta, vmeta)):
             if spec.kind == "note":
                 next_base_hashes[item_id] = _sha256_hex(lbytes)
             if rel_vault in allowlisted_dirty:
                 actions.append(
-                    FileAction(spec.kind, pid, item_id, "push", rel_vault, target_local, target_vault, None, lbytes, write_vault=False, scan_kind=spec.scan_kind, summary=f"stage {spec.kind} {pid}/{item_id} (interrupted vault write)")
+                    FileAction(spec.kind, pid, item_id, "push", rel_vault, target_local, target_vault, None, vbytes if spec.kind == "guard" else lbytes, write_vault=False, scan_kind=spec.scan_kind, summary=f"stage {spec.kind} {pid}/{item_id} (interrupted vault write)")
                 )
             continue
 
@@ -1624,7 +1671,7 @@ def _load_vault_meta(project_dir: Path, project_id: str) -> tuple[dict[str, Any]
         raise SyncError(f"vault meta.toml for {project_id} is missing remote_url")
     if compute_project_id_from_stored_remote(remote_url) != project_id:
         raise SyncError(f"vault project {project_id} remote_url does not match remote-normalized project_id")
-    meta["remote_url"] = _canonical_stored_remote(remote_url)
+    meta["remote_url"] = remote_url.strip()
     if meta.get("label") is not None and not isinstance(meta.get("label"), str):
         raise SyncError(f"vault meta.toml for {project_id} has invalid label")
     meta["dismissed_review_ids"] = _validate_dismissed_ids(meta.get("dismissed_review_ids"), f"vault meta.toml ({project_id})")
@@ -1647,9 +1694,33 @@ def _check_project_eligibility(project_id: str, cfg: dict[str, Any]) -> tuple[bo
     return True, None
 
 
-def _vault_scope_key(origin_url: str, branch: str) -> str:
-    norm_origin = normalize_remote_url(origin_url)
-    return _sha256_hex(f"{norm_origin}\0{branch}".encode("utf-8"))[:16]
+def _canonical_vault_scope_url(vault_dir: Path, raw_url: str) -> str:
+    """Compute vault identity preserving exact case and `.git` suffix (never project URL normalization)."""
+    trimmed = raw_url.strip()
+    scheme_pair = _split_url_scheme(trimmed)
+    if scheme_pair is not None:
+        scheme, rest = scheme_pair
+        scheme_l = _ascii_lower(scheme)
+        if scheme_l == "file":
+            after_lh = _strip_prefix_ignore_ascii_case(rest, "localhost/")
+            path_part = ("/" + after_lh) if after_lh is not None else rest
+            path_part = _strip_query_and_fragment(path_part)
+            resolved = os.path.realpath(path_part if os.path.isabs(path_part) else os.path.join(str(vault_dir), path_part))
+            return f"file://{resolved}"
+        rest_clean = _strip_query_and_fragment(rest)
+        authority, slash, path = rest_clean.partition("/")
+        host_port = authority.rsplit("@", 1)[-1]
+        return f"{scheme_l}://{host_port}{slash}{path}"
+    if _SCP_REMOTE_RE.match(trimmed):
+        cleaned = _strip_query_and_fragment(trimmed)
+        return cleaned.split("@", 1)[1]
+    resolved = os.path.realpath(trimmed if os.path.isabs(trimmed) else os.path.join(str(vault_dir), trimmed))
+    return resolved
+
+
+def _vault_scope_key(vault_dir: Path, fetch_urls: Sequence[str], branch: str) -> str:
+    canonical_urls = "\n".join(_canonical_vault_scope_url(vault_dir, u) for u in fetch_urls)
+    return _sha256_hex(f"{canonical_urls}\0{branch}".encode("utf-8"))[:16]
 
 
 def _sync_state_path(data_dir: Path, scope_key: str, project_id: str) -> Path:
@@ -1665,8 +1736,11 @@ def _load_note_base_hashes(data_dir: Path, scope_key: str, branch: str, project_
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise SyncError(f"corrupt sync-state for {project_id}; delete sync-state/{scope_key}/{project_id}.json to fall back to conflict quarantine") from exc
-    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
-        raise SyncError(f"invalid sync-state schema for {project_id}")
+    if not isinstance(data, dict):
+        raise SyncError(f"invalid sync-state object for {project_id}")
+    sv = data.get("schema_version")
+    if type(sv) is not int or sv != SCHEMA_VERSION:
+        raise SyncError(f"invalid sync-state schema_version for {project_id}")
     if data.get("vault_scope") != scope_key or data.get("branch") != branch:
         raise SyncError(f"sync-state scope mismatch for {project_id}")
     notes = data.get("notes")
@@ -1674,8 +1748,9 @@ def _load_note_base_hashes(data_dir: Path, scope_key: str, branch: str, project_
         raise SyncError(f"invalid sync-state notes map for {project_id}")
     out: dict[str, str] = {}
     for k, v in notes.items():
-        if not isinstance(k, str) or not isinstance(v, str) or len(v) != 64:
+        if not isinstance(k, str) or not isinstance(v, str) or not _SHA256_HEX_RE.match(v):
             raise SyncError(f"invalid sync-state entry for {project_id}")
+        _validate_id(k, _SAFE_NOTE_ID_RE, f"sync-state note id ({project_id})")
         out[k] = v
     return out
 
@@ -1707,6 +1782,8 @@ def _plan_project_meta_sync(
     local_dismissed = _validate_dismissed_ids(local_cfg.get("dismissed_review_ids"), f"project.toml ({pid})") if local_cfg is not None else []
     vault_dismissed = vault_meta["dismissed_review_ids"] if vault_meta is not None else []
     merged_dismissed = sorted(set(local_dismissed) | set(vault_dismissed))
+    if len(merged_dismissed) > MAX_DISMISSED_IDS:
+        raise SyncError(f"merged dismissed_review_ids for {pid} exceeds maximum count of {MAX_DISMISSED_IDS}")
 
     local_label = local_cfg.get("label") if local_cfg is not None else None
     if local_label is not None and not isinstance(local_label, str):
@@ -1718,7 +1795,7 @@ def _plan_project_meta_sync(
     eff_local_label = local_label if (isinstance(local_label, str) and local_label) else eff_vault_label
 
     if local_cfg is not None:
-        canonical_remote = _canonical_stored_remote(str(local_cfg["remote_url"]))
+        canonical_remote = str(local_cfg["remote_url"]).strip()
     else:
         assert vault_meta is not None
         canonical_remote = vault_meta["remote_url"]
@@ -1862,18 +1939,20 @@ def _list_backups(data_dir: Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _verify_staged_paths(vault: Path) -> list[str]:
+def _verify_staged_paths(vault: Path, allowed_set: set[str]) -> list[str]:
     _, staged_b, _ = _git(["diff", "--cached", "--name-only", "-z"], vault=vault)
     staged = [entry.decode("utf-8", errors="replace") for entry in staged_b.split(b"\x00") if entry]
     for rel in staged:
-        if not _STAGED_PATH_RE.match(rel) or rel.startswith(".conflicts/"):
+        if not _STAGED_PATH_RE.match(rel) or rel.startswith(".conflicts/") or rel not in allowed_set:
             _git(["reset", "--", rel], vault=vault, check=False)
             raise SyncError("refusing to commit unexpected or disallowed path in vault")
-    return staged
+    if set(staged) != allowed_set:
+        raise SyncError("staged file set does not match exact planned set")
+    return sorted(staged)
 
 
-def _commit_cmd_with_identity(vault: Path, message: str) -> list[str]:
-    cmd = ["commit", "-m", message]
+def _commit_cmd_with_identity(vault: Path, message: str, paths: Sequence[str]) -> list[str]:
+    cmd = ["commit", "--only", "-m", message, "--", *paths]
     rc_n, name_b, _ = _git(["config", "--get", "user.name"], vault=vault, check=False)
     rc_e, email_b, _ = _git(["config", "--get", "user.email"], vault=vault, check=False)
     if rc_n != 0 or not name_b.strip() or rc_e != 0 or not email_b.strip():
@@ -1881,16 +1960,26 @@ def _commit_cmd_with_identity(vault: Path, message: str) -> list[str]:
     return cmd
 
 
-def _commit_and_push(vault: Path, branch: str, staged_files: Sequence[str], *, allow_offline: bool) -> tuple[str, bool, str | None]:
-    """Return `(push_status, committed_this_run, pre_commit_head)` where push_status is 'pushed'|'noop'|'pending'."""
+def _commit_and_push(
+    vault: Path,
+    branch: str,
+    staged_files: Sequence[str],
+    pre_vault_bytes: dict[str, bytes | None],
+    *,
+    allow_offline: bool,
+) -> tuple[str, bool, str | None, str | None]:
+    """Return `(push_status, committed_this_run, created_commit_sha, pre_commit_head)`."""
     pre_head = _get_head_oid(vault)
+    allowed_set = set(staged_files)
     if staged_files:
         _git(["add", "--", *staged_files], vault=vault)
-    verified = _verify_staged_paths(vault)
+    verified = _verify_staged_paths(vault, allowed_set)
     committed = False
+    created_sha: str | None = None
     if verified:
-        _git(_commit_cmd_with_identity(vault, "passdown-sync: update vault"), vault=vault)
+        _git(_commit_cmd_with_identity(vault, "passdown-sync: update vault", verified), vault=vault)
         committed = True
+        created_sha = _get_head_oid(vault)
 
     remote_ref = f"refs/remotes/origin/{branch}"
     needs_push = committed or not _ref_exists(vault, remote_ref)
@@ -1898,42 +1987,65 @@ def _commit_and_push(vault: Path, branch: str, staged_files: Sequence[str], *, a
         _, ahead_b, _ = _git(["rev-list", "--count", f"{remote_ref}..HEAD"], vault=vault)
         needs_push = int(ahead_b.decode("utf-8").strip() or "0") > 0
     if not needs_push:
-        return "noop", committed, pre_head
+        return "noop", committed, created_sha, pre_head
 
-    rc, _stdout_b, stderr_s = _git(
-        ["push", "--set-upstream", "origin", f"HEAD:refs/heads/{branch}"],
-        vault=vault,
-        allow_offline=False,
-        check=False,
-    )
+    try:
+        rc, _stdout_b, stderr_s = _git(
+            ["push", "--set-upstream", "origin", f"HEAD:refs/heads/{branch}"],
+            vault=vault,
+            allow_offline=False,
+            check=False,
+        )
+    except SubprocessTimeoutError:
+        if allow_offline:
+            return "pending", committed, created_sha, pre_head
+        raise
     if rc == 0:
-        return "pushed", committed, pre_head
+        return "pushed", committed, created_sha, pre_head
     if allow_offline and _is_offline_stderr(stderr_s):
-        return "pending", committed, pre_head
+        return "pending", committed, created_sha, pre_head
+    if _is_non_ff_stderr(stderr_s):
+        raise NonFastForwardError(
+            "git push rejected (non-fast-forward)",
+            committed=committed,
+            created_commit_sha=created_sha,
+            pre_head=pre_head,
+            pre_vault_bytes=pre_vault_bytes,
+        )
     err_kind = _classify_git_error(stderr_s)
-    if err_kind in ("non-fast-forward", "push rejected"):
-        raise NonFastForwardError(f"git push rejected ({err_kind})", committed=committed, pre_head=pre_head)
     raise SyncError(f"git push failed (exit {rc}): {err_kind}")
 
 
-def _undo_single_commit_and_restore(vault: Path, pre_head: str | None, pre_vault_bytes: dict[str, bytes | None]) -> None:
+def _rollback_sync_commit(
+    vault: Path,
+    branch: str,
+    created_commit_sha: str | None,
+    pre_head: str | None,
+    pre_vault_bytes: dict[str, bytes | None],
+) -> None:
+    current_head = _get_head_oid(vault)
+    if created_commit_sha is None or current_head != created_commit_sha:
+        raise SyncError("refusing to undo unexpected vault commit")
     if pre_head is None:
         rc_p, _, _ = _git(["rev-parse", "--verify", "--quiet", "HEAD^"], vault=vault, check=False)
         if rc_p == 0:
             raise SyncError("refusing to undo commit with unexpected parent")
-        _git(["update-ref", "-d", "HEAD"], vault=vault)
+        _git(["update-ref", "-d", f"refs/heads/{branch}"], vault=vault, check=False)
+        index_path = vault / ".git" / "index"
+        if index_path.exists() and not index_path.is_symlink():
+            index_path.unlink()
+        for rel, old_bytes in pre_vault_bytes.items():
+            target = vault / rel
+            if old_bytes is None:
+                if target.exists() and not target.is_symlink():
+                    target.unlink()
+            else:
+                write_atomic_private(target, old_bytes, f"restore vault {rel}")
     else:
         rc_p, parent_b, _ = _git(["rev-parse", "--verify", "--quiet", "HEAD^"], vault=vault, check=False)
         if rc_p != 0 or parent_b.decode("utf-8").strip() != pre_head:
             raise SyncError("refusing to undo unexpected vault commits")
-        _git(["reset", "--mixed", pre_head], vault=vault)
-    for rel, old_bytes in pre_vault_bytes.items():
-        target = vault / rel
-        if old_bytes is None:
-            if target.exists() and not target.is_symlink():
-                target.unlink()
-        else:
-            write_atomic_private(target, old_bytes, f"restore vault {rel}")
+        _git(["reset", "--hard", pre_head], vault=vault)
 
 
 def _ff_merge_with_untracked_manifest(vault: Path, remote_ref: str) -> None:
@@ -2010,21 +2122,26 @@ def cmd_init(args: argparse.Namespace) -> int:
         _set_dir_private_leaf(vault_res)
         validate_vault_boundaries(vault_res, data_dir, allow_missing_vault=False)
     else:
-        existing_origin = _get_vault_origin_url(vault_res)
-        validated_origin = validate_remote_transport(existing_origin, allow_local_remote=args.allow_local_remote)
+        fetch_urls, _push_urls = _validate_vault_remotes(vault_res, allow_local_remote=args.allow_local_remote)
+        existing_origin = fetch_urls[0]
         if args.remote:
             validated_arg = validate_remote_transport(args.remote, allow_local_remote=args.allow_local_remote)
-            if normalize_remote_url(validated_arg) != normalize_remote_url(validated_origin):
+            if _canonical_vault_scope_url(vault_res, validated_arg) != _canonical_vault_scope_url(vault_res, existing_origin):
                 raise SyncError("vault origin remote does not match --remote")
-        remote_url = validated_origin
+        remote_url = existing_origin
 
     _ensure_private_dir(vault_res / "projects", "vault projects directory")
     _ensure_conflicts_excluded(vault_res)
 
     manifest_path = vault_res / "manifest.toml"
     manifest_doc, existing_allowed = _load_manifest(vault_res)
+    needs_manifest_write = not manifest_path.exists() or (allowed_ids is not None and allowed_ids != existing_allowed)
+    has_head = _get_head_oid(vault_res) is not None
+    if needs_manifest_write and has_head:
+        _check_vault_clean(vault_res, allow_recoverable=False)
+
     manifest_updated = False
-    if not manifest_path.exists() or (allowed_ids is not None and allowed_ids != existing_allowed):
+    if needs_manifest_write:
         final_allowed = allowed_ids if allowed_ids is not None else existing_allowed
         manifest_payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION}
         if final_allowed is not None:
@@ -2035,10 +2152,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         final_allowed = existing_allowed
 
     manifest_committed = False
-    if manifest_updated and _get_head_oid(vault_res) is not None:
+    if manifest_updated and has_head:
         _git(["add", "--", "manifest.toml"], vault=vault_res)
-        if _verify_staged_paths(vault_res):
-            _git(_commit_cmd_with_identity(vault_res, "passdown-sync: update manifest.toml"), vault=vault_res)
+        verified = _verify_staged_paths(vault_res, {"manifest.toml"})
+        if verified == ["manifest.toml"]:
+            _git(_commit_cmd_with_identity(vault_res, "passdown-sync: update manifest.toml", ["manifest.toml"]), vault=vault_res)
             manifest_committed = True
 
     payload = {
@@ -2072,16 +2190,16 @@ def _run_sync_attempt(
     args: argparse.Namespace,
     vault_res: Path,
     data_res: Path,
-    origin_url: str,
+    fetch_urls: Sequence[str],
     branch: str,
     filter_ids: set[str] | None,
-) -> tuple[dict[str, Any], list[str], int, bool, str | None, dict[str, bytes | None]]:
+) -> tuple[dict[str, Any], list[str], int]:
     allowlisted_dirty = _check_vault_clean(vault_res)
     _manifest, manifest_allowed = _load_manifest(vault_res)
     if filter_ids is not None and manifest_allowed is not None and not filter_ids.issubset(manifest_allowed):
         raise SyncError("requested --project is not in manifest.toml allowed_project_ids")
 
-    scope_key = _vault_scope_key(origin_url, branch)
+    scope_key = _vault_scope_key(vault_res, fetch_urls, branch)
     local_projects = _list_project_dirs(data_res / "projects", "local projects")
     vault_projects = _list_project_dirs(vault_res / "projects", "vault projects")
     candidate_ids = sorted(local_projects.keys() | vault_projects.keys())
@@ -2146,13 +2264,14 @@ def _run_sync_attempt(
             next_base_by_pid[pid] = next_hashes
 
         # Fail-closed scan of EVERY push/apply/conflict payload BEFORE any mutation.
+        # Labels use fixed direction/kind only (no raw IDs or filenames in scan diagnostics).
         for act in actions:
             scan_payload_fail_closed(
                 args.passdown_bin,
                 act.scan_content if act.scan_content is not None else act.content,
                 scan_kind=act.scan_kind,
                 allow_personal=args.allow_personal,
-                label=f"{act.direction} {act.kind} {act.project_id}/{act.item_id}",
+                label=f"{act.direction} {act.kind}",
             )
 
         push_actions = [a for a in actions if a.direction == "push"]
@@ -2171,9 +2290,45 @@ def _run_sync_attempt(
             }
             lines = [f"Dry run across {len(eligible_ids)} project(s): {len(push_actions)} push, {len(apply_actions)} apply, {len(conflict_actions)} conflict(s)."]
             lines.extend(f"  - {a.summary}" for a in actions)
-            return payload, lines, exit_code, False, None, {}
+            return payload, lines, exit_code
 
-        # Acquire locks for newly restored vault-only projects before writing local files.
+        # Stage, commit, and PUSH to vault BEFORE mutating local <data_dir>.
+        staged_rel_paths: list[str] = []
+        if "manifest.toml" in allowlisted_dirty or ((vault_res / "manifest.toml").exists() and _get_head_oid(vault_res) is None):
+            staged_rel_paths.append("manifest.toml")
+        writable_vault_rels = [a.rel_vault for a in push_actions if a.write_vault and a.rel_vault is not None]
+        pre_vault_bytes = _snapshot_vault_files(vault_res, writable_vault_rels)
+        for act in push_actions:
+            assert act.vault_path is not None and act.rel_vault is not None
+            if act.write_vault:
+                write_atomic_private(act.vault_path, act.content, f"vault {act.kind} {act.project_id}/{act.item_id}")
+            staged_rel_paths.append(act.rel_vault)
+
+        push_status, committed, _created_sha, _pre_head = _commit_and_push(
+            vault_res, branch, sorted(set(staged_rel_paths)), pre_vault_bytes, allow_offline=True
+        )
+        if push_status == "pending":
+            payload = {
+                "status": "offline_pending_push",
+                "push_status": "pending",
+                "pushed": False,
+                "local_commit_created": committed,
+                "projects": eligible_ids,
+                "push_count": len(push_actions),
+                "apply_count": 0,
+                "conflict_count": len(conflict_actions),
+                "conflicts": [],
+                "backup": None,
+                "include_drafts": bool(args.include_drafts),
+                "exit_code": EX_TEMPFAIL,
+            }
+            lines = [
+                f"Remote unreachable during push (push_status=pending, local_commit_created={committed}); "
+                "local data directory untouched. Re-run sync when online."
+            ]
+            return payload, lines, EX_TEMPFAIL
+
+        # Push succeeded (or noop): now acquire locks for vault-only restores and apply locally.
         for pid in sorted({a.project_id for a in apply_actions if a.project_id not in locked_pids}):
             lock = AdvisoryLock(data_res / "projects" / pid / "state")
             lock.__enter__()
@@ -2194,32 +2349,11 @@ def _run_sync_attempt(
                 assert act.conflict_path is not None
                 write_atomic_private(vault_res / act.conflict_path, act.content, f"conflict {act.kind} {act.project_id}/{act.item_id}")
 
-        staged_rel_paths: list[str] = []
-        if "manifest.toml" in allowlisted_dirty or ((vault_res / "manifest.toml").exists() and _get_head_oid(vault_res) is None):
-            staged_rel_paths.append("manifest.toml")
-        writable_vault_rels = [a.rel_vault for a in push_actions if a.write_vault and a.rel_vault is not None]
-        pre_vault_bytes = _snapshot_vault_files(vault_res, writable_vault_rels)
-        for act in push_actions:
-            assert act.vault_path is not None and act.rel_vault is not None
-            if act.write_vault:
-                write_atomic_private(act.vault_path, act.content, f"vault {act.kind} {act.project_id}/{act.item_id}")
-            staged_rel_paths.append(act.rel_vault)
+        for pid, next_hashes in next_base_by_pid.items():
+            _save_note_base_hashes(data_res, scope_key, branch, pid, next_hashes)
 
-        try:
-            push_status, committed, pre_head = _commit_and_push(vault_res, branch, sorted(set(staged_rel_paths)), allow_offline=True)
-        except NonFastForwardError as exc:
-            raise NonFastForwardError(
-                str(exc), committed=exc.committed, pre_head=exc.pre_head, pre_vault_bytes=pre_vault_bytes
-            ) from exc
-        if push_status in ("pushed", "noop"):
-            for pid, next_hashes in next_base_by_pid.items():
-                _save_note_base_hashes(data_res, scope_key, branch, pid, next_hashes)
-            exit_code = EXIT_CONFLICT if conflict_actions else 0
-            status_label = "conflict" if conflict_actions else "ok"
-        else:
-            exit_code = EX_TEMPFAIL
-            status_label = "offline_pending_push"
-
+        exit_code = EXIT_CONFLICT if conflict_actions else 0
+        status_label = "conflict" if conflict_actions else "ok"
         payload = {
             "status": status_label,
             "push_status": push_status,
@@ -2237,14 +2371,10 @@ def _run_sync_attempt(
         lines = [
             f"Synced {len(eligible_ids)} project(s): {len(push_actions)} push action(s), {len(apply_actions)} applied, {len(conflict_actions)} conflict(s) (push_status={push_status})."
         ]
-        if push_status == "pending":
-            lines.append("WARNING: local vault commit created but push is pending (remote unreachable); re-run sync when online.")
         if backup_dir is not None:
             lines.append(f"Backup snapshot: {backup_dir.name}")
         lines.extend(f"CONFLICT: {a.summary}" for a in conflict_actions)
-        return payload, lines, exit_code, committed, pre_head, pre_vault_bytes
-    except NonFastForwardError as exc:
-        raise exc
+        return payload, lines, exit_code
     finally:
         for lock in reversed(locks):
             lock.__exit__(None, None, None)
@@ -2256,8 +2386,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     if not (vault_res / ".git").is_dir():
         raise SyncError("vault is not an initialized git repository; run init first")
 
-    origin_url = _get_vault_origin_url(vault_res)
-    validate_remote_transport(origin_url, allow_local_remote=args.allow_local_remote)
+    fetch_urls, _push_urls = _validate_vault_remotes(vault_res, allow_local_remote=args.allow_local_remote)
     _check_vault_clean(vault_res)
     branch = _get_vault_branch(vault_res)
     _manifest, manifest_allowed = _load_manifest(vault_res)
@@ -2277,18 +2406,27 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     for attempt in range(MAX_PUSH_RETRIES + 1):
         try:
-            payload, lines, exit_code, _committed, _pre_head, _pre_vault = _run_sync_attempt(
-                args, vault_res, data_res, origin_url, branch, filter_ids
-            )
+            payload, lines, exit_code = _run_sync_attempt(args, vault_res, data_res, fetch_urls, branch, filter_ids)
             _emit(args, payload, lines)
             return exit_code
         except NonFastForwardError as exc:
             if not exc.committed:
                 raise SyncError("existing unpushed vault commit rejected (non-fast-forward); reconcile vault history before syncing") from exc
+            _rollback_sync_commit(vault_res, branch, exc.created_commit_sha, exc.pre_head, exc.pre_vault_bytes)
             if attempt >= MAX_PUSH_RETRIES:
-                raise SyncError("git push rejected after retry (remote kept advancing); re-run sync") from exc
-            _undo_single_commit_and_restore(vault_res, exc.pre_head, exc.pre_vault_bytes)
-            _sync_fetch_and_ff(vault_res, branch)
+                raise SyncError("git push rejected after retry (remote kept advancing); rolled back local commit, re-run sync") from exc
+            try:
+                _sync_fetch_and_ff(vault_res, branch)
+            except (OfflineError, SubprocessTimeoutError):
+                payload = {
+                    "status": "offline_pending_push",
+                    "push_status": "pending",
+                    "pushed": False,
+                    "local_commit_created": False,
+                    "exit_code": EX_TEMPFAIL,
+                }
+                _emit(args, payload, ["Remote unreachable during retry fetch; rolled back unpushed commit, local state untouched."])
+                return EX_TEMPFAIL
     raise SyncError("sync failed unexpectedly")
 
 
@@ -2298,10 +2436,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not (vault_res / ".git").is_dir():
         raise SyncError("vault is not an initialized git repository; run init first")
 
-    origin_url = _get_vault_origin_url(vault_res)
+    fetch_urls, _push_urls = _get_vault_effective_urls(vault_res)
+    origin_url = fetch_urls[0]
     remote_ok, remote_note = True, "ok"
     try:
-        validate_remote_transport(origin_url, allow_local_remote=args.allow_local_remote)
+        _validate_vault_remotes(vault_res, allow_local_remote=args.allow_local_remote)
     except SyncError as exc:
         remote_ok, remote_note = False, str(exc)
 

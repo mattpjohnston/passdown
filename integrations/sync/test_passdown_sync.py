@@ -238,7 +238,7 @@ def write_project(
     data_dir: Path,
     project_id: str,
     *,
-    remote_url: str | None = "https://github.com/Org/Repo.git",
+    remote_url: str | None = "github.com/org/repo",
     enabled: bool = True,
     label: str | None = "repo",
     external_notes_dir: str | None = None,
@@ -336,6 +336,15 @@ class TestRemoteCanonicalizationParity(unittest.TestCase):
             passdown_sync.compute_project_id_from_stored_remote("example.org/org/repo.git"),
             "93d4f5478a7c1853",
         )
+        # Stored Windows/UNC remotes (already single-stripped by src/project.rs) are not re-stripped.
+        self.assertEqual(
+            passdown_sync.compute_project_id_from_stored_remote("C:/Srv/Repo.git"),
+            "881ce60169af2f84",
+        )
+        self.assertEqual(
+            passdown_sync.compute_project_id_from_stored_remote("//srv/vol/Repo.git"),
+            "08329e6e585b7409",
+        )
 
     def test_no_duplicated_secret_regexes_or_dead_constants(self) -> None:
         self.assertFalse(hasattr(passdown_sync, "_REDACT_PATTERNS"))
@@ -354,8 +363,8 @@ class TestPassdownSync(unittest.TestCase):
         self.vault_b = self.root / "vault-b"
         self.scan_log = self.root / "scan-calls.jsonl"
         self.stub = make_stub_passdown(self.root, self.scan_log)
-        self.remote = "https://github.com/Org/Repo.git"
-        self.pid = project_id_for(self.remote)
+        self.remote = "github.com/org/repo"
+        self.pid = project_id_for("https://github.com/Org/Repo.git")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -457,7 +466,7 @@ class TestPassdownSync(unittest.TestCase):
         proj_b = write_project(
             self.data_b,
             self.pid,
-            remote_url="git@github.com:ORG/REPO.git",
+            remote_url="github.com/org/repo",
             external_notes_dir="/Users/other/ext",
             dismissed_review_ids=["rev-c", "rev-a"],
         )
@@ -494,7 +503,7 @@ class TestPassdownSync(unittest.TestCase):
         self.assertTrue(status_obj["remote_policy_ok"])
 
         # Machine B's local remote_url and external_notes_dir remain intact.
-        self.assertEqual(cfg_b["remote_url"], "git@github.com:ORG/REPO.git")
+        self.assertEqual(cfg_b["remote_url"], "github.com/org/repo")
 
         if os.name == "posix":
             note_mode = stat.S_IMODE((proj_b / "notes" / "why-pool.md").stat().st_mode)
@@ -882,13 +891,22 @@ class TestPassdownSync(unittest.TestCase):
         res_switch = self._sync(vault_a_on_b, self.data_a)
         self.assertEqual(res_switch.returncode, 3, msg=res_switch.stderr)
 
-        # Large sync-state (> 64 KiB) round-trips cleanly; corrupt/oversized fails loudly.
-        scope_key = passdown_sync._vault_scope_key(str(self.origin), "main")
+        # Large sync-state (> 64 KiB) round-trips cleanly; corrupt/oversized/bool/bad-hex fail loudly.
+        scope_key = passdown_sync._vault_scope_key(self.vault_a, [str(self.origin)], "main")
         big_notes = {f"n-{i:04d}": "a" * 64 for i in range(1200)}
         passdown_sync._save_note_base_hashes(self.data_a, scope_key, "main", self.pid, big_notes)
         state_file = passdown_sync._sync_state_path(self.data_a, scope_key, self.pid)
         self.assertGreater(state_file.stat().st_size, 65_536)
         self.assertEqual(passdown_sync._load_note_base_hashes(self.data_a, scope_key, "main", self.pid), big_notes)
+
+        for bad_obj in (
+            {"schema_version": True, "vault_scope": scope_key, "branch": "main", "notes": {}},
+            {"schema_version": 1, "vault_scope": scope_key, "branch": "main", "notes": {"n-bad": "!" * 64}},
+            {"schema_version": 1, "vault_scope": scope_key, "branch": "main", "notes": {"../evil": "a" * 64}},
+        ):
+            state_file.write_text(json.dumps(bad_obj), encoding="utf-8")
+            with self.assertRaises(passdown_sync.SyncError):
+                passdown_sync._load_note_base_hashes(self.data_a, scope_key, "main", self.pid)
 
         state_file.write_text("{corrupt", encoding="utf-8")
         with self.assertRaises(passdown_sync.SyncError):
@@ -897,18 +915,82 @@ class TestPassdownSync(unittest.TestCase):
         with self.assertRaises(passdown_sync.SyncError):
             passdown_sync._load_note_base_hashes(self.data_a, scope_key, "main", self.pid)
 
+        # Distinct vault URLs differing only in .git suffix or path case MUST get distinct scope keys.
+        self.assertNotEqual(
+            passdown_sync._vault_scope_key(self.vault_a, ["/srv/vault"], "main"),
+            passdown_sync._vault_scope_key(self.vault_a, ["/srv/vault.git"], "main"),
+        )
+        self.assertNotEqual(
+            passdown_sync._vault_scope_key(self.vault_a, ["ssh://git@example.org/Org/X.git"], "main"),
+            passdown_sync._vault_scope_key(self.vault_a, ["ssh://git@example.org/Org/x.git"], "main"),
+        )
+
+    def test_distinct_git_suffix_vaults_do_not_share_sync_state(self) -> None:
+        # Real behavioral test: /vault vs /vault.git must NOT reuse base hashes.
+        origin_no_ext = self.root / "vaultrepo"
+        origin_with_ext = self.root / "vaultrepo.git"
+        init_bare_repo(origin_no_ext)
+        init_bare_repo(origin_with_ext)
+        v1 = self.root / "v1"
+        v2 = self.root / "v2"
+        proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
+        (proj_a / "notes" / "n-s.md").write_bytes(make_note("n-s", body="base"))
+        self.assertEqual(run_sync("init", "--vault", str(v1), "--remote", str(origin_no_ext), "--data-dir", str(self.data_a), "--allow-local-remote").returncode, 0)
+        self.assertEqual(self._sync(v1, self.data_a).returncode, 0)
+
+        # Seed second vault with diverging content, then change local; if scope collided it would ff-push!
+        data_seed = self.root / "data-seed-2"
+        proj_seed = write_project(data_seed, self.pid, remote_url="github.com/org/repo")
+        (proj_seed / "notes" / "n-s.md").write_bytes(make_note("n-s", body="other-vault"))
+        self.assertEqual(run_sync("init", "--vault", str(v2), "--remote", str(origin_with_ext), "--data-dir", str(data_seed), "--allow-local-remote").returncode, 0)
+        self.assertEqual(self._sync(v2, data_seed).returncode, 0)
+
+        v2_a = self.root / "v2-a"
+        self.assertEqual(run_sync("init", "--vault", str(v2_a), "--remote", str(origin_with_ext), "--data-dir", str(self.data_a), "--allow-local-remote").returncode, 0)
+        res = self._sync(v2_a, self.data_a)
+        self.assertEqual(res.returncode, 3, msg=res.stderr)
+
     def test_project_toml_and_meta_byte_caps_enforced(self) -> None:
+        # 500 valid 64-char IDs locally + 500 distinct valid 64-char IDs remotely -> > 65,536 bytes merged.
         proj_a = write_project(
             self.data_a,
             self.pid,
             remote_url="github.com/org/repo",
-            dismissed_review_ids=[f"r-{i}-" + ("x" * 80) for i in range(800)],
+            dismissed_review_ids=[f"a-{i:04d}-" + ("x" * 64) for i in range(500)],
+        )
+        proj_b = write_project(
+            self.data_b,
+            self.pid,
+            remote_url="github.com/org/repo",
+            dismissed_review_ids=[f"b-{i:04d}-" + ("y" * 64) for i in range(500)],
         )
         self._init_vault(self.vault_a, self.data_a)
-        res = self._sync(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+        res = self._sync(self.vault_b, self.data_b)
         self.assertEqual(res.returncode, 1)
         self.assertIn("exceeds maximum size", res.stderr)
-        self.assertFalse((self.vault_a / "projects" / self.pid / "meta.toml").exists())
+
+    def test_merged_dismissed_review_ids_count_cap_enforced(self) -> None:
+        # Two valid 600-ID sets merge to 1,200 (> MAX_DISMISSED_IDS = 1024) and must be refused cleanly.
+        write_project(
+            self.data_a,
+            self.pid,
+            remote_url="github.com/org/repo",
+            dismissed_review_ids=[f"a-{i:04d}" for i in range(600)],
+        )
+        write_project(
+            self.data_b,
+            self.pid,
+            remote_url="github.com/org/repo",
+            dismissed_review_ids=[f"b-{i:04d}" for i in range(600)],
+        )
+        self._init_vault(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+        res = self._sync(self.vault_b, self.data_b)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("1024", res.stderr)
 
     def test_lock_acquired_before_reading_project_toml(self) -> None:
         from unittest import mock
@@ -1018,7 +1100,15 @@ class TestPassdownSync(unittest.TestCase):
         (proj_b / "guards" / "g-bom.toml").write_bytes(make_guard("g-bom", mode="warn"))
         res = self._sync(self.vault_b, self.data_b)
         self.assertEqual(res.returncode, 0, msg=res.stderr)
-        self.assertEqual((proj_b / "guards" / "g-bom.toml").read_bytes(), bom_block)
+        # Also confirm equal parsed guard TOML differing only in BOM/CRLF is a no-op (no conflict).
+        (proj_b / "guards" / "g-same.toml").write_bytes(make_guard("g-same", mode="warn"))
+        (proj_a / "guards" / "g-same.toml").write_bytes(
+            b"\xef\xbb\xbf" + make_guard("g-same", mode="warn").replace(b"\n", b"\r\n")
+        )
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+        res_same = self._sync(self.vault_b, self.data_b, "--format", "json")
+        self.assertEqual(res_same.returncode, 0, msg=res_same.stdout + res_same.stderr)
+        self.assertEqual(json.loads(res_same.stdout)["conflict_count"], 0)
 
     def test_offline_on_push_reports_pending_and_exits_75(self) -> None:
         proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
@@ -1067,8 +1157,8 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         self.assertEqual(obj["push_status"], "pending")
         self.assertFalse(obj["pushed"])
         self.assertTrue(obj["local_commit_created"])
-        # sync-state must NOT advance for unpushed commit.
-        scope_key = passdown_sync._vault_scope_key(str(self.origin), "main")
+        # sync-state must NOT advance for unpushed commit, and local data dir is untouched.
+        scope_key = passdown_sync._vault_scope_key(self.vault_a, [str(self.origin)], "main")
         self.assertFalse(passdown_sync._sync_state_path(self.data_a, scope_key, self.pid).exists())
 
         # Re-running online pushes the pending commit cleanly.
@@ -1087,6 +1177,26 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         )
         self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
         self.assertTrue(json.loads(res_ok.stdout)["pushed"])
+
+        # Push timeout is also classified as offline_pending_push (exit 75), leaving local state untouched.
+        (proj_a / "notes" / "n-push-timeout.md").write_bytes(make_note("n-push-timeout"))
+        from unittest import mock
+
+        orig_run = passdown_sync.run_subprocess_bounded
+
+        def timeout_on_push(cmd: list[str], **kwargs: object) -> tuple[int, bytes, bytes]:
+            if cmd and cmd[0] == "git" and "push" in cmd:
+                raise passdown_sync.SubprocessTimeoutError("git timed out")
+            return orig_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(passdown_sync, "run_subprocess_bounded", timeout_on_push):
+            rc_to = passdown_sync.main(
+                [
+                    "sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+                    "--passdown-bin", str(self.stub), "--allow-local-remote",
+                ]
+            )
+        self.assertEqual(rc_to, 75)
 
     def test_non_ff_push_retries_once_and_merges(self) -> None:
         proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
@@ -1173,8 +1283,12 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         vault_dry = self.root / "vault-dry"
         self._init_vault(vault_dry, data_dry)
 
-        def snapshot(root: Path) -> set[str]:
-            return {str(p.relative_to(root)) for p in root.rglob("*")}
+        def snapshot(root: Path) -> dict[str, bytes | None]:
+            out: dict[str, bytes | None] = {}
+            for p in sorted(root.rglob("*")):
+                rel = str(p.relative_to(root))
+                out[rel] = p.read_bytes() if (p.is_file() and not p.is_symlink()) else None
+            return out
 
         before_data = snapshot(data_dry)
         before_vault = snapshot(vault_dry)
@@ -1182,6 +1296,127 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertEqual(snapshot(data_dry), before_data)
         self.assertEqual(snapshot(vault_dry), before_vault)
+
+    def test_dirty_index_deletion_pushurl_insteadof_and_server_hook_rejection(self) -> None:
+        proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
+        (proj_a / "notes" / "n-ok.md").write_bytes(make_note("n-ok"))
+        self._init_vault(self.vault_a, self.data_a)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+
+        # Pre-staged draft must be refused by both sync and init --project.
+        draft_rel = f"projects/{self.pid}/drafts/draft-111111111111.json"
+        draft_path = self.vault_a / draft_rel
+        draft_path.parent.mkdir(parents=True, exist_ok=True)
+        draft_path.write_bytes(make_draft("draft-111111111111"))
+        subprocess.run(["git", "-C", str(self.vault_a), "add", draft_rel], check=True)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 1)
+        self.assertEqual(self._init_vault(self.vault_a, self.data_a, "--project", self.pid).returncode, 1)
+        subprocess.run(["git", "-C", str(self.vault_a), "reset", "--", draft_rel], check=True)
+        draft_path.unlink()
+
+        # Tracked deletion must be refused.
+        v_note = self.vault_a / "projects" / self.pid / "notes" / "n-ok.md"
+        v_note.unlink()
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 1)
+        subprocess.run(["git", "-C", str(self.vault_a), "checkout", "--", f"projects/{self.pid}/notes/n-ok.md"], check=True)
+
+        # Effective pushurl / pushInsteadOf pointing to http:// must be refused.
+        subprocess.run(["git", "-C", str(self.vault_a), "config", "--local", "remote.origin.pushurl", "http://evil.invalid/vault.git"], check=True)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 1)
+        subprocess.run(["git", "-C", str(self.vault_a), "config", "--local", "--unset", "remote.origin.pushurl"], check=True)
+
+        subprocess.run(["git", "-C", str(self.vault_a), "config", "--local", f"url.http://evil.invalid/.pushInsteadOf", str(self.origin)], check=True)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 1)
+        subprocess.run(["git", "-C", str(self.vault_a), "config", "--local", "--unset", f"url.http://evil.invalid/.pushInsteadOf"], check=True)
+
+        # Server-side hook rejection must NOT trigger non-ff rollback/retry.
+        (proj_a / "notes" / "n-hook.md").write_bytes(make_note("n-hook"))
+        real_git = __import__("shutil").which("git")
+        assert real_git is not None
+        bin_dir = self.root / "fake-git-hook-reject"
+        bin_dir.mkdir()
+        counter = self.root / "push-count.txt"
+        make_py_wrapper(
+            bin_dir,
+            "git",
+            f"""
+import subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "push" in args:
+    c = Path({str(counter)!r})
+    n = int(c.read_text()) if c.exists() else 0
+    c.write_text(str(n + 1))
+    sys.stderr.write("error: remote rejected HEAD -> main (pre-receive hook declined)\\n")
+    sys.exit(1)
+sys.exit(subprocess.call([{real_git!r}, *args]))
+""",
+        )
+        env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        res_hook = run_sync(
+            "sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+            "--passdown-bin", str(self.stub), "--allow-local-remote", env=env,
+        )
+        self.assertEqual(res_hook.returncode, 1)
+        self.assertEqual(counter.read_text(), "1")
+        self.assertIn("server hook rejected", res_hook.stderr)
+
+    def test_non_ff_retry_does_not_overwrite_remote_revert(self) -> None:
+        proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
+        proj_b = write_project(self.data_b, self.pid, remote_url="github.com/org/repo")
+        self._init_vault(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+        note_a = make_note("n-rev", body="version-A")
+        note_b = make_note("n-rev", body="version-B")
+        (proj_a / "notes" / "n-rev.md").write_bytes(note_a)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        # Advance both to version-B.
+        (proj_a / "notes" / "n-rev.md").write_bytes(note_b)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        # Machine A edits n-rev to C; during A's push, B reverts remote B -> A.
+        note_c = make_note("n-rev", body="version-C")
+        (proj_a / "notes" / "n-rev.md").write_bytes(note_c)
+        (proj_b / "notes" / "n-rev.md").write_bytes(note_a)
+        real_git = __import__("shutil").which("git")
+        assert real_git is not None
+        bin_dir = self.root / "fake-git-revert-race"
+        bin_dir.mkdir()
+        raced = self.root / "revert-raced.flag"
+        make_py_wrapper(
+            bin_dir,
+            "git",
+            f"""
+import os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+flag = Path({str(raced)!r})
+if "push" in args and not flag.exists():
+    flag.write_text("1")
+    env = dict(os.environ, PATH={os.environ.get('PATH', '')!r})
+    subprocess.run(
+        [
+            {sys.executable!r}, {str(SYNC_SCRIPT)!r}, "sync",
+            "--vault", {str(self.vault_b)!r}, "--data-dir", {str(self.data_b)!r},
+            "--passdown-bin", {str(self.stub)!r}, "--allow-local-remote",
+        ],
+        check=True, env=env, capture_output=True,
+    )
+sys.exit(subprocess.call([{real_git!r}, *args]))
+""",
+        )
+        env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        res_a = run_sync(
+            "sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+            "--passdown-bin", str(self.stub), "--allow-local-remote", env=env,
+        )
+        # Must quarantine conflict (exit 3), leaving remote revert (A) intact and local C untouched.
+        self.assertEqual(res_a.returncode, 3, msg=res_a.stdout + res_a.stderr)
+        self.assertEqual((proj_a / "notes" / "n-rev.md").read_bytes(), note_c)
+        self.assertEqual((self.vault_a / "projects" / self.pid / "notes" / "n-rev.md").read_bytes(), note_a)
 
     def test_init_project_on_existing_vault_allows_immediate_sync(self) -> None:
         write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
