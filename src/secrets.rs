@@ -134,6 +134,73 @@ pub fn redact_if_secret(field: &str, text: &str) -> String {
     }
 }
 
+fn hits_sensitive(field: &str, s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if !scan_text(field, s).is_empty() {
+        return true;
+    }
+    let start_trimmed = s.trim_start_matches(['-', '.']);
+    if start_trimmed != s
+        && !start_trimmed.is_empty()
+        && !scan_text(field, start_trimmed).is_empty()
+    {
+        return true;
+    }
+    let both_trimmed = start_trimmed.trim_end_matches(['-', '.']);
+    both_trimmed != start_trimmed
+        && !both_trimmed.is_empty()
+        && !scan_text(field, both_trimmed).is_empty()
+}
+
+/// Return `true` if `raw` contains any secret, personal detail, or home-path
+/// marker (including after stripping leading or both leading/trailing `-`/`.`
+/// or splitting on whitespace, quotes, brackets, and path/assignment punctuation).
+#[must_use]
+pub fn is_sensitive_diagnostic(field: &str, raw: &str) -> bool {
+    if raw.contains("/home/") || raw.contains("/Users/") {
+        return true;
+    }
+    if hits_sensitive(field, raw) {
+        return true;
+    }
+    raw.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | ':'
+                    | ','
+                    | '/'
+                    | '\\'
+                    | '`'
+                    | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ';'
+            )
+    })
+    .any(|part| hits_sensitive(field, part))
+}
+
+/// Return `"[redacted]"` if `raw` satisfies [`is_sensitive_diagnostic`];
+/// otherwise return a sanitized single-line preview capped to `max_chars`.
+#[must_use]
+pub fn redact_if_sensitive(field: &str, raw: &str, max_chars: usize) -> String {
+    if is_sensitive_diagnostic(field, raw) {
+        "[redacted]".to_owned()
+    } else {
+        sanitize_single_line_capped(raw, max_chars)
+    }
+}
+
 /// Format redacted findings into a single semicolon-delimited summary line.
 #[must_use]
 pub fn format_findings_summary(findings: &[&Finding]) -> String {
@@ -3427,4 +3494,29 @@ fn is_valid_email_domain(domain: &str) -> bool {
         return false;
     };
     tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_sensitive_diagnostic, redact_if_sensitive};
+
+    #[test]
+    fn is_sensitive_diagnostic_catches_quoted_and_dotted_email() {
+        let msg =
+            "unknown variant `.synth@example.org`, expected `active`, `wrong`, or `withdrawn`";
+        assert!(is_sensitive_diagnostic("frontmatter", msg));
+        assert_eq!(redact_if_sensitive("frontmatter", msg, 240), "[redacted]");
+        assert!(is_sensitive_diagnostic("arg", "(.synth@example.org.)"));
+        assert!(is_sensitive_diagnostic(
+            "path",
+            "-./.synth@example.org/path"
+        ));
+        let trailing_hyphen_glpat = format!(
+            "--{}{}-",
+            ["gl", "pat", "-"].concat(),
+            ["a1b2c3d4e5", "f6g7h8i9j"].concat()
+        );
+        assert!(is_sensitive_diagnostic("arg", &trailing_hyphen_glpat));
+        assert!(!is_sensitive_diagnostic("arg", "--status"));
+    }
 }

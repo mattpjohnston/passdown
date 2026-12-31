@@ -1,3 +1,4 @@
+use passdown::draft::redact_if_sensitive;
 use passdown::hooks::AgentKind;
 use passdown::note::{CalendarDate, NoteError, SourceKind};
 use passdown::project::{
@@ -6,7 +7,7 @@ use passdown::project::{
 };
 use passdown::render::OutputFormat;
 use passdown::sanitize::sanitize_single_line_capped;
-use passdown::secrets::{has_secret_text, sanitize_or_redact_secret};
+use passdown::secrets::sanitize_or_redact_secret;
 use passdown::store::{write_atomic_private, EventEntry, EventLog, StoreError};
 use passdown::truth_check::Audience;
 use passdown::{read_bounded, HookInputError};
@@ -24,6 +25,7 @@ pub(crate) mod hooks_cmd;
 pub(crate) mod inbox;
 pub(crate) mod init_keep;
 pub(crate) mod query;
+pub(crate) mod scan;
 pub(crate) mod status_open;
 pub(crate) mod team;
 
@@ -53,11 +55,23 @@ pub(crate) fn collect_args(raw_args: Vec<OsString>) -> CliResult<Vec<String>> {
 }
 
 pub(crate) fn write_stdout(text: &str) -> CliResult<()> {
+    write_stdout_with_exit(text, ExitCode::from(1))
+}
+
+pub(crate) fn write_stdout_with_exit(text: &str, err_code: ExitCode) -> CliResult<()> {
     let mut out = io::stdout().lock();
+    write_stdout_to(&mut out, text, err_code)
+}
+
+pub(crate) fn write_stdout_to(
+    out: &mut impl io::Write,
+    text: &str,
+    err_code: ExitCode,
+) -> CliResult<()> {
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(err) => Err((ExitCode::from(1), format!("failed to write stdout: {err}"))),
+        Err(err) => Err((err_code, format!("failed to write stdout: {err}"))),
     }
 }
 
@@ -77,14 +91,14 @@ pub(crate) fn usage_err(msg: impl Into<String>) -> CliError {
 pub(crate) fn unknown_arg_err(subcmd: &str, arg: &str) -> CliError {
     usage_err(format!(
         "unknown argument {:?} for `passdown {subcmd}`",
-        sanitize_or_redact_secret("arg", arg, 80, "[redacted]")
+        redact_if_sensitive("arg", arg, 80)
     ))
 }
 
 pub(super) fn invalid_value_err(flag: &str, raw: &str) -> CliError {
     usage_err(format!(
         "invalid {flag} value {:?}",
-        sanitize_or_redact_secret("arg", raw, 80, "[redacted]")
+        redact_if_sensitive("arg", raw, 80)
     ))
 }
 
@@ -141,6 +155,42 @@ pub(crate) fn next_arg_inline<'a>(
     next_arg(args, index, flag)
 }
 
+pub(crate) fn take_redacted_arg<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+    allow_single_dash: bool,
+) -> CliResult<&'a str> {
+    if let Some(val) = inline {
+        return Ok(val);
+    }
+    *index += 1;
+    let val = args
+        .get(*index)
+        .map(String::as_str)
+        .ok_or_else(|| usage_err(format!("missing value for {flag}")))?;
+    if val.starts_with('-') && !(allow_single_dash && val == "-") {
+        return Err(usage_err(format!(
+            "missing value for {flag} (got flag-like value; use `{flag}=<value>` if intentional)"
+        )));
+    }
+    Ok(val)
+}
+
+pub(crate) fn take_redacted_path_arg(
+    args: &[String],
+    index: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> CliResult<PathBuf> {
+    let val = take_redacted_arg(args, index, inline, flag, false)?;
+    if val.trim().is_empty() {
+        return Err(usage_err(format!("{flag} must not be empty")));
+    }
+    Ok(PathBuf::from(val))
+}
+
 pub(crate) fn next_checked_arg_inline<'a>(
     args: &'a [String],
     index: &mut usize,
@@ -164,6 +214,47 @@ pub(crate) fn resolve_repo_dir(repo_arg: Option<&Path>) -> CliResult<PathBuf> {
 
 pub(crate) fn resolve_data_root(data_dir_arg: Option<&Path>) -> CliResult<PathBuf> {
     resolve_data_dir(data_dir_arg).map_err(|err| usage_err(err.to_string()))
+}
+
+pub(crate) fn safe_project_err(err: &ProjectError) -> CliError {
+    // Emit path-free diagnostics so user-supplied `--repo`, `--data-dir`, or `cwd` bytes
+    // (including partial emails, dot-prefixed values, or long paths) never reach stderr.
+    match err {
+        ProjectError::DataDirUnavailable => usage_err(err.to_string()),
+        ProjectError::NotARepository(_) => {
+            usage_err("not inside a git repository; run `passdown init` inside a git repository")
+        }
+        ProjectError::NetworkFilesystem { fs_type, .. } => usage_err(format!(
+            "refusing to store Passdown data on network filesystem ({})",
+            redact_if_sensitive("fs_type", fs_type, 40)
+        )),
+        ProjectError::DataDirInsideRepository { .. } => {
+            usage_err("refusing to store Passdown data inside the repository")
+        }
+        ProjectError::InvalidGitMetadata { .. } => usage_err("invalid git metadata in repository"),
+        ProjectError::InvalidProjectConfig { .. } => usage_err("invalid project configuration"),
+        ProjectError::Io(_) => io_err("failed to access repository or data directory"),
+    }
+}
+
+pub(crate) fn require_project_redacted(
+    repo: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> CliResult<(RepoInfo, ProjectConfig, ProjectPaths)> {
+    let repo_dir =
+        resolve_repo_dir(repo).map_err(|(code, _)| (code, "cannot determine cwd".to_owned()))?;
+    let data_root = resolve_data_dir(data_dir).map_err(|err| safe_project_err(&err))?;
+    match load_project(&repo_dir, &data_root).map_err(|err| safe_project_err(&err))? {
+        Some(found) => Ok(found),
+        None => match discover_repo(&repo_dir).map_err(|err| safe_project_err(&err))? {
+            None => Err(usage_err(
+                "not inside a git repository; run `passdown init` inside a git repository",
+            )),
+            Some(_) => Err(usage_err(
+                "Passdown is not turned on for this repository. Run `passdown init` first.",
+            )),
+        },
+    }
 }
 
 pub(crate) fn require_project(
@@ -225,12 +316,12 @@ fn next_checked_arg<'a>(
 ) -> CliResult<&'a str> {
     let val = next_arg(args, index, flag)?;
     if val.starts_with('-') && !(allow_single_dash && val == "-") {
-        return Err(usage_err(if has_secret_text("arg", val) {
+        let safe = redact_if_sensitive("arg", val, 120);
+        return Err(usage_err(if safe == "[redacted]" {
             format!(
                 "missing value for {flag} (got flag-like value \"[redacted]\"; use `{flag}=<value>` if intentional)"
             )
         } else {
-            let safe = sanitize_single_line_capped(val, 120);
             format!(
                 "missing value for {flag} (got flag-like value {safe:?}; use `{flag}={safe}` if intentional)"
             )
@@ -307,7 +398,7 @@ pub(crate) fn parse_plain_json_format(raw: &str, cmd_name: &str) -> CliResult<St
         "plain" => Ok(StatusFormat::Plain),
         "json" => Ok(StatusFormat::Json),
         other => {
-            let safe = sanitize_or_redact_secret("format", other, 120, "[redacted]");
+            let safe = redact_if_sensitive("format", other, 120);
             Err(usage_err(format!(
                 "invalid --format {safe:?} for `passdown {cmd_name}`; expected plain or json"
             )))

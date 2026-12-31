@@ -373,19 +373,19 @@ fn draft_refresh_and_new_note_protect_existing_and_shared_wrong_notes() -> Resul
     let (repo, data) = setup_project(tmp.path(), "main")?;
     seed_cache_note(&repo, &data)?;
 
-    // `new_note` cannot overwrite an existing active note.
+    // Refresh active, then wrong, then split into unused ID.
     let dup_new = sample_new_note_payload("why-cache-ttl", "pub const TTL_SECS: u64 = 60;", "Dup.");
     let mut dup_new = dup_new;
     dup_new["draft_id"] = json!("draft-dup-new");
     dup_new["anchor"]["source"] = json!("src/cache.rs");
     dup_new["anchor"]["symbol"] = json!("TTL_SECS");
+    dup_new["anchor"]["line_range"] = json!("1");
     dup_new["note"]["source"] = json!("code:src/cache.rs");
     dup_new["note"]["pin"] = json!("file=src/cache.rs");
-    assert!(!add_draft_stdin(&repo, &data, &dup_new, "2026-02-02")?
-        .status
-        .success());
-
-    // Refresh active, then wrong, then split into unused ID.
+    let dup_out = add_draft_stdin(&repo, &data, &dup_new, "2026-02-02")?;
+    assert!(!dup_out.status.success());
+    let dup_err = String::from_utf8_lossy(&dup_out.stderr);
+    assert!(dup_err.contains("already exists"), "{dup_err}");
     let refresh_active = json!({
         "schema_version": 1,
         "draft_id": "draft-refresh-active",
@@ -553,9 +553,13 @@ fn draft_detects_non_quote_source_drift_and_rejects_bad_quotes() -> Result<(), B
     )?;
 
     let bad_quote = sample_new_note_payload("why-retry-bad", "fn missing()", "Hallucinated.");
-    assert!(!add_draft_stdin(&repo, &data, &bad_quote, "2026-02-01")?
-        .status
-        .success());
+    let bad_quote_out = add_draft_stdin(&repo, &data, &bad_quote, "2026-02-01")?;
+    assert!(!bad_quote_out.status.success());
+    let bad_quote_err = String::from_utf8_lossy(&bad_quote_out.stderr);
+    assert!(
+        bad_quote_err.contains("quote not found in source: quote #1"),
+        "{bad_quote_err}"
+    );
 
     let mut good = sample_new_note_payload(
         "why-retry-ok",
@@ -666,6 +670,7 @@ fn draft_fails_closed_on_sensitive_inputs_and_cli_diagnostics() -> Result<(), Bo
             "Safe.",
         );
         p["anchor"]["source"] = json!("src/cfg.rs");
+        p["anchor"]["line_range"] = json!("1");
         p["note"]["source"] = json!("code:src/cfg.rs");
         p["note"]["pin"] = json!("file=src/cfg.rs");
         match kind {
@@ -687,6 +692,10 @@ fn draft_fails_closed_on_sensitive_inputs_and_cli_diagnostics() -> Result<(), Bo
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(!combined.contains(needle), "leaked {kind}: {combined}");
+        assert!(
+            combined.contains("sensitive content"),
+            "expected sensitive-content refusal for {kind}: {combined}"
+        );
     }
     let (_ri0, _cfg0, paths0) = load_project(&repo, &data)?.ok_or("missing project")?;
     assert!(
@@ -792,6 +801,7 @@ fn draft_fails_closed_on_tampered_stored_reads() -> Result<(), Box<dyn Error>> {
     clean["draft_id"] = json!("draft-tamper-check");
     clean["anchor"]["source"] = json!("src/cfg.rs");
     clean["anchor"]["symbol"] = json!("load_cfg");
+    clean["anchor"]["line_range"] = json!("1");
     clean["note"]["source"] = json!("code:src/cfg.rs");
     clean["note"]["pin"] = json!("file=src/cfg.rs");
     assert!(add_draft_stdin(&repo, &data, &clean, "2026-02-01")?
@@ -900,6 +910,7 @@ fn draft_rejects_trigger_phrase_on_non_how_and_handles_dismiss_and_ids(
     let mut bad = sample_new_note_payload("why-build", "pub fn run_build() {}", "Build note.");
     bad["anchor"]["source"] = json!("src/build.rs");
     bad["anchor"]["symbol"] = json!("run_build");
+    bad["anchor"]["line_range"] = json!("1");
     bad["note"]["source"] = json!("code:src/build.rs");
     bad["note"]["pin"] = json!("file=src/build.rs");
     bad["note"]["trigger_phrase"] = json!("run the build");
@@ -1269,6 +1280,262 @@ fn draft_approve_rolls_back_and_preserves_mode_on_write_failure() -> Result<(), 
     assert_eq!(
         fs::metadata(&note_path)?.permissions().mode() & 0o7777,
         expected_retire_mode
+    );
+    Ok(())
+}
+
+#[test]
+fn draft_dismiss_reason_persists_renders_and_fails_closed() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/lib.rs"), "pub fn entry() {}\n")?;
+
+    let payload = json!({
+        "schema_version": 1,
+        "draft_id": "draft-reason-test",
+        "proposal_kind": "new_note",
+        "provenance": { "origin_type": "review", "origin_ref": "r-1", "why_non_obvious": "Check." },
+        "anchor": { "source": "src/lib.rs" },
+        "note": {
+            "id": "why-reason-test", "label": "why", "source": "code:src/lib.rs",
+            "pin": "file=src/lib.rs", "quote": "pub fn entry() {}", "body": "Entry."
+        }
+    });
+    assert!(add_draft_stdin(&repo, &data, &payload, "2026-02-01")?
+        .status
+        .success());
+
+    // Secret, personal detail, and whitespace-only reasons fail closed without leaking.
+    let secret = synthetic_gh_token();
+    let email = "person@example.com";
+    for (reason, forbidden) in [
+        (format!("leaked {secret}"), Some(secret.as_str())),
+        (format!("ask {email}"), Some(email)),
+        ("   ".to_owned(), None),
+    ] {
+        let bad = draft_cmd(
+            &repo,
+            &data,
+            &["dismiss", "--reason", &reason, "--", "draft-reason-test"],
+        )?;
+        assert!(!bad.status.success());
+        if let Some(needle) = forbidden {
+            assert!(!String::from_utf8_lossy(&bad.stderr).contains(needle));
+        }
+    }
+    let events = common::read_events(&repo, &data)?;
+    assert!(events
+        .iter()
+        .any(|e| e.kind == passdown::store::EventKind::Skipped
+            && e.detail.contains("blocked sensitive draft dismiss reason")));
+
+    // Valid dismissal persists dismiss_reason and renders in draft show.
+    let dis = draft_cmd(
+        &repo,
+        &data,
+        &[
+            "dismiss",
+            "--reason",
+            "Covered by existing docs.",
+            "--format",
+            "json",
+            "--",
+            "draft-reason-test",
+        ],
+    )?;
+    assert!(dis.status.success());
+    let dis_json = parse_stdout_json(&dis.stdout)?;
+    assert_eq!(dis_json["outcome"], "dismissed");
+    assert_eq!(
+        dis_json["draft"]["dismiss_reason"],
+        "Covered by existing docs."
+    );
+
+    let show_plain = draft_cmd(&repo, &data, &["show", "--", "draft-reason-test"])?;
+    assert!(show_plain.status.success());
+    assert!(String::from_utf8_lossy(&show_plain.stdout)
+        .contains("dismiss_reason: Covered by existing docs."));
+
+    // Already dismissed with --reason rejected; bare dismiss stays idempotent.
+    let dup_args = [
+        "dismiss",
+        "--reason",
+        "New reason",
+        "--",
+        "draft-reason-test",
+    ];
+    assert!(!draft_cmd(&repo, &data, &dup_args)?.status.success());
+
+    let bare_json = parse_stdout_json(
+        &draft_cmd(
+            &repo,
+            &data,
+            &["dismiss", "--format", "json", "--", "draft-reason-test"],
+        )?
+        .stdout,
+    )?;
+    assert_eq!(bare_json["outcome"], "already_dismissed");
+    assert_eq!(
+        bare_json["draft"]["dismiss_reason"],
+        "Covered by existing docs."
+    );
+
+    // Tampered stored draft during bare dismiss logs stored-draft refusal (not dismiss reason).
+    let (_ri, _cfg, paths) = load_project(&repo, &data)?.ok_or("missing project")?;
+    let dpath = drafts_dir(&paths.state_dir).join("draft-reason-test.json");
+    let mut stored: Value = serde_json::from_slice(&fs::read(&dpath)?)?;
+    stored["note"]["body"] = json!(format!("tampered {secret}"));
+    write_file(&dpath, &serde_json::to_string_pretty(&stored)?)?;
+    let bare_tampered = draft_cmd(&repo, &data, &["dismiss", "--", "draft-reason-test"])?;
+    assert!(!bare_tampered.status.success());
+    let events_after = common::read_events(&repo, &data)?;
+    assert!(events_after
+        .iter()
+        .any(|e| e.kind == passdown::store::EventKind::Skipped
+            && e.detail
+                .contains("blocked sensitive stored draft during dismiss")));
+    Ok(())
+}
+
+#[test]
+fn draft_anchor_line_range_validates_on_add_and_approve() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let source = "line one\nline two\nlet target = 42;\nline four\n";
+    write_file(&repo.join("src/range.rs"), source)?;
+
+    let mk_payload = |id: &str, note_id: &str, anchor_src: &str, line_range: &str| {
+        json!({
+            "schema_version": 1,
+            "draft_id": id,
+            "proposal_kind": "new_note",
+            "provenance": { "origin_type": "review", "origin_ref": "r-1", "why_non_obvious": "Check." },
+            "anchor": { "source": anchor_src, "line_range": line_range },
+            "note": {
+                "id": note_id, "label": "why", "source": "code:src/range.rs",
+                "pin": "file=src/range.rs", "quote": "let target = 42;", "body": "Target note."
+            }
+        })
+    };
+
+    // Malformed, out-of-bounds, quote-outside-range, and mismatched anchor.source fail on add.
+    for (id, anchor_src, range, expected_err) in [
+        (
+            "draft-lr-bad",
+            "src/range.rs",
+            "3-1",
+            "invalid anchor.line_range",
+        ),
+        ("draft-lr-oob", "src/range.rs", "1-10", "is out of range"),
+        (
+            "draft-lr-miss",
+            "src/range.rs",
+            "1-2",
+            "not found within anchor.line_range",
+        ),
+        (
+            "draft-lr-src",
+            "src/other.rs",
+            "3",
+            "anchor.source must match note.source path when anchor.line_range is set",
+        ),
+    ] {
+        let p = mk_payload(id, "why-lr", anchor_src, range);
+        let res = add_draft_stdin(&repo, &data, &p, "2026-02-01")?;
+        assert!(!res.status.success(), "expected failure for {id}");
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            err.contains(expected_err),
+            "for {id}, expected {expected_err:?}, got: {err}"
+        );
+    }
+
+    // Rejected on retire_note and non-local sources.
+    seed_cache_note(&repo, &data)?;
+    let retire_lr = json!({
+        "schema_version": 1, "draft_id": "draft-lr-retire", "proposal_kind": "retire_note",
+        "provenance": { "origin_type": "audit", "origin_ref": "r-2", "why_non_obvious": "Old." },
+        "anchor": { "source": "src/cache.rs", "line_range": "1" },
+        "note": {
+            "id": "why-cache-ttl", "target_note_id": "why-cache-ttl", "label": "why",
+            "source": "code:src/cache.rs", "pin": "file=src/cache.rs", "body": "Retire."
+        }
+    });
+    let retire_res = add_draft_stdin(&repo, &data, &retire_lr, "2026-02-01")?;
+    assert!(!retire_res.status.success());
+    let retire_err = String::from_utf8_lossy(&retire_res.stderr);
+    assert!(
+        retire_err.contains("retire_note targets a note ID; omit anchor.line_range"),
+        "{retire_err}"
+    );
+
+    let ext_lr = json!({
+        "schema_version": 1, "draft_id": "draft-lr-ext", "proposal_kind": "new_note",
+        "provenance": { "origin_type": "audit", "origin_ref": "r-3", "why_non_obvious": "Docs." },
+        "anchor": { "source": "https://example.test/doc", "line_range": "1-2" },
+        "note": {
+            "id": "why-lr-ext", "label": "why", "source": "external:https://example.test/doc",
+            "pin": "document=https://example.test/doc", "quote": "example", "body": "Docs."
+        }
+    });
+    let ext_res = add_draft_stdin(&repo, &data, &ext_lr, "2026-02-01")?;
+    assert!(!ext_res.status.success());
+    let ext_err = String::from_utf8_lossy(&ext_res.stderr);
+    assert!(
+        ext_err.contains("anchor.line_range is only valid for local code or script sources"),
+        "{ext_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn draft_anchor_line_range_detects_approve_drift() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let source = "line one\nline two\nlet target = 42;\nline four\n";
+    write_file(&repo.join("src/range.rs"), source)?;
+    let valid = json!({
+        "schema_version": 1,
+        "draft_id": "draft-lr-ok",
+        "proposal_kind": "new_note",
+        "provenance": { "origin_type": "review", "origin_ref": "r-1", "why_non_obvious": "Check." },
+        "anchor": { "source": "src/range.rs", "line_range": "3" },
+        "note": {
+            "id": "why-lr-ok", "label": "why", "source": "code:src/range.rs",
+            "pin": "file=src/range.rs", "quote": "let target = 42;", "body": "Target note."
+        }
+    });
+    assert!(add_draft_stdin(&repo, &data, &valid, "2026-02-01")?
+        .status
+        .success());
+    let moved = "line one\nlet target = 42;\nline three\nline four\n";
+    write_file(&repo.join("src/range.rs"), moved)?;
+    let approve_moved = draft_cmd(
+        &repo,
+        &data,
+        &["approve", "--today", "2026-02-01", "--", "draft-lr-ok"],
+    )?;
+    assert!(!approve_moved.status.success());
+    let moved_err = String::from_utf8_lossy(&approve_moved.stderr);
+    assert!(moved_err.contains("anchor.line_range"), "{moved_err}");
+
+    // Isolated line_range drift: file hash still matches, only anchor.line_range misses quote on line 2.
+    let (_ri, _cfg, paths) = load_project(&repo, &data)?.ok_or("missing project")?;
+    let dpath = drafts_dir(&paths.state_dir).join("draft-lr-ok.json");
+    let mut stored: Value = serde_json::from_slice(&fs::read(&dpath)?)?;
+    stored["anchor"]["line_range"] = json!("3-4");
+    stored["grounding"]["source_sha256"] = json!(passdown::section::sha256_hex(moved.as_bytes()));
+    write_file(&dpath, &serde_json::to_string_pretty(&stored)?)?;
+    let approve_range_only = draft_cmd(
+        &repo,
+        &data,
+        &["approve", "--today", "2026-02-01", "--", "draft-lr-ok"],
+    )?;
+    assert!(!approve_range_only.status.success());
+    let range_err = String::from_utf8_lossy(&approve_range_only.stderr);
+    assert!(
+        range_err.contains("drifted") && range_err.contains("anchor.line_range"),
+        "{range_err}"
     );
     Ok(())
 }

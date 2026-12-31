@@ -14,7 +14,8 @@ use crate::cli::guard::run_guard;
 use crate::cli::hooks_cmd::{run_hook_os, run_inspect_hook, run_mcp, run_setup_hooks};
 use crate::cli::inbox::run_inbox;
 use crate::cli::init_keep::{run_init, run_keep, run_mark_status};
-use crate::cli::query::{run_search, run_show};
+use crate::cli::query::{run_list, run_search, run_show};
+use crate::cli::scan::run_scan;
 use crate::cli::status_open::{run_open, run_self_test_cmd, run_status};
 use crate::cli::team::{
     run_agents_index, run_handover, run_pr_check, run_reverify, run_review, run_share,
@@ -28,7 +29,9 @@ Usage:
   passdown init [--repo <dir>] [--data-dir <dir>]
   passdown keep --label <why|dont|how|map|handoff> --source <kind>:<loc> (--body <text> | --body-file <path>) [--pin <kind>=<value>]... [options]
   passdown show [options] [--] <note-path-or-id>
+  passdown list [--status active|wrong|withdrawn|all] [--label why|dont|how|map|handoff] [--verdict valid|unchecked_how|file_changed_since|pointers_only|stale|all] [--sharing private|team|restricted|all] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--format plain|json]
   passdown search [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--] \"<query>\"
+  passdown scan [--json | --format json|plain] [--kind text|note|draft] [--allow-personal] [--field <name>] (--file <path> | --stdin | [--] <path|->)
   passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>
   passdown withdraw [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>
   passdown review [--repo <dir>] [--data-dir <dir>] [--dismiss <id>] [--today <YYYY-MM-DD>] [--format plain|json]
@@ -140,7 +143,9 @@ fn run(args: &[String]) -> CliResult<()> {
         "wrong" => run_mark_status(rest, false),
         "withdraw" => run_mark_status(rest, true),
         "show" => run_show(rest),
+        "list" => run_list(rest),
         "search" => run_search(rest),
+        "scan" => run_scan(rest),
         "review" => run_review(rest),
         "reverify" => run_reverify(rest),
         "share" => run_share(rest),
@@ -179,7 +184,9 @@ pub(crate) fn print_subcommand_help(cmd: &str) -> CliResult<()> {
         "init" => "Usage: passdown init [--repo <dir>] [--data-dir <dir>]\n",
         "keep" => "Usage: passdown keep --label <why|dont|how|map|handoff> --source <kind>:<loc> (--body <text> | --body-file <path>) [--pin <kind>=<value>]... [--id <id>] [--quote <text>... | --lines <line>|<start>-<end>] [--section <heading>] [--symbol <name>] [--source-version <loc>=<ver>]... [--evidence measured|reported|inferred] [--owner <name>] [--author <name>] [--expires <YYYY-MM-DD>] [--last-worked-on <YYYY-MM-DD>] [--trigger-phrase <phrase>]... [--not-read <entry>]... [--replace-wrong] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n",
         "show" => "Usage: passdown show [--repo <dir> | --no-repo] [--notes-dir <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--now-unix <secs>] [--format framed|plain|json] [--audience self|team] [--blind-review] [--external-text <loc>=<path>]... [--external-version <loc>=<ver>]... [--] <note-path-or-id>\n",
+        "list" => "Usage: passdown list [--status active|wrong|withdrawn|all] [--label why|dont|how|map|handoff] [--verdict valid|unchecked_how|file_changed_since|pointers_only|stale|all] [--sharing private|team|restricted|all] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--format plain|json]\n  `--verdict stale` matches drifted, expired, failed-command, or non-offline pointers-only active notes (excluding unexpired `unchecked_how` and offline-only external notes).\n",
         "search" => "Usage: passdown search [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--] \"<query>\"\n",
+        "scan" => return crate::cli::scan::print_scan_help(),
         "wrong" => "Usage: passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",
         "withdraw" => "Usage: passdown withdraw [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",
         "review" => "Usage: passdown review [--repo <dir>] [--data-dir <dir>] [--dismiss <id>] [--today <YYYY-MM-DD>] [--format plain|json]\n",

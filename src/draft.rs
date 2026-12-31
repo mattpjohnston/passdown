@@ -16,8 +16,11 @@ use crate::note::{
     SourceKind, Status, SymbolRef, MAX_NOTE_BYTES,
 };
 use crate::sanitize::sanitize_single_line_capped;
+pub use crate::secrets::redact_if_sensitive;
 use crate::secrets::{format_findings_summary, scan_note, scan_text, Finding};
-use crate::section::{is_valid_sha256_hex, normalize_line_endings, sha256_hex};
+use crate::section::{
+    extract_line_range, is_valid_sha256_hex, normalize_line_endings, parse_line_range, sha256_hex,
+};
 use crate::store::{write_atomic_private, NoteStore, ProjectLock, StoreError};
 use crate::symbol::{detect_language, extract_symbol, extract_symbol_exact, SymbolError};
 use crate::truth_check::{
@@ -33,6 +36,8 @@ pub const MAX_DRAFT_BYTES: usize = 262_144;
 const DRAFT_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 const DRAFT_ID_PREFIX: &str = "draft-";
 const MAX_DRAFT_ID_LEN: usize = 64;
+/// Maximum permitted character length for a draft dismissal reason.
+pub const MAX_DISMISS_REASON_CHARS: usize = 500;
 
 /// Action proposed by a staged draft envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +231,8 @@ pub struct ProposalEnvelope {
     pub created_at_utc: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage_elapsed_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismiss_reason: Option<String>,
     pub provenance: DraftProvenance,
     pub anchor: DraftAnchor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,35 +372,6 @@ pub enum DraftError {
     IdMismatch { expected: String, found: String },
 }
 
-fn is_sensitive_diagnostic(field: &str, raw: &str) -> bool {
-    if raw.contains("/home/") || raw.contains("/Users/") {
-        return true;
-    }
-    if !scan_text(field, raw).is_empty()
-        || !scan_text(field, raw.trim_start_matches('-')).is_empty()
-    {
-        return true;
-    }
-    raw.split(['=', ':', ',']).any(|part| {
-        !part.is_empty()
-            && (!scan_text(field, part).is_empty()
-                || !scan_text(field, part.trim_start_matches('-')).is_empty())
-    })
-}
-
-/// Return `"[redacted]"` if `raw` contains any secret, personal detail, or
-/// home-path marker (including after stripping leading `-` or splitting on
-/// `=`, `:`, `,`); otherwise return a sanitized single-line preview capped to
-/// `max_chars`.
-#[must_use]
-pub fn redact_if_sensitive(field: &str, raw: &str, max_chars: usize) -> String {
-    if is_sensitive_diagnostic(field, raw) {
-        "[redacted]".to_owned()
-    } else {
-        sanitize_single_line_capped(raw, max_chars)
-    }
-}
-
 /// Return the private draft queue directory (`<state-dir>/drafts`).
 #[must_use]
 pub fn drafts_dir(state_dir: &Path) -> PathBuf {
@@ -437,6 +415,16 @@ pub fn compute_draft_id(
 ///
 /// Returns [`DraftError::TooLarge`] or [`DraftError::InvalidJson`] on failure.
 pub fn parse_proposal_input(raw: &[u8]) -> Result<ProposalInput, DraftError> {
+    parse_strict_json_struct(raw)
+}
+
+/// Parse raw draft JSON bytes into a [`ProposalEnvelope`], rejecting oversized
+/// payloads, invalid UTF-8, duplicate keys, trailing bytes, and unknown fields.
+///
+/// # Errors
+///
+/// Returns [`DraftError::TooLarge`] or [`DraftError::InvalidJson`] on failure.
+pub fn parse_proposal_envelope(raw: &[u8]) -> Result<ProposalEnvelope, DraftError> {
     parse_strict_json_struct(raw)
 }
 
@@ -491,6 +479,7 @@ pub fn stage_draft(
         status: DraftStatus::Pending,
         created_at_utc,
         triage_elapsed_s: input.triage_elapsed_s,
+        dismiss_reason: None,
         provenance: input.provenance,
         anchor: input.anchor,
         grounding: input.grounding,
@@ -763,7 +752,23 @@ fn approve_draft_impl(
 /// Returns [`DraftError`] if the draft is missing, unsafe, sensitive, invalid,
 /// or already `approved`.
 pub fn dismiss_draft(state_dir: &Path, raw_id: &str) -> Result<DismissOutcome, DraftError> {
-    dismiss_draft_impl(state_dir, raw_id, None)
+    dismiss_draft_with_reason(state_dir, raw_id, None)
+}
+
+/// Mark a pending draft as `dismissed` with an optional redacted reason under
+/// [`ProjectLock`].
+///
+/// # Errors
+///
+/// Returns [`DraftError`] if `reason` is invalid or sensitive, or if the draft
+/// is missing, unsafe, sensitive, invalid, already `approved`, or already
+/// `dismissed` with a newly supplied `reason`.
+pub fn dismiss_draft_with_reason(
+    state_dir: &Path,
+    raw_id: &str,
+    reason: Option<&str>,
+) -> Result<DismissOutcome, DraftError> {
+    dismiss_draft_impl(state_dir, raw_id, None, reason)
 }
 
 /// Same as [`dismiss_draft`], but fails closed with [`DraftError::Conflict`]
@@ -778,15 +783,48 @@ pub fn dismiss_draft_expected(
     raw_id: &str,
     expected: &ProposalEnvelope,
 ) -> Result<DismissOutcome, DraftError> {
-    dismiss_draft_impl(state_dir, raw_id, Some(expected))
+    dismiss_draft_expected_with_reason(state_dir, raw_id, expected, None)
+}
+
+/// Same as [`dismiss_draft_expected`], attaching an optional validated and
+/// fail-closed scanned dismissal reason.
+///
+/// # Errors
+///
+/// Returns [`DraftError`] if `reason` is invalid or sensitive, on conflict, on
+/// missing/unsafe/sensitive/invalid draft, or on invalid transition.
+pub fn dismiss_draft_expected_with_reason(
+    state_dir: &Path,
+    raw_id: &str,
+    expected: &ProposalEnvelope,
+    reason: Option<&str>,
+) -> Result<DismissOutcome, DraftError> {
+    dismiss_draft_impl(state_dir, raw_id, Some(expected), reason)
+}
+
+fn normalize_dismiss_reason(raw: Option<&str>) -> Result<Option<String>, DraftError> {
+    let Some(raw_text) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw_text.trim();
+    validate_single_line_field(trimmed, "dismiss_reason")?;
+    if trimmed.chars().count() > MAX_DISMISS_REASON_CHARS {
+        return Err(DraftError::Validation(format!(
+            "dismiss_reason must be at most {MAX_DISMISS_REASON_CHARS} characters"
+        )));
+    }
+    scan_text_fail_closed("dismiss_reason", trimmed)?;
+    Ok(Some(trimmed.to_owned()))
 }
 
 fn dismiss_draft_impl(
     state_dir: &Path,
     raw_id: &str,
     expected: Option<&ProposalEnvelope>,
+    reason: Option<&str>,
 ) -> Result<DismissOutcome, DraftError> {
     let draft_id = DraftId::parse(raw_id)?;
+    let clean_reason = normalize_dismiss_reason(reason)?;
     let _ = ensure_safe_drafts_dir(state_dir, false)?;
 
     let _lock = ProjectLock::acquire(state_dir, DRAFT_LOCK_TIMEOUT)?;
@@ -799,6 +837,12 @@ fn dismiss_draft_impl(
     ensure_matches_expected(&draft, expected)?;
 
     match draft.status {
+        DraftStatus::Dismissed if clean_reason.is_some() => {
+            Err(DraftError::InvalidTransition(format!(
+                "draft {} is already dismissed; cannot attach or overwrite dismiss_reason",
+                draft.draft_id
+            )))
+        }
         DraftStatus::Dismissed => Ok(DismissOutcome::AlreadyDismissed(draft)),
         DraftStatus::Approved => Err(DraftError::InvalidTransition(format!(
             "cannot dismiss approved draft {}",
@@ -806,6 +850,7 @@ fn dismiss_draft_impl(
         ))),
         DraftStatus::Pending => {
             draft.status = DraftStatus::Dismissed;
+            draft.dismiss_reason = clean_reason;
             let bytes = serialize_draft_envelope(&draft)?;
             write_atomic_private(&path, &bytes)?;
             Ok(DismissOutcome::Dismissed(draft))
@@ -1039,6 +1084,19 @@ fn validate_envelope_static(env: &ProposalEnvelope) -> Result<(), DraftError> {
         }
     }
     validate_utc_rfc3339(&env.created_at_utc)?;
+    if let Some(reason) = &env.dismiss_reason {
+        if env.status != DraftStatus::Dismissed {
+            return Err(DraftError::Validation(
+                "dismiss_reason is only valid when status is \"dismissed\"".to_owned(),
+            ));
+        }
+        validate_single_line_field(reason, "dismiss_reason")?;
+        if reason.chars().count() > MAX_DISMISS_REASON_CHARS {
+            return Err(DraftError::Validation(format!(
+                "dismiss_reason must be at most {MAX_DISMISS_REASON_CHARS} characters"
+            )));
+        }
+    }
     validate_single_line_field(&env.provenance.origin_type, "provenance.origin_type")?;
     validate_single_line_field(&env.provenance.origin_ref, "provenance.origin_ref")?;
     validate_text_field(
@@ -1069,6 +1127,12 @@ fn validate_envelope_static(env: &ProposalEnvelope) -> Result<(), DraftError> {
     }
     if let Some(range) = &env.anchor.line_range {
         validate_single_line_field(range, "anchor.line_range")?;
+        let _ = parse_line_range(range).map_err(|msg| {
+            DraftError::Validation(format!(
+                "invalid anchor.line_range {:?}: {msg}",
+                redact_if_sensitive("anchor.line_range", range, 80)
+            ))
+        })?;
     }
     if let Some(hash) = env
         .grounding
@@ -1115,6 +1179,11 @@ fn validate_note_spec_static(
                     .to_owned(),
             ));
         }
+        if anchor.line_range.is_some() {
+            return Err(DraftError::Validation(
+                "retire_note targets a note ID; omit anchor.line_range".to_owned(),
+            ));
+        }
         if !spec.source.is_empty() {
             validate_single_line_field(&spec.source, "note.source")?;
         }
@@ -1131,35 +1200,7 @@ fn validate_note_spec_static(
     }
 
     let (src_kind, src_loc) = parse_source_spec(&spec.source)?;
-    let has_symbol_anchor = anchor.symbol.is_some() || anchor.symbol_hash_normalized.is_some();
-    if has_symbol_anchor && !matches!(src_kind, SourceKind::Code | SourceKind::Script) {
-        return Err(DraftError::Validation(
-            "anchor.symbol is only valid for local code or script sources (.rs and .go only in M1); use quote anchoring for other sources".to_owned(),
-        ));
-    }
-    if matches!(src_kind, SourceKind::Code | SourceKind::Script) {
-        if !is_safe_repo_relative_path(&src_loc) {
-            return Err(DraftError::UnsafePath(safe_error_text(&src_loc)));
-        }
-        let anchor_loc = strip_local_source_prefix(&anchor.source);
-        if !is_safe_repo_relative_path(anchor_loc) {
-            return Err(DraftError::UnsafePath(safe_error_text(&anchor.source)));
-        }
-        if has_symbol_anchor {
-            detect_language(anchor_loc).map_err(|_| {
-                DraftError::Validation(format!(
-                    "anchor.symbol only supports .rs and .go sources in M1; use quote/lines anchoring for other languages ({})",
-                    safe_error_text(anchor_loc)
-                ))
-            })?;
-            if anchor_loc != src_loc {
-                return Err(DraftError::Validation(
-                    "anchor.source must match note.source path when anchor.symbol is set"
-                        .to_owned(),
-                ));
-            }
-        }
-    }
+    validate_anchor_for_source(src_kind, &src_loc, anchor)?;
     let pins = parse_all_pins(spec)?;
     validate_keep_inputs(spec.label, &pins, &[(src_kind, src_loc.as_str())])?;
     let quote = spec
@@ -1176,6 +1217,54 @@ fn validate_note_spec_static(
         .is_empty()
     {
         return Err(DraftError::Note(NoteError::EmptyBody));
+    }
+    Ok(())
+}
+
+fn validate_anchor_for_source(
+    src_kind: SourceKind,
+    src_loc: &str,
+    anchor: &DraftAnchor,
+) -> Result<(), DraftError> {
+    let has_symbol_anchor = anchor.symbol.is_some() || anchor.symbol_hash_normalized.is_some();
+    if has_symbol_anchor && !matches!(src_kind, SourceKind::Code | SourceKind::Script) {
+        return Err(DraftError::Validation(
+            "anchor.symbol is only valid for local code or script sources (.rs and .go only in M1); use quote anchoring for other sources".to_owned(),
+        ));
+    }
+    if anchor.line_range.is_some() && !matches!(src_kind, SourceKind::Code | SourceKind::Script) {
+        return Err(DraftError::Validation(
+            "anchor.line_range is only valid for local code or script sources".to_owned(),
+        ));
+    }
+    if matches!(src_kind, SourceKind::Code | SourceKind::Script) {
+        if !is_safe_repo_relative_path(src_loc) {
+            return Err(DraftError::UnsafePath(safe_error_text(src_loc)));
+        }
+        let anchor_loc = strip_local_source_prefix(&anchor.source);
+        if !is_safe_repo_relative_path(anchor_loc) {
+            return Err(DraftError::UnsafePath(safe_error_text(&anchor.source)));
+        }
+        if anchor.line_range.is_some() && anchor_loc != src_loc {
+            return Err(DraftError::Validation(
+                "anchor.source must match note.source path when anchor.line_range is set"
+                    .to_owned(),
+            ));
+        }
+        if has_symbol_anchor {
+            detect_language(anchor_loc).map_err(|_| {
+                DraftError::Validation(format!(
+                    "anchor.symbol only supports .rs and .go sources in M1; use quote/lines anchoring for other languages ({})",
+                    safe_error_text(anchor_loc)
+                ))
+            })?;
+            if anchor_loc != src_loc {
+                return Err(DraftError::Validation(
+                    "anchor.source must match note.source path when anchor.symbol is set"
+                        .to_owned(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1203,7 +1292,10 @@ fn scan_constructed_note_fail_closed(note: &Note) -> Result<(), DraftError> {
     Ok(())
 }
 
-fn scan_envelope_fail_closed(env: &ProposalEnvelope) -> Result<(), DraftError> {
+/// Collect all secret and personal-detail findings across every text field on
+/// a [`ProposalEnvelope`] without truncation.
+#[must_use]
+pub fn collect_envelope_findings(env: &ProposalEnvelope) -> Vec<Finding> {
     let mut findings: Vec<Finding> = Vec::new();
     let mut scan = |field: &str, value: &str| {
         findings.extend(scan_text(field, value));
@@ -1211,6 +1303,9 @@ fn scan_envelope_fail_closed(env: &ProposalEnvelope) -> Result<(), DraftError> {
 
     scan("draft_id", &env.draft_id);
     scan("created_at_utc", &env.created_at_utc);
+    if let Some(reason) = &env.dismiss_reason {
+        scan("dismiss_reason", reason);
+    }
     scan("provenance.origin_type", &env.provenance.origin_type);
     scan("provenance.origin_ref", &env.provenance.origin_ref);
     scan(
@@ -1263,9 +1358,56 @@ fn scan_envelope_fail_closed(env: &ProposalEnvelope) -> Result<(), DraftError> {
         scan("note.target_note_id", target);
     }
 
+    findings
+}
+
+fn scan_envelope_fail_closed(env: &ProposalEnvelope) -> Result<(), DraftError> {
+    let findings = collect_envelope_findings(env);
     if !findings.is_empty() {
         let refs: Vec<&Finding> = findings.iter().collect();
         return Err(DraftError::SensitiveContent(format_findings_summary(&refs)));
+    }
+    Ok(())
+}
+
+fn validate_anchor_line_range(
+    src_loc: &str,
+    normalized: &str,
+    anchor: &DraftAnchor,
+    quote: &str,
+    is_approve: bool,
+) -> Result<(), DraftError> {
+    let Some(range_raw) = anchor.line_range.as_deref() else {
+        return Ok(());
+    };
+    let (start, end) = parse_line_range(range_raw).map_err(|msg| {
+        DraftError::Validation(format!(
+            "invalid anchor.line_range {:?}: {msg}",
+            redact_if_sensitive("anchor.line_range", range_raw, 80)
+        ))
+    })?;
+    let slice = extract_line_range(normalized, start, end).map_err(|total_lines| {
+        let msg = format!(
+            "anchor.line_range {start}-{end} is out of range for source {} (file has {total_lines} lines)",
+            safe_error_text(src_loc)
+        );
+        if is_approve {
+            DraftError::DriftDetected(msg)
+        } else {
+            DraftError::GroundingFailed(msg)
+        }
+    })?;
+    let norm_quote = normalize_line_endings(quote);
+    if !slice.contains(&norm_quote) {
+        let msg = format!(
+            "quote was not found within anchor.line_range {start}-{end} of {}",
+            safe_error_text(src_loc)
+        );
+        return Err(if is_approve {
+            DraftError::DriftDetected(msg)
+        } else {
+            DraftError::GroundingFailed(msg)
+        });
     }
     Ok(())
 }
@@ -1358,6 +1500,7 @@ fn build_note_from_spec(
             let hash = sha256_hex(normalized.as_bytes());
             let sym = resolve_note_symbol(&src_loc, &normalized, anchor, is_approve)?;
             let _ = validate_quotes_for_source(&src_loc, &normalized, None, &quotes)?;
+            validate_anchor_line_range(&src_loc, &normalized, anchor, &quotes[0], is_approve)?;
             (Some(hash), sym)
         }
         SourceKind::External | SourceKind::Command => (None, None),
@@ -1858,7 +2001,7 @@ fn read_draft_file_with_meta(
     let _ = pre_meta;
 
     let bytes = read_bounded(file, MAX_DRAFT_BYTES).map_err(map_bounded_read_err)?;
-    let envelope: ProposalEnvelope = parse_strict_json_struct(&bytes)?;
+    let envelope = parse_proposal_envelope(&bytes)?;
     if envelope.schema_version != DRAFT_SCHEMA_VERSION {
         return Err(DraftError::UnsupportedSchemaVersion(
             envelope.schema_version,
@@ -1978,6 +2121,7 @@ mod tests {
             status: DraftStatus::Pending,
             created_at_utc: "2026-02-01T00:00:00Z".to_owned(),
             triage_elapsed_s: None,
+            dismiss_reason: None,
             provenance: DraftProvenance {
                 origin_type: "audit".to_owned(),
                 origin_ref: "a-1".to_owned(),

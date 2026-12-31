@@ -5,25 +5,23 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use passdown::draft::{
-    approve_draft, dismiss_draft, list_drafts, load_draft, redact_if_sensitive, stage_draft,
-    ApproveAction, ApproveOutcome, DismissOutcome, DraftError, DraftId, DraftStatus,
-    ProposalEnvelope, StageOutcome, MAX_DRAFT_BYTES,
+    approve_draft, dismiss_draft_with_reason, list_drafts, load_draft, redact_if_sensitive,
+    stage_draft, ApproveAction, ApproveOutcome, DismissOutcome, DraftError, DraftId, DraftStatus,
+    ProposalEnvelope, StageOutcome, MAX_DISMISS_REASON_CHARS, MAX_DRAFT_BYTES,
 };
 use passdown::note::CalendarDate;
-use passdown::project::{
-    discover_repo, load_project, resolve_data_dir, ProjectConfig, ProjectError, ProjectPaths,
-    RepoInfo,
-};
+use passdown::project::{ProjectConfig, ProjectPaths, RepoInfo};
 use passdown::read_bounded;
 use passdown::sanitize::{escape_wrapper_tags, sanitize_single_line_capped, sanitize_text};
+use passdown::secrets::scan_text;
 use passdown::store::{extra_notes_dirs, EventEntry, EventKind, EventLog, NoteStore};
 use passdown::HookInputError;
 use serde_json::json;
 
 use super::{
     current_unix_secs, current_utc_date, io_err, log_event_best_effort, reject_inline_value,
-    resolve_repo_dir, split_flag_inline, usage_err, write_stdout, CliError, CliResult, Parsed,
-    StatusFormat,
+    require_project_redacted, split_flag_inline, take_redacted_arg, take_redacted_path_arg,
+    usage_err, write_stdout, CliError, CliResult, Parsed, StatusFormat,
 };
 use crate::print_subcommand_help;
 
@@ -31,7 +29,7 @@ const DRAFT_USAGE_ADD: &str = "Usage: passdown draft add --json <path|-> [--repo
 const DRAFT_USAGE_LIST: &str = "Usage: passdown draft list [--status pending|approved|dismissed|all] [--repo <dir>] [--data-dir <dir>] [--format plain|json]\n";
 const DRAFT_USAGE_SHOW: &str = "Usage: passdown draft show [--repo <dir>] [--data-dir <dir>] [--format plain|json] [--] <draft_id>\n";
 const DRAFT_USAGE_APPROVE: &str = "Usage: passdown draft approve [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--format plain|json] [--] <draft_id>\n";
-const DRAFT_USAGE_DISMISS: &str = "Usage: passdown draft dismiss [--repo <dir>] [--data-dir <dir>] [--format plain|json] [--] <draft_id>\n";
+const DRAFT_USAGE_DISMISS: &str = "Usage: passdown draft dismiss [--reason <text>] [--repo <dir>] [--data-dir <dir>] [--format plain|json] [--] <draft_id>\n";
 
 pub(crate) fn print_draft_help() -> CliResult<()> {
     let mut out =
@@ -116,81 +114,11 @@ pub(super) fn parse_draft_format(raw: &str, cmd_name: &str) -> CliResult<StatusF
     }
 }
 
-pub(super) fn take_draft_arg<'a>(
-    args: &'a [String],
-    index: &mut usize,
-    inline: Option<&'a str>,
-    flag: &str,
-    allow_single_dash: bool,
-) -> CliResult<&'a str> {
-    if let Some(val) = inline {
-        return Ok(val);
-    }
-    *index += 1;
-    let val = args
-        .get(*index)
-        .map(String::as_str)
-        .ok_or_else(|| usage_err(format!("missing value for {flag}")))?;
-    if val.starts_with('-') && !(allow_single_dash && val == "-") {
-        return Err(usage_err(format!(
-            "missing value for {flag} (got flag-like value; use `{flag}=<value>` if intentional)"
-        )));
-    }
-    Ok(val)
-}
-
-pub(super) fn take_draft_path_arg(
-    args: &[String],
-    index: &mut usize,
-    inline: Option<&str>,
-    flag: &str,
-) -> CliResult<PathBuf> {
-    let val = take_draft_arg(args, index, inline, flag, false)?;
-    if val.trim().is_empty() {
-        return Err(usage_err(format!("{flag} must not be empty")));
-    }
-    Ok(PathBuf::from(val))
-}
-
-fn safe_project_err(err: &ProjectError) -> CliError {
-    // Emit path-free diagnostics so user-supplied `--repo`, `--data-dir`, or `cwd` bytes
-    // (including partial emails, dot-prefixed values, or long paths) never reach stderr.
-    match err {
-        ProjectError::DataDirUnavailable => usage_err(err.to_string()),
-        ProjectError::NotARepository(_) => {
-            usage_err("not inside a git repository; run `passdown init` inside a git repository")
-        }
-        ProjectError::NetworkFilesystem { fs_type, .. } => usage_err(format!(
-            "refusing to store Passdown data on network filesystem ({})",
-            redact_if_sensitive("fs_type", fs_type, 40)
-        )),
-        ProjectError::DataDirInsideRepository { .. } => {
-            usage_err("refusing to store Passdown data inside the repository")
-        }
-        ProjectError::InvalidGitMetadata { .. } => usage_err("invalid git metadata in repository"),
-        ProjectError::InvalidProjectConfig { .. } => usage_err("invalid project configuration"),
-        ProjectError::Io(_) => io_err("failed to access repository or data directory"),
-    }
-}
-
 pub(super) fn resolve_draft_project(
     repo: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> CliResult<(RepoInfo, ProjectConfig, ProjectPaths)> {
-    let repo_dir =
-        resolve_repo_dir(repo).map_err(|(code, _)| (code, "cannot determine cwd".to_owned()))?;
-    let data_root = resolve_data_dir(data_dir).map_err(|err| safe_project_err(&err))?;
-    match load_project(&repo_dir, &data_root).map_err(|err| safe_project_err(&err))? {
-        Some(found) => Ok(found),
-        None => match discover_repo(&repo_dir).map_err(|err| safe_project_err(&err))? {
-            None => Err(usage_err(
-                "not inside a git repository; run `passdown init` inside a git repository",
-            )),
-            Some(_) => Err(usage_err(
-                "Passdown is not turned on for this repository. Run `passdown init` first.",
-            )),
-        },
-    }
+    require_project_redacted(repo, data_dir)
 }
 
 pub(super) fn parse_draft_date(raw: &str) -> CliResult<CalendarDate> {
@@ -279,22 +207,22 @@ fn parse_draft_add_args(args: &[String]) -> CliResult<Parsed<DraftAddArgs>> {
             }
             "--json" => {
                 parsed.json_path =
-                    Some(take_draft_arg(args, &mut i, inline, "--json", true)?.to_owned());
+                    Some(take_redacted_arg(args, &mut i, inline, "--json", true)?.to_owned());
             }
             "--repo" => {
-                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
+                parsed.repo = Some(take_redacted_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
+                parsed.data_dir = Some(take_redacted_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" => {
-                parsed.today = Some(parse_draft_date(take_draft_arg(
+                parsed.today = Some(parse_draft_date(take_redacted_arg(
                     args, &mut i, inline, "--today", false,
                 )?)?);
             }
             "--format" => {
                 parsed.format = parse_draft_format(
-                    take_draft_arg(args, &mut i, inline, "--format", false)?,
+                    take_redacted_arg(args, &mut i, inline, "--format", false)?,
                     "draft add",
                 )?;
             }
@@ -438,18 +366,18 @@ fn parse_draft_list_args(args: &[String]) -> CliResult<Parsed<DraftListArgs>> {
                 return Ok(Parsed::Help);
             }
             "--status" => {
-                let raw = take_draft_arg(args, &mut i, inline, "--status", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--status", false)?;
                 parsed.status_filter = parse_status_filter(raw)?;
             }
             "--repo" => {
-                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
+                parsed.repo = Some(take_redacted_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
+                parsed.data_dir = Some(take_redacted_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--format" => {
                 parsed.format = parse_draft_format(
-                    take_draft_arg(args, &mut i, inline, "--format", false)?,
+                    take_redacted_arg(args, &mut i, inline, "--format", false)?,
                     "draft list",
                 )?;
             }
@@ -479,6 +407,7 @@ pub(super) fn parse_status_filter(raw: &str) -> CliResult<Option<DraftStatus>> {
 
 struct DraftIdArgs {
     draft_id: Option<String>,
+    reason: Option<String>,
     repo: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     today: Option<CalendarDate>,
@@ -486,7 +415,7 @@ struct DraftIdArgs {
 }
 
 fn run_draft_show(args: &[String]) -> CliResult<()> {
-    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft show", false)? else {
+    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft show", false, false)? else {
         return write_stdout(DRAFT_USAGE_SHOW);
     };
     let raw_id = parsed
@@ -544,7 +473,7 @@ pub(super) fn log_approved_draft_event(event_log: &EventLog, outcome: &ApproveOu
 }
 
 fn run_draft_approve(args: &[String]) -> CliResult<()> {
-    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft approve", true)? else {
+    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft approve", true, false)? else {
         return write_stdout(DRAFT_USAGE_APPROVE);
     };
     let raw_id = parsed
@@ -587,8 +516,33 @@ fn run_draft_approve(args: &[String]) -> CliResult<()> {
     }
 }
 
+pub(super) fn log_dismiss_sensitive_event(
+    event_log: &EventLog,
+    reason: Option<&str>,
+    summary: &str,
+) {
+    let reason_blocked =
+        reason.is_some_and(|raw| !scan_text("dismiss_reason", raw.trim()).is_empty());
+    let detail = if reason_blocked {
+        format!("blocked sensitive draft dismiss reason: {summary}")
+    } else {
+        format!("blocked sensitive stored draft during dismiss: {summary}")
+    };
+    log_event_best_effort(
+        event_log,
+        EventEntry::new(
+            current_unix_secs(),
+            EventKind::Skipped,
+            None,
+            None,
+            Some("draft".to_owned()),
+            detail,
+        ),
+    );
+}
+
 fn run_draft_dismiss(args: &[String]) -> CliResult<()> {
-    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft dismiss", false)? else {
+    let Parsed::Value(parsed) = parse_draft_id_args(args, "draft dismiss", false, true)? else {
         return write_stdout(DRAFT_USAGE_DISMISS);
     };
     let raw_id = parsed
@@ -598,7 +552,14 @@ fn run_draft_dismiss(args: &[String]) -> CliResult<()> {
     let _ = DraftId::parse(raw_id).map_err(|e| draft_err(&e))?;
     let (_repo, _cfg, paths) =
         resolve_draft_project(parsed.repo.as_deref(), parsed.data_dir.as_deref())?;
-    let outcome = dismiss_draft(&paths.state_dir, raw_id).map_err(|e| draft_err(&e))?;
+    let event_log = EventLog::new(paths.state_dir.join("events.jsonl"));
+    let outcome = dismiss_draft_with_reason(&paths.state_dir, raw_id, parsed.reason.as_deref())
+        .map_err(|err| {
+            if let DraftError::SensitiveContent(ref summary) = err {
+                log_dismiss_sensitive_event(&event_log, parsed.reason.as_deref(), summary);
+            }
+            draft_err(&err)
+        })?;
     let (label, draft) = match &outcome {
         DismissOutcome::Dismissed(d) => ("dismissed", d),
         DismissOutcome::AlreadyDismissed(d) => ("already_dismissed", d),
@@ -626,9 +587,11 @@ fn parse_draft_id_args(
     args: &[String],
     cmd_name: &str,
     allow_today: bool,
+    allow_reason: bool,
 ) -> CliResult<Parsed<DraftIdArgs>> {
     let mut parsed = DraftIdArgs {
         draft_id: None,
+        reason: None,
         repo: None,
         data_dir: None,
         today: None,
@@ -653,20 +616,27 @@ fn parse_draft_id_args(
                 reject_inline_value(flag, inline)?;
                 return Ok(Parsed::Help);
             }
+            "--reason" if allow_reason => {
+                if parsed.reason.is_some() {
+                    return Err(usage_err("cannot pass --reason more than once"));
+                }
+                parsed.reason =
+                    Some(take_redacted_arg(args, &mut i, inline, "--reason", false)?.to_owned());
+            }
             "--repo" => {
-                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
+                parsed.repo = Some(take_redacted_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
+                parsed.data_dir = Some(take_redacted_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" if allow_today => {
-                parsed.today = Some(parse_draft_date(take_draft_arg(
+                parsed.today = Some(parse_draft_date(take_redacted_arg(
                     args, &mut i, inline, "--today", false,
                 )?)?);
             }
             "--format" => {
                 parsed.format = parse_draft_format(
-                    take_draft_arg(args, &mut i, inline, "--format", false)?,
+                    take_redacted_arg(args, &mut i, inline, "--format", false)?,
                     cmd_name,
                 )?;
             }
@@ -709,6 +679,13 @@ fn render_draft_plain(draft: &ProposalEnvelope) -> String {
     let _ = writeln!(out, "proposal_kind: {}", draft.proposal_kind.as_str());
     let _ = writeln!(out, "trust_tier: {}", draft.trust_tier.as_str());
     let _ = writeln!(out, "status: {}", draft.status.as_str());
+    if let Some(reason) = &draft.dismiss_reason {
+        let _ = writeln!(
+            out,
+            "dismiss_reason: {}",
+            safe_line(reason, MAX_DISMISS_REASON_CHARS)
+        );
+    }
     let _ = writeln!(
         out,
         "created_at_utc: {}",
@@ -761,6 +738,12 @@ fn render_draft_plain(draft: &ProposalEnvelope) -> String {
         }
     }
     let _ = writeln!(out, "note_id: {}", safe_line(&draft.note.id, 64));
+    render_draft_note_fields(&mut out, draft);
+    out.push_str("</untrusted-note>\n");
+    out
+}
+
+fn render_draft_note_fields(out: &mut String, draft: &ProposalEnvelope) {
     let _ = writeln!(out, "label: {}", draft.note.label.as_str());
     let _ = writeln!(out, "source: {}", safe_line(&draft.note.source, 200));
     let _ = writeln!(out, "pin: {}", safe_line(&draft.note.pin, 200));
@@ -786,8 +769,6 @@ fn render_draft_plain(draft: &ProposalEnvelope) -> String {
     if !body.trim().is_empty() {
         let _ = writeln!(out, "body:\n{body}");
     }
-    out.push_str("</untrusted-note>\n");
-    out
 }
 
 pub(super) fn write_json_line<T: serde::Serialize>(value: &T) -> CliResult<()> {

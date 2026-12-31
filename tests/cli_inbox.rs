@@ -1094,3 +1094,65 @@ fn inbox_hostile_fields_tampered_draft_and_symbol_only_drift() -> Result<(), Box
     assert!(matches!(err, Err(DraftError::DriftDetected(_))), "{err:?}");
     Ok(())
 }
+
+#[test]
+fn inbox_dismiss_with_reason_renders_and_blocks_sensitive() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/a.rs"), "pub fn alpha() {}\n")?;
+    let d = mk_draft("draft-r", "why-r", "src/a.rs", "pub fn alpha() {}", "Body.");
+    assert!(stage_draft(&repo, &data, &d, "2026-02-01")?
+        .status
+        .success());
+
+    // Secret in `d <reason>` fails closed, logs EventKind::Skipped, and keeps draft pending.
+    let secret = synthetic_gh_token();
+    let bad_input = format!("d token {secret}\nq\n");
+    let bad = inbox_cmd(
+        &repo,
+        &data,
+        &["--today", "2026-02-01"],
+        Some(bad_input.as_bytes()),
+    )?;
+    assert!(bad.status.success());
+    let bad_stdout = String::from_utf8_lossy(&bad.stdout);
+    assert!(!bad_stdout.contains(&secret), "{bad_stdout}");
+    assert!(
+        bad_stdout.contains("Cannot dismiss draft draft-r:"),
+        "{bad_stdout}"
+    );
+    let events = common::read_events(&repo, &data)?;
+    assert!(events
+        .iter()
+        .any(|e| e.kind == passdown::store::EventKind::Skipped
+            && e.detail.contains("blocked sensitive draft dismiss reason")));
+
+    // Valid `d <reason>` persists reason and renders it when viewing dismissed cards.
+    let ok = inbox_cmd(
+        &repo,
+        &data,
+        &["--today", "2026-02-01"],
+        Some(b"d Duplicate guidance\nq\n"),
+    )?;
+    assert!(ok.status.success());
+    let ok_stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(
+        ok_stdout.contains("Dismissed draft draft-r."),
+        "{ok_stdout}"
+    );
+    assert!(ok_stdout.contains("Summary: approved=0, dismissed=1, skipped=0"));
+
+    let hist = inbox_cmd(
+        &repo,
+        &data,
+        &["--status", "dismissed", "--today", "2026-02-01"],
+        Some(b"q\n"),
+    )?;
+    assert!(hist.status.success());
+    let hist_stdout = String::from_utf8_lossy(&hist.stdout);
+    assert!(
+        hist_stdout.contains("dismiss_reason: Duplicate guidance"),
+        "{hist_stdout}"
+    );
+    Ok(())
+}

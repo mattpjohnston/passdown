@@ -1121,11 +1121,7 @@ fn digest_mismatch_err(given: &str) -> HandoverError {
 }
 
 pub(crate) const fn status_str(status: Status) -> &'static str {
-    match status {
-        Status::Active => "active",
-        Status::Wrong => "wrong",
-        Status::Withdrawn => "withdrawn",
-    }
+    status.as_str()
 }
 
 fn resolve_repo_context(repo_root: &Path) -> Result<RepoContext, HandoverError> {
@@ -1541,16 +1537,7 @@ fn format_index_block(
 }
 
 pub(crate) const fn pin_kind_str(kind: PinKind) -> &'static str {
-    match kind {
-        PinKind::File => "file",
-        PinKind::Folder => "folder",
-        PinKind::Glob => "glob",
-        PinKind::Document => "document",
-        PinKind::WebPage => "web_page",
-        PinKind::Command => "command",
-        PinKind::Workflow => "workflow",
-        PinKind::Branch => "branch",
-    }
+    kind.as_str()
 }
 
 fn read_agents_md_checked(path: &Path, ctx: &RepoContext) -> Result<Option<String>, HandoverError> {

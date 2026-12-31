@@ -8,7 +8,9 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::guards::validate_bounded_pin_glob;
 use crate::sanitize::{sanitize_single_line_capped, sanitize_text};
-use crate::secrets::{redact_if_secret, sanitize_or_redact_secret};
+use crate::secrets::{
+    is_sensitive_diagnostic, redact_if_secret, redact_if_sensitive, sanitize_or_redact_secret,
+};
 use crate::section::{
     find_section, is_markdown_path, is_valid_sha256_hex, normalize_heading_query,
     normalize_line_endings, split_sections,
@@ -43,11 +45,8 @@ impl NoteId {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
         if !valid_len || !not_flag_like || !valid_chars {
-            return Err(NoteError::InvalidNoteId(sanitize_or_redact_secret(
-                "id",
-                raw,
-                160,
-                "[redacted]",
+            return Err(NoteError::InvalidNoteId(redact_if_sensitive(
+                "id", raw, 160,
             )));
         }
         Ok(Self(raw.to_owned()))
@@ -178,44 +177,23 @@ impl FromStr for CalendarDate {
     type Err = NoteError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let invalid = || NoteError::InvalidDate(redact_if_sensitive("date", s, 160));
         let bytes = s.as_bytes();
         if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
-            return Err(NoteError::InvalidDate(sanitize_or_redact_secret(
-                "date",
-                s,
-                160,
-                "[redacted]",
-            )));
+            return Err(invalid());
         }
-        let year_str = s.get(0..4).ok_or_else(|| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
-        let month_str = s.get(5..7).ok_or_else(|| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
-        let day_str = s.get(8..10).ok_or_else(|| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
+        let year_str = s.get(0..4).ok_or_else(invalid)?;
+        let month_str = s.get(5..7).ok_or_else(invalid)?;
+        let day_str = s.get(8..10).ok_or_else(invalid)?;
         if !year_str.bytes().all(|b| b.is_ascii_digit())
             || !month_str.bytes().all(|b| b.is_ascii_digit())
             || !day_str.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(NoteError::InvalidDate(sanitize_or_redact_secret(
-                "date",
-                s,
-                160,
-                "[redacted]",
-            )));
+            return Err(invalid());
         }
-        let year: u16 = year_str.parse().map_err(|_| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
-        let month: u8 = month_str.parse().map_err(|_| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
-        let day: u8 = day_str.parse().map_err(|_| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
+        let year: u16 = year_str.parse().map_err(|_| invalid())?;
+        let month: u8 = month_str.parse().map_err(|_| invalid())?;
+        let day: u8 = day_str.parse().map_err(|_| invalid())?;
         Self::new(year, month, day)
     }
 }
@@ -313,6 +291,17 @@ pub enum Status {
     Withdrawn,
 }
 
+impl Status {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Wrong => "wrong",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+}
+
 /// Sharing visibility level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -321,6 +310,17 @@ pub enum Sharing {
     Private,
     Team,
     Restricted,
+}
+
+impl Sharing {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Team => "team",
+            Self::Restricted => "restricted",
+        }
+    }
 }
 
 /// Kind of thing a note is pinned to.
@@ -335,6 +335,22 @@ pub enum PinKind {
     Command,
     Workflow,
     Branch,
+}
+
+impl PinKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+            Self::Glob => "glob",
+            Self::Document => "document",
+            Self::WebPage => "web_page",
+            Self::Command => "command",
+            Self::Workflow => "workflow",
+            Self::Branch => "branch",
+        }
+    }
 }
 
 /// Pin target describing when a note should surface.
@@ -353,6 +369,18 @@ pub enum SourceKind {
     Script,
     Command,
     External,
+}
+
+impl SourceKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Script => "script",
+            Self::Command => "command",
+            Self::External => "external",
+        }
+    }
 }
 
 /// Section anchor recorded when the note was created.
@@ -621,16 +649,32 @@ pub fn is_safe_repo_relative_path(raw: &str) -> bool {
 /// Returns a [`NoteError`] if frontmatter is missing, malformed, or violates
 /// any structural invariant.
 pub fn parse_note(raw: &str) -> Result<Note, NoteError> {
+    parse_note_inner(raw, false).map(|(note, _)| note)
+}
+
+/// Parse a Markdown note with [`parse_note`] and also return any unparsed raw
+/// regions excluded from [`Note`] fields (the optional leading HTML banner and
+/// any TOML frontmatter comments joined by `\n`) so scanners can inspect them
+/// without heuristic deduplication.
+///
+/// # Errors
+///
+/// Returns a [`NoteError`] if frontmatter is missing, malformed, or violates
+/// any structural invariant.
+pub fn parse_note_with_unparsed(raw: &str) -> Result<(Note, Vec<String>), NoteError> {
+    parse_note_inner(raw, true)
+}
+
+fn parse_note_inner(raw: &str, collect_unparsed: bool) -> Result<(Note, Vec<String>), NoteError> {
     let without_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let normalized = normalize_line_endings(without_bom);
-    let (toml_text, body_raw) = split_frontmatter(&normalized)?;
+    let (banner, toml_text, body_raw) = split_frontmatter_with_banner(&normalized)?;
     let header: NoteHeader = toml::from_str(toml_text).map_err(|err| {
-        let msg = sanitize_or_redact_secret(
-            "frontmatter",
-            err.message(),
-            240,
-            "redacted (secret detected)",
-        );
+        let msg = if is_sensitive_diagnostic("frontmatter", err.message()) {
+            "redacted (sensitive content detected)".to_owned()
+        } else {
+            sanitize_single_line_capped(err.message(), 240)
+        };
         let line_hint = err.span().map_or_else(String::new, |span| {
             let line = toml_text.get(..span.start).map_or(1, |prefix| {
                 prefix.bytes().filter(|b| *b == b'\n').count() + 1
@@ -641,7 +685,17 @@ pub fn parse_note(raw: &str) -> Result<Note, NoteError> {
     })?;
     let body = body_raw.trim().to_owned();
     validate_note(&header, &body)?;
-    Ok(Note { header, body })
+    let mut unparsed = Vec::new();
+    if collect_unparsed {
+        if let Some(banner_line) = banner {
+            unparsed.push(banner_line.to_owned());
+        }
+        let comments = extract_toml_comments(toml_text);
+        if !comments.is_empty() {
+            unparsed.push(comments.join("\n"));
+        }
+    }
+    Ok((Note { header, body }, unparsed))
 }
 
 /// Validate and serialize a [`Note`] to canonical Markdown with `+++` TOML
@@ -990,11 +1044,13 @@ pub fn load_note_by_id(notes_dir: &Path, id: &NoteId) -> Result<Note, NoteError>
     Ok(note)
 }
 
-fn split_frontmatter(normalized: &str) -> Result<(&str, &str), NoteError> {
-    let mut cursor = normalized;
-    if let Some(rest) = skip_optional_banner(cursor) {
-        cursor = rest;
-    }
+fn split_frontmatter_with_banner(
+    normalized: &str,
+) -> Result<(Option<&str>, &str, &str), NoteError> {
+    let (banner, cursor) = match skip_optional_banner_split(normalized) {
+        Some((b, rest)) => (Some(b), rest),
+        None => (None, normalized),
+    };
     let after_open = cursor
         .strip_prefix("+++\n")
         .ok_or(NoteError::MissingFrontmatter)?;
@@ -1008,14 +1064,14 @@ fn split_frontmatter(normalized: &str) -> Result<(&str, &str), NoteError> {
             let body_part = after_open
                 .get(offset + line.len()..)
                 .ok_or(NoteError::MissingFrontmatter)?;
-            return Ok((toml_part, body_part));
+            return Ok((banner, toml_part, body_part));
         }
         offset += line.len();
     }
     Err(NoteError::MissingFrontmatter)
 }
 
-fn skip_optional_banner(text: &str) -> Option<&str> {
+fn skip_optional_banner_split(text: &str) -> Option<(&str, &str)> {
     let first_line_end = text.find('\n')?;
     let first_line = text.get(..first_line_end)?.trim();
     if first_line.starts_with("<!--") && first_line.ends_with("-->") {
@@ -1023,10 +1079,99 @@ fn skip_optional_banner(text: &str) -> Option<&str> {
         while let Some(next) = rest.strip_prefix('\n') {
             rest = next;
         }
-        Some(rest)
+        Some((first_line, rest))
     } else {
         None
     }
+}
+
+fn extract_toml_comments(toml_text: &str) -> Vec<String> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Normal,
+        BasicStr,
+        MultiBasicStr,
+        LiteralStr,
+        MultiLiteralStr,
+    }
+
+    let bytes = toml_text.as_bytes();
+    let mut state = State::Normal;
+    let mut i = 0usize;
+    let mut comments = Vec::new();
+
+    while let Some(&b) = bytes.get(i) {
+        match state {
+            State::Normal => {
+                if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    state = State::MultiBasicStr;
+                    i += 3;
+                } else if b == b'"' {
+                    state = State::BasicStr;
+                    i += 1;
+                } else if bytes.get(i..i + 3) == Some(b"'''") {
+                    state = State::MultiLiteralStr;
+                    i += 3;
+                } else if b == b'\'' {
+                    state = State::LiteralStr;
+                    i += 1;
+                } else if b == b'#' {
+                    let start = i;
+                    while bytes.get(i).is_some_and(|&c| c != b'\n') {
+                        i += 1;
+                    }
+                    if let Some(comment) = toml_text.get(start..i) {
+                        comments.push(comment.to_owned());
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::BasicStr => {
+                if b == b'\\' {
+                    i = i.saturating_add(2);
+                } else if b == b'"' {
+                    state = State::Normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            State::MultiBasicStr => {
+                if b == b'\\' {
+                    i = i.saturating_add(2);
+                } else if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'"') {
+                        run += 1;
+                    }
+                    state = State::Normal;
+                    i += run;
+                } else {
+                    i += 1;
+                }
+            }
+            State::LiteralStr => {
+                if b == b'\'' {
+                    state = State::Normal;
+                }
+                i += 1;
+            }
+            State::MultiLiteralStr => {
+                if bytes.get(i..i + 3) == Some(b"'''") {
+                    let mut run = 3usize;
+                    while run < 5 && bytes.get(i + run) == Some(&b'\'') {
+                        run += 1;
+                    }
+                    state = State::Normal;
+                    i += run;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    comments
 }
 
 fn validate_note(header: &NoteHeader, body: &str) -> Result<(), NoteError> {
