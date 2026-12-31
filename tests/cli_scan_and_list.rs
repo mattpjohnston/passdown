@@ -1044,6 +1044,20 @@ fn show_no_repo_redacts_dotted_email_in_toml_enum_error() -> Result<(), Box<dyn 
         !stderr.contains("synth") && !stderr.contains("example.org"),
         "leaked dotted email in TOML enum error: {stderr}"
     );
+
+    let trailing_hyphen_glpat = format!(
+        "{}{}-",
+        ["gl", "pat", "-"].concat(),
+        ["a1b2c3d4e5", "f6g7h8i9j"].concat()
+    );
+    let flag_glpat = format!("--{trailing_hyphen_glpat}");
+    let glpat_out = run_cli(&["list", &flag_glpat])?;
+    assert_eq!(glpat_out.status.code(), Some(2));
+    let glpat_err = String::from_utf8_lossy(&glpat_out.stderr);
+    assert!(
+        !glpat_err.contains(&trailing_hyphen_glpat),
+        "leaked trailing-hyphen glpat token: {glpat_err}"
+    );
     Ok(())
 }
 

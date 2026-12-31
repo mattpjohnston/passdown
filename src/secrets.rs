@@ -134,16 +134,35 @@ pub fn redact_if_secret(field: &str, text: &str) -> String {
     }
 }
 
+fn hits_sensitive(field: &str, s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if !scan_text(field, s).is_empty() {
+        return true;
+    }
+    let start_trimmed = s.trim_start_matches(['-', '.']);
+    if start_trimmed != s
+        && !start_trimmed.is_empty()
+        && !scan_text(field, start_trimmed).is_empty()
+    {
+        return true;
+    }
+    let both_trimmed = start_trimmed.trim_end_matches(['-', '.']);
+    both_trimmed != start_trimmed
+        && !both_trimmed.is_empty()
+        && !scan_text(field, both_trimmed).is_empty()
+}
+
 /// Return `true` if `raw` contains any secret, personal detail, or home-path
-/// marker (including after stripping leading/trailing `-`/`.` or splitting on
-/// whitespace, quotes, brackets, and path/assignment punctuation).
+/// marker (including after stripping leading or both leading/trailing `-`/`.`
+/// or splitting on whitespace, quotes, brackets, and path/assignment punctuation).
 #[must_use]
 pub fn is_sensitive_diagnostic(field: &str, raw: &str) -> bool {
     if raw.contains("/home/") || raw.contains("/Users/") {
         return true;
     }
-    let trimmed_raw = raw.trim_matches(['-', '.']);
-    if !scan_text(field, raw).is_empty() || !scan_text(field, trimmed_raw).is_empty() {
+    if hits_sensitive(field, raw) {
         return true;
     }
     raw.split(|c: char| {
@@ -168,13 +187,7 @@ pub fn is_sensitive_diagnostic(field: &str, raw: &str) -> bool {
                     | ';'
             )
     })
-    .any(|part| {
-        if part.is_empty() {
-            return false;
-        }
-        let trimmed = part.trim_matches(['-', '.']);
-        !scan_text(field, part).is_empty() || !scan_text(field, trimmed).is_empty()
-    })
+    .any(|part| hits_sensitive(field, part))
 }
 
 /// Return `"[redacted]"` if `raw` satisfies [`is_sensitive_diagnostic`];
@@ -3498,6 +3511,12 @@ mod tests {
             "path",
             "-./.synth@example.org/path"
         ));
+        let trailing_hyphen_glpat = format!(
+            "--{}{}-",
+            ["gl", "pat", "-"].concat(),
+            ["a1b2c3d4e5", "f6g7h8i9j"].concat()
+        );
+        assert!(is_sensitive_diagnostic("arg", &trailing_hyphen_glpat));
         assert!(!is_sensitive_diagnostic("arg", "--status"));
     }
 }
