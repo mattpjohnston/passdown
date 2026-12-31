@@ -721,7 +721,10 @@ fn ts_decorators_class_exprs_paren_comments_ns_redaction_and_chunk_deadline() ->
 
     // Finding 10: huge single valid string literal respects cooperative 50 ms chunk deadline.
     for (label, terminator) in [("LF", "\n"), ("CRLF", "\r\n")] {
-        let huge_str = format!("const s = \"{}\";{terminator}", "a".repeat(16 * 1024 * 1024));
+        let huge_str = format!(
+            "const s = \"{}\";{terminator}",
+            "a".repeat(16 * 1024 * 1024)
+        );
         let start = Instant::now();
         let huge_res = list_symbols("huge_str.js", &huge_str);
         let elapsed = start.elapsed();
