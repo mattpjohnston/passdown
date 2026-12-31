@@ -2125,6 +2125,8 @@ def _detect_go_mod_version(go_bin: str) -> str:
 
     env = isolated_git_env()
     env["GOENV"] = "off"
+    env["GOWORK"] = "off"
+    env["GOTOOLCHAIN"] = "local"
     try:
         proc = subprocess.run(
             [go_bin, "version"],
