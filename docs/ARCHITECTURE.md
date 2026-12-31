@@ -65,7 +65,7 @@ flowchart TD
 
 ### Lexer-aware `--symbol` anchoring (`src/symbol.rs`, `src/truth_check.rs`)
 
-Shipped for `.rs` and `.go` in `v0.2.0` and hardened in PR `#66` (`0d194c0`). Markdown files (`.md`/`.markdown`) use `--section`; other code extensions currently fail closed with `SymbolError::UnsupportedLanguage` and stay on `--quote` or `--lines`.
+Shipped for `.rs` and `.go` in `v0.2.0` and hardened in PR `#66` (`0d194c0`). Optional default-off Cargo feature `--features extra-langs` (`src/symbol_extra.rs`) adds `tree-sitter`-backed `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, and `.cjs` support with full-tree `ERROR`/`MISSING`/depth validation and a cooperative `50 ms` deadline (`progress_callback`, `64 KiB` chunk checks, and post-parse elapsed check). Markdown files (`.md`/`.markdown`) use `--section`; unsupported extensions fail closed with `SymbolError::UnsupportedLanguage` and stay on `--quote` or `--lines`.
 
 - **Rust handling:** Skips `macro_rules!` bodies including Unicode macro names, raw identifiers, and `Pattern_White_Space` separators so malformed inputs like `macro_rules! fn after() {}` cannot swallow following `fn` items. Attaches outer doc comments (`///`, `/** */`) to the following declaration while preserving inner doc comments (`//!`, `/*! */`) inside symbol bodies.
 - **Go handling (PR `#66`):**

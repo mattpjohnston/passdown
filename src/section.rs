@@ -62,17 +62,17 @@ pub fn extract_line_range(normalized: &str, start: usize, end: usize) -> Result<
 /// Normalize CRLF and bare CR line endings to LF.
 #[must_use]
 pub fn normalize_line_endings(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(ch);
-        }
+    let mut parts = text.split('\r');
+    if let Some(first) = parts.next() {
+        out.push_str(first);
+    }
+    for part in parts {
+        out.push('\n');
+        out.push_str(part.strip_prefix('\n').unwrap_or(part));
     }
     out
 }
@@ -91,6 +91,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Compute SHA-256 of text after normalizing line endings to LF.
 #[must_use]
 pub fn sha256_normalized(text: &str) -> String {
+    if !text.contains('\r') {
+        return sha256_hex(text.as_bytes());
+    }
     sha256_hex(normalize_line_endings(text).as_bytes())
 }
 
@@ -386,5 +389,33 @@ fn strip_closing_hashes(heading: &str) -> &str {
         without_hashes.trim_end()
     } else {
         heading
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_line_endings_handles_edge_cases_and_utf8() {
+        let cases = [
+            ("", ""),
+            ("abc", "abc"),
+            ("\r", "\n"),
+            ("\r\n", "\n"),
+            ("\r\r", "\n\n"),
+            ("\r\n\n", "\n\n"),
+            ("a\rb\r\nc\n\rd", "a\nb\nc\n\nd"),
+            ("a\r\r\nb", "a\n\nb"),
+            ("é\r\n日本語\r✓", "é\n日本語\n✓"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_line_endings(input), expected, "{input:?}");
+            assert_eq!(
+                sha256_normalized(input),
+                sha256_hex(expected.as_bytes()),
+                "sha256_normalized({input:?})"
+            );
+        }
     }
 }

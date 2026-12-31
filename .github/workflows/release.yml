@@ -154,6 +154,48 @@ jobs:
           }
           Write-Output "self-test ok: $($data.passed_count)/$($data.checks.Count)"
 
+      - name: Verify extra-langs release build (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --features extra-langs --target "$TARGET" --target-dir target/extra-langs
+        shell: bash
+
+      - name: Run extra-langs self-test (Unix, workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && matrix.run_self_test && runner.os != 'Windows'
+        env:
+          BIN_PATH: target/extra-langs/${{ matrix.target }}/release/${{ matrix.bin_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$("$BIN_PATH" self-test --format json)"
+          SELF_TEST_JSON="$out" python3 - <<'PY'
+          import json, os
+          data = json.loads(os.environ["SELF_TEST_JSON"])
+          assert data.get("passed") is True, data
+          assert data.get("failed_count") == 0, data
+          assert data.get("isolated") is True, data
+          assert data.get("temp_dir_cleaned") is True, data
+          passed_count = data.get("passed_count")
+          total = len(data.get("checks", []))
+          print(f"extra-langs self-test ok: {passed_count}/{total}")
+          PY
+
+      - name: Run extra-langs self-test (Windows, workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && matrix.run_self_test && runner.os == 'Windows'
+        env:
+          BIN_PATH: target\extra-langs\${{ matrix.target }}\release\${{ matrix.bin_name }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $raw = & $env:BIN_PATH self-test --format json
+          if ($LASTEXITCODE -ne 0) { throw "extra-langs self-test exited with $LASTEXITCODE" }
+          $data = ($raw -join "`n") | ConvertFrom-Json
+          if ($data.passed -ne $true -or $data.failed_count -ne 0 -or $data.isolated -ne $true -or $data.temp_dir_cleaned -ne $true) {
+            throw "Unexpected extra-langs self-test report: $($raw -join "`n")"
+          }
+          Write-Output "extra-langs self-test ok: $($data.passed_count)/$($data.checks.Count)"
+
       - name: Package archive and SHA-256 (Unix)
         if: runner.os != 'Windows'
         env:

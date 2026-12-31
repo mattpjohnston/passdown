@@ -266,6 +266,29 @@ fn inbox_sanitizes_untrusted_text_and_blocks_breakout() -> Result<(), Box<dyn Er
     Ok(())
 }
 
+fn assert_unsupported_symbol_rejected(
+    repo: &Path,
+    data: &Path,
+    id: &str,
+    rel: &str,
+    code: &str,
+    quote: &str,
+    sym: &str,
+) -> Result<(), Box<dyn Error>> {
+    write_file(&repo.join(rel), code)?;
+    let mut payload = mk_draft(id, &format!("why-{id}"), rel, quote, "Unsupported note.");
+    payload["anchor"]["symbol"] = json!(sym);
+    let res = stage_draft(repo, data, &payload, "2026-02-01")?;
+    assert!(!res.status.success(), "expected refusal for {rel}");
+    let err = String::from_utf8_lossy(&res.stderr);
+    let expected_exts = passdown::symbol::supported_extensions_summary();
+    assert!(
+        err.contains(expected_exts),
+        "unexpected error for {rel} (expected {expected_exts:?}): {err}"
+    );
+    Ok(())
+}
+
 #[test]
 fn inbox_symbol_anchored_draft_round_trip_and_drift_fail_closed() -> Result<(), Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
@@ -275,20 +298,26 @@ fn inbox_symbol_anchored_draft_round_trip_and_drift_fail_closed() -> Result<(), 
     let extracted = extract_symbol("src/pool.rs", src_v1, "max_conns")?;
     assert_eq!(extracted.qualified_name, "Pool::max_conns");
 
-    // Non-.rs/.go symbol anchoring must fail closed on draft add.
-    write_file(&repo.join("src/mod.py"), "def helper():\n    return 1\n")?;
-    let mut py_payload = mk_draft(
+    // Unsupported extensions must fail closed on draft add.
+    assert_unsupported_symbol_rejected(
+        &repo,
+        &data,
+        "draft-rb-sym",
+        "src/mod.rb",
+        "def helper\n  1\nend\n",
+        "def helper",
+        "helper",
+    )?;
+    #[cfg(not(feature = "extra-langs"))]
+    assert_unsupported_symbol_rejected(
+        &repo,
+        &data,
         "draft-py-sym",
-        "why-py-sym",
         "src/mod.py",
+        "def helper():\n    return 1\n",
         "def helper():",
-        "Python note.",
-    );
-    py_payload["anchor"]["symbol"] = json!("helper");
-    let py_res = stage_draft(&repo, &data, &py_payload, "2026-02-01")?;
-    assert!(!py_res.status.success());
-    let py_err = String::from_utf8_lossy(&py_res.stderr);
-    assert!(py_err.contains(".rs and .go"), "unexpected error: {py_err}");
+        "helper",
+    )?;
 
     // Mismatched caller-supplied symbol_hash_normalized must fail closed.
     let mut bad_hash = mk_draft(
@@ -931,6 +960,9 @@ fn inbox_go_symbol_round_trip_unsupported_exts_and_refresh_clears_symbol(
         "package pool\n\ntype Pool struct{}\n\nfunc (p *Pool) MaxConns() int {\n\treturn 8\n}\n";
     write_file(&repo.join("internal/pool.go"), go_src)?;
 
+    #[cfg(not(feature = "extra-langs"))]
+    let expected_exts = passdown::symbol::supported_extensions_summary();
+    #[cfg(not(feature = "extra-langs"))]
     for (ext, code, q, sym) in [
         ("py", "def f(): return 1\n", "def f():", "f"),
         ("js", "function f() { return 1; }\n", "function f()", "f"),
@@ -959,7 +991,7 @@ fn inbox_go_symbol_round_trip_unsupported_exts_and_refresh_clears_symbol(
         bad["anchor"]["symbol"] = json!(sym);
         let res = stage_draft(&repo, &data, &bad, "2026-02-01")?;
         assert!(!res.status.success(), "expected refusal for .{ext}");
-        assert!(String::from_utf8_lossy(&res.stderr).contains(".rs and .go"));
+        assert!(String::from_utf8_lossy(&res.stderr).contains(expected_exts));
     }
 
     let mut go_draft = mk_draft(

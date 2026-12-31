@@ -61,6 +61,7 @@ jobs:
           set -euo pipefail
           cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings
           cargo test --locked --workspace --no-fail-fast
+          cargo test --locked --workspace --all-features --no-fail-fast
 
       - name: Run self-test JSON check (macOS)
         if: runner.os == 'macOS'
@@ -101,6 +102,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with $LASTEXITCODE" }
           cargo test --locked --workspace --no-fail-fast
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with $LASTEXITCODE" }
+          cargo test --locked --workspace --all-features --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --all-features failed with $LASTEXITCODE" }
 
       - name: Run self-test JSON check (Windows)
         if: runner.os == 'Windows'

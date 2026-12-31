@@ -25,7 +25,7 @@ Passdown is a standalone, offline Rust CLI that passes what one coding agent lea
 
 ## Checks and tooling
 
-Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib only, for `scripts/check-arch`, `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, `packaging/homebrew/render-tap.py`, and `integrations/dreamer/`).
+Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, a local C toolchain (required when compiling `--all-features` / `--features extra-langs`, including `./scripts/check`), and Python 3 (stdlib only, for `scripts/check-arch`, `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, `packaging/homebrew/render-tap.py`, and `integrations/dreamer/`).
 
 ### Verification tiers
 
@@ -51,8 +51,8 @@ Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib 
   1. `bash -n` single-operand syntax checks on `scripts/check`, `scripts/test-fast`, `scripts/project-check`, `scripts/check_no_network.sh`, `packaging/install.sh`, `scripts/check-arch`, and `scripts/test-check-arch`
   2. `cargo fmt --check`
   3. `cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings`
-  4. `cargo deny check`
-  5. `cargo test --locked --workspace`
+  4. `cargo deny --all-features check`
+  5. `cargo test --locked --workspace` and `cargo test --locked --workspace --all-features`
   6. `scripts/check_no_network.sh` (static scan, AST Clippy `disallowed-types`/`disallowed-methods`, and runtime netns `self-test`)
   7. `scripts/check-arch` and `scripts/test-check-arch` (architecture and duplicate-code gates)
   8. `python3 -m py_compile` and `unittest` for `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, `packaging/homebrew/render-tap.py`, and `integrations/dreamer/`
