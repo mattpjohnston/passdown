@@ -2,7 +2,7 @@
 
 Passdown advances in evidence-gated milestones. Each step verifies real retention, safety, or parser invariants before taking on new complexity or operating a hosted service.
 
-## Shipped baseline (`main` at `b371285`, `v0.2.0` + Path 2 Milestone 2)
+## Shipped baseline (`main` at `b371285`, `v0.2.0` + Path 2 Milestone 2 items 1 and 2, PR 1)
 
 - **Path 2 Milestone 1 (issues `#52` to `#55`, delivered via PRs `#57` to `#62`) and `v0.2.0` release (`#64`, `#65`):**
   - Unified `schema_version: 1` `ProposalEnvelope` and private `passdown draft` queue (`#57`, Windows Clippy fix `#60`).

@@ -44,7 +44,7 @@ flowchart TD
 ### Build and runtime invariants
 
 - Compiled with `#![forbid(unsafe_code)]` and strict Clippy denies (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`).
-- Exactly 5 runtime dependencies in `Cargo.toml`: `serde`, `serde_json`, `sha2`, `thiserror`, and `toml`.
+- Exactly 5 runtime dependencies in default builds (`Cargo.toml` lists 5 required plus 4 optional `tree-sitter` crates behind `extra-langs`): `serde`, `serde_json`, `sha2`, `thiserror`, and `toml`.
 - Zero `std::net` and zero `std::process::Command` in `src/`, enforced by static scan, AST Clippy rules, and an isolated network-namespace `passdown self-test` run (see [DATA-SECURITY.md](DATA-SECURITY.md)).
 - Compatible with legacy `v0.1.x` notes on read. Shared notes containing `[sources.symbol]` require `v0.2.0+` because `v0.1.3` uses `#[serde(deny_unknown_fields)]`.
 
@@ -130,10 +130,10 @@ Shipped in PR `#72` (`04dd28c`) alongside offline `passdown scan --json` (PR `#7
     notes/<note_id>.md
     guards/<guard_id>.toml
     drafts/<draft_id>.json         # opt-in only via --include-drafts
-.conflicts/<project_id>/           # untracked/excluded; never committed
-  notes/<id>.remote.md
-  guards/<id>.remote.toml
-  drafts/<id>.remote.json
+  .conflicts/<project_id>/           # untracked/excluded; never committed
+    notes/<id>.remote.md
+    guards/<id>.remote.toml
+    drafts/<id>.remote.json
 ```
 
 - **Excluded machine-local files:** verbatim `project.toml` (`external_notes_dir` is stripped into portable `meta.toml`), `state/.passdown.lock`, `events.jsonl*`, `deliveries.json`, `external_receipts.json`, `hooks_seen.json`, `guard_stats.json`, and `hub.html`.
