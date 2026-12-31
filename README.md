@@ -13,13 +13,13 @@ brew install mattpjohnston/tap/passdown
 Release binary installer (Linux and macOS, verifies SHA-256 over HTTPS):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mattpjohnston/passdown/v0.2.0/packaging/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mattpjohnston/passdown/v0.3.0/packaging/install.sh | sh
 ```
 
-Windows (PowerShell; `v0.2.0` binaries are unsigned; Authenticode signing is tracked in Issue #13):
+Windows (PowerShell; `v0.3.0` binaries are unsigned; Authenticode signing is tracked in Issue #13):
 
 ```powershell
-irm https://raw.githubusercontent.com/mattpjohnston/passdown/v0.2.0/packaging/install.ps1 | iex
+irm https://raw.githubusercontent.com/mattpjohnston/passdown/v0.3.0/packaging/install.ps1 | iex
 ```
 
 From a trusted source checkout (Rust >= 1.89; add `--features extra-langs` for `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, and `.cjs` `--symbol` support, which compiles bundled `tree-sitter` C grammars via a local C toolchain):
@@ -93,8 +93,8 @@ Local storage, secret scanning, search, offline Tier-2B blind-prompt recall, lex
 ## Strategy, architecture, and roadmap
 
 - [docs/VISION.md](docs/VISION.md) covers why Passdown exists, 2025 to 2026 empirical research grounding, competitive positioning, and the four anti-Swimm rules.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers the offline core (`src/`), `ProposalEnvelope` v1, `--symbol` anchoring and the parser spike decision, Tier-2B recall, opt-in `integrations/`, planned private Git sync, and the optional external Path 3 control plane (`passdown-cloud`).
-- [docs/ROADMAP.md](docs/ROADMAP.md) tracks the shipped `v0.2.0` / PR `#66` baseline, near-term dogfooding polish, Path 2 Milestone 2, and gated Path 3 milestones.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers the offline core (`src/`), `ProposalEnvelope` v1, `--symbol` anchoring and the parser spike decision, Tier-2B recall, opt-in `integrations/` (including `integrations/sync/passdown_sync.py`), and the optional external Path 3 control plane (`passdown-cloud`).
+- [docs/ROADMAP.md](docs/ROADMAP.md) tracks the shipped `v0.3.0` baseline (Path 2 Milestone 2 + `passdown audit-md`), upcoming dogfooding and Benchmark v2.1 runs, and gated Path 3 milestones.
 - [docs/COEXISTENCE.md](docs/COEXISTENCE.md) defines the single-owner split across instruction files, native agent memory, and Passdown.
 - [docs/DATA-SECURITY.md](docs/DATA-SECURITY.md) covers storage paths, file permissions, size caps, offline verification, and the threat model.
 - [docs/AGENT-SUPPORT.md](docs/AGENT-SUPPORT.md) records verified hook and MCP capability matrices across agent harnesses.

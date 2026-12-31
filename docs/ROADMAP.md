@@ -2,7 +2,7 @@
 
 Passdown advances in evidence-gated milestones. Each step verifies real retention, safety, or parser invariants before taking on new complexity or operating a hosted service.
 
-## Shipped baseline (`main` at `b371285`, `v0.2.0` + Path 2 Milestone 2 items 1 and 2, PR 1)
+## Shipped baseline (`v0.3.0` — Path 2 Milestone 2 + `passdown audit-md`)
 
 - **Path 2 Milestone 1 (issues `#52` to `#55`, delivered via PRs `#57` to `#62`) and `v0.2.0` release (`#64`, `#65`):**
   - Unified `schema_version: 1` `ProposalEnvelope` and private `passdown draft` queue (`#57`, Windows Clippy fix `#60`).
@@ -30,14 +30,17 @@ Passdown advances in evidence-gated milestones. Each step verifies real retentio
 - **Default-off `extra-langs` `--symbol` support (PR `#71`, `b371285`, Path 2 M2 item 2):**
   - Added default-off Cargo feature `extra-langs` (`src/symbol_extra.rs`, `tree-sitter 0.26.13`, `tree-sitter-python 0.25.0`, `tree-sitter-javascript 0.25.0`, `tree-sitter-typescript 0.23.2`, preserving MSRV `1.89`) for `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, and `.cjs`.
   - Enforces a cooperative `50 ms` deadline (`progress_callback`, `64 KiB` chunk reads, and post-parse elapsed check), iterative `TreeCursor` caps (`MAX_NESTING_DEPTH = 128`, `MAX_SCAN_STEPS = 4_000_000`, `MAX_SYMBOL_NAME_LEN = 128`), full-tree `ERROR`/`MISSING` validation, raw-slice `interpolation`/`format_specifier` normalization, and LF fast paths in `src/section.rs` and `src/symbol.rs`.
-  - All 6 release targets verified with `--features extra-langs` via `workflow_dispatch` (`52876488678`); default release archives remain zero-C unless explicitly promoted.
+  - All 6 release targets verified with `--features extra-langs` via `workflow_dispatch` (`52876488678`); `v0.3.0` default release archives remain zero-C with `extra-langs` opt-in.
+- **Docs sync, Benchmark v2.1 harness, and `passdown audit-md` (PRs `#73`, `#74`, `#75`):**
+  - PR `#73` (`ebd5155`): aligned `ROADMAP.md`, `VISION.md`, `ARCHITECTURE.md`, and `COEXISTENCE.md` with Path 2 M2.
+  - PR `#74` (`e257e23`): added 7 extended Benchmark v2.1 tasks (`blind_01..03`, `neg_01..02`, `sym_01..02` with offline `go test` graders), `--suite` (default `core`), and isolated Codex `HOME`/`XDG_*` (`$0` harness update).
+  - PR `#75` (`db1c544`, closing `#36`): shipped offline, read-only `passdown audit-md` (instruction-file classification, managed-index exclusion, code-precedence polarity checks, nested relative link resolution, `stale_paths` vs `bare_or_runtime_refs`, imperative constraint extraction, secret/PII redaction, symlink/FIFO rejection, iterative `O(N)` scanning; `Cross-OS` run `52885386895`).
 - **Live dogfooding status:** Installed and initialized across 6 repositories locally. Separate from the Spike 1 report (`16/18` verified on `passdown 0.1.3`, `15/16` graded high-value, human triage timing unmeasured), local maintainer triage on `v0.2.0` approved `13/16` Spike 1 drafts across `passdown`, `gantry`, and `baro`.
 
 ## Active and upcoming work
 
-- **Live multi-machine dogfooding and Benchmark v2.1 refresh:** Run daily multi-machine dogfooding with `integrations/sync/passdown_sync.py` to capture real hook hit quality, false-positive friction, and triage speed, and refresh [BENCHMARK_V2.md](BENCHMARK_V2.md) with expanded blind-prompt, negative-control, and `--symbol` tasks alongside an isolated Codex `HOME`.
-- **`v0.3.0` release prep:** Decide explicitly whether `v0.3.0` default release archives stay zero-C (keeping `extra-langs` opt-in) or promote `--features extra-langs`, and confirm the Intel macOS (`x86_64-apple-darwin`) `self-test` handling before any promotion.
-- **Optional `passdown audit-md` ([#36](https://github.com/mattpjohnston/passdown/issues/36)):** Read-only hygiene audit for static Markdown instruction files (`AGENTS.md`, `CLAUDE.md`, `MEMORY.md`) flagging oversized files, missing Xu and Wu conflict rule, and candidates better moved to Passdown notes.
+- **Live multi-machine dogfooding and Benchmark v2.1 refresh:** Run daily multi-machine dogfooding with `integrations/sync/passdown_sync.py` to capture real hook hit quality, false-positive friction, and triage speed, and complete the full 2-agent Benchmark v2.1 refresh (`--suite all` on a quiet host) in [BENCHMARK_V2.md](BENCHMARK_V2.md).
+- **Optional `extra-langs` default promotion:** `v0.3.0` keeps default release archives zero-C (5 pure-Rust runtime deps; `extra-langs` opt-in from source). Promoting `--features extra-langs` into default release archives requires resolving Intel macOS (`x86_64-apple-darwin`) `self-test` coverage in `.github/workflows/release.yml`.
 - **Human-gated Windows Authenticode signing ([#13](https://github.com/mattpjohnston/passdown/issues/13)):** Enable SignPath Foundation signing for Windows release binaries (current Windows artifacts remain unsigned).
 - **Parked Path 3 (`passdown-cloud`, [#56](https://github.com/mattpjohnston/passdown/issues/56)):** Separate repository outside `mattpjohnston/passdown`, gated on `>= 2` switching triggers below.
 
@@ -45,6 +48,7 @@ Passdown advances in evidence-gated milestones. Each step verifies real retentio
 
 - Direct Windows test run (`#63`): **Shipped** in PR `#69` (`c1e55aa`).
 - Three live dogfooding UX paper-cuts (`passdown list`, `passdown draft dismiss --reason`, `anchor.line_range` drift validation): **Shipped** in PR `#70` (`3d40ede`).
+- Instruction-file-scoped `passdown audit-md` (`#36`): **Shipped** in PR `#75` (`db1c544`).
 
 ## Path 2 Milestone 2 ([#67](https://github.com/mattpjohnston/passdown/issues/67))
 
@@ -58,8 +62,8 @@ Passdown advances in evidence-gated milestones. Each step verifies real retentio
    - **6-target verification gate — Verified (`workflow_dispatch` run `52876488678`):** All 6 targets passed `--features extra-langs` builds via `.github/workflows/release.yml` (using `--target-dir target/extra-langs` so zero-C tag binaries stay untouched). Because `.github/workflows/release.yml` currently sets `run_self_test: false` for cross-compiled `x86_64-apple-darwin`, an explicit Intel macOS `self-test` execution plan is still required before promoting `extra-langs` as the default release archive.
    - **PR 2 (default decision and docs) — Open:** Ship `--features extra-langs` in default release archives only if explicitly promoted after Intel macOS `self-test` resolution; otherwise keep `extra-langs` opt-in so default release binaries remain zero-C.
    - **Re-plan triggers (still apply to default promotion):** ABI mismatch forcing MSRV bump, C cross-compile failure on any release target, or adversarial grammar input evading the cooperative `50 ms` deadline.
-3. **Gated `passdown audit-md` ([#36](https://github.com/mattpjohnston/passdown/issues/36)) — Open (optional):**
-   - Read-only hygiene audit for static Markdown instruction files (`AGENTS.md`, `CLAUDE.md`, `MEMORY.md`) flagging oversized files, missing Xu and Wu conflict rule, and candidates better moved to Passdown notes. Tracked alongside remaining Spike 1 to 3 follow-ups in [#36](https://github.com/mattpjohnston/passdown/issues/36).
+3. **Gated `passdown audit-md` ([#36](https://github.com/mattpjohnston/passdown/issues/36)) — Shipped (PR `#75`, `db1c544`):**
+   - Offline, read-only hygiene audit for static Markdown instruction files (`AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, etc.) excluding managed `passdown:how-index` blocks from bloat checks, checking code-precedence polarity, separating `stale_paths` from `bare_or_runtime_refs`, extracting imperative constraint candidates, and redacting secrets/PII without probing sensitive paths.
 
 ## Path 3: Optional hosted team control plane ([#56](https://github.com/mattpjohnston/passdown/issues/56), separate `passdown-cloud` repo)
 
