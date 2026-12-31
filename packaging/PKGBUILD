@@ -1,7 +1,7 @@
 # Maintainer: Passdown Maintainers
 
 pkgname=passdown
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Pass what one coding agent learns to the next'
 arch=('x86_64' 'aarch64')
@@ -10,7 +10,7 @@ license=('Apache-2.0')
 depends=('gcc-libs')
 makedepends=('cargo')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('ba6ffc3b7a43840ad7419e9649b922a40c6753fe453b25088104e2f1ace26c93')
+sha256sums=('d54baa87bd5c8bfefb6acfa39928d3ae50415c15cd1513dd4804e527ac9a753f')
 
 prepare() {
   cd "${srcdir}/${pkgname}-${pkgver}"
