@@ -87,10 +87,12 @@ Machine-local files are never synced: `project.toml` verbatim
   Incoming local writes are applied only after `git push` succeeds (or when no
   push is needed).
 - **Offline and retry behavior:** if fetch is unreachable or times out before
-  any mutation, exits `0` (or `75` with `--require-online`) leaving local state
-  intact. If push is unreachable or times out after committing locally, reports
-  `push_status: "pending"`, leaves local state untouched, and exits `75`
-  (re-run `sync` when online). Genuine non-fast-forward push rejections (never
-  server hook rejections) roll back only the single sync-created commit,
-  re-fetch, and retry once; if the retry still fails, rolls back cleanly and
-  exits non-zero.
+  any mutation, exits `0` (or `75` with `--require-online`) leaving local note
+  state untouched (locking an existing project creates/opens
+  `state/.passdown.lock`; `--dry-run` creates zero files or directories). If
+  push is unreachable or times out after committing locally, reports
+  `push_status: "pending"`, leaves local note state untouched, and exits `75`
+  (re-run `sync` when online). Genuine non-fast-forward push rejections from
+  `git push --porcelain` (never server hook or lock rejections) roll back only
+  the single sync-created commit while preserving recovered files, re-fetch, and
+  retry once; if the retry still fails, rolls back cleanly and exits non-zero.

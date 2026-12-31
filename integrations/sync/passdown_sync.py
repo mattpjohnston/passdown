@@ -55,21 +55,21 @@ EX_TEMPFAIL = 75
 EXIT_CONFLICT = 3
 
 PROJECT_ID_HEX_LEN = 16
-_PROJECT_ID_RE = re.compile(r"^[0-9a-f]{16}$")
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_SAFE_RULE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
-_SAFE_NOTE_ID_RE = re.compile(r"^[a-z0-9_][a-z0-9_-]{0,63}$")
-_SAFE_DRAFT_ID_RE = re.compile(r"^draft-[a-z0-9_-]{1,58}$")
-_SCP_REMOTE_RE = re.compile(r"^[A-Za-z0-9._-]+@(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):.+$")
+_PROJECT_ID_RE = re.compile(r"[0-9a-f]{16}")
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_SAFE_RULE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,48}")
+_SAFE_NOTE_ID_RE = re.compile(r"[a-z0-9_][a-z0-9_-]{0,63}")
+_SAFE_DRAFT_ID_RE = re.compile(r"draft-[a-z0-9_-]{1,58}")
+_SCP_REMOTE_RE = re.compile(r"[A-Za-z0-9._-]+@(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):.+")
 _STAGED_PATH_RE = re.compile(
-    r"^(?:manifest\.toml|projects/[0-9a-f]{16}/(?:"
+    r"(?:manifest\.toml|projects/[0-9a-f]{16}/(?:"
     r"meta\.toml|"
     r"notes/[a-z0-9_][a-z0-9_-]{0,63}\.md|"
     r"guards/[a-z0-9_][a-z0-9_-]{0,63}\.toml|"
     r"drafts/draft-[a-z0-9_-]{1,58}\.json"
-    r"))$"
+    r"))"
 )
-_BACKUP_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-\d{3,}$")
+_BACKUP_NAME_RE = re.compile(r"\d{8}T\d{6}Z-\d{3,}")
 _MAC_PRIVATE_ALIASES = ("/var", "/tmp", "/etc")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _LOCK_FILE_NAME = ".passdown.lock"
@@ -240,12 +240,31 @@ def _describe_remote(raw: str) -> str:
     return "<local-remote>"
 
 
-def _is_non_ff_stderr(stderr_text: str) -> bool:
-    """Match genuine non-fast-forward rejections only (never server hook rejections)."""
-    low = _ascii_lower(stderr_text)
-    if "pre-receive hook" in low or "hook declined" in low:
-        return False
-    return "non-fast-forward" in low or "fetch first" in low or "cannot lock ref" in low
+def _parse_porcelain_push_rejections(stdout_text: str) -> tuple[bool, bool, str | None]:
+    """Return `(saw_rejection, is_non_ff, reason)` from `git push --porcelain` stdout."""
+    saw_rejection = False
+    saw_non_ff = False
+    saw_non_retryable = False
+    first_reason: str | None = None
+    for raw_line in stdout_text.splitlines():
+        parts = raw_line.split("\t")
+        if len(parts) < 3 or parts[0] != "!":
+            continue
+        saw_rejection = True
+        summary = parts[2].strip()
+        summary_low = _ascii_lower(summary)
+        if summary_low in ("[rejected] (non-fast-forward)", "[rejected] (fetch first)"):
+            saw_non_ff = True
+            first_reason = first_reason or "non-fast-forward"
+        else:
+            saw_non_retryable = True
+            if "hook declined" in summary_low or "pre-receive" in summary_low:
+                first_reason = first_reason or "server hook rejected"
+            elif "cannot lock ref" in summary_low:
+                first_reason = first_reason or "remote ref locked"
+            else:
+                first_reason = first_reason or "push rejected"
+    return saw_rejection, (saw_non_ff and not saw_non_retryable), first_reason
 
 
 def _classify_git_error(stderr_text: str) -> str:
@@ -256,10 +275,10 @@ def _classify_git_error(stderr_text: str) -> str:
         return "host key verification failed"
     if "repository not found" in low or "does not appear to be a git repository" in low:
         return "repository not found"
-    if _is_non_ff_stderr(stderr_text):
-        return "non-fast-forward"
     if "pre-receive hook" in low or "hook declined" in low:
         return "server hook rejected"
+    if "cannot lock ref" in low:
+        return "remote ref locked"
     if "rejected" in low:
         return "push rejected"
     if "would be overwritten" in low:
@@ -546,11 +565,10 @@ def compute_project_id_from_remote(remote_url: str) -> str | None:
 
 
 def compute_project_id_from_stored_remote(stored_remote_url: str) -> str | None:
-    """Compute `project_id` directly from stored `project.toml`/`meta.toml` `remote_url` without re-normalizing."""
-    cleaned = stored_remote_url.strip()
-    if not cleaned:
+    """Compute `project_id` verbatim from stored `project.toml`/`meta.toml` `remote_url` (matching `src/project.rs`)."""
+    if not stored_remote_url or not stored_remote_url.strip():
         return None
-    return _sha256_hex(f"remote:{cleaned}".encode("utf-8"))[:PROJECT_ID_HEX_LEN]
+    return _sha256_hex(f"remote:{stored_remote_url}".encode("utf-8"))[:PROJECT_ID_HEX_LEN]
 
 
 # ---------------------------------------------------------------------------
@@ -1057,7 +1075,7 @@ def validate_remote_transport(raw_remote: str, *, allow_local_remote: bool) -> s
     prefix_before_slash = remote.split("/", 1)[0]
     if "::" in prefix_before_slash and not prefix_before_slash.startswith("[") and "@" not in prefix_before_slash:
         raise SyncError("git remote helper transport refused")
-    if _SCP_REMOTE_RE.match(remote):
+    if _SCP_REMOTE_RE.fullmatch(remote):
         return remote
     if remote.startswith(("/", "./", "../", "~/", "~\\", "\\\\")) or _is_windows_drive_path(remote) or os.path.exists(remote):
         if not allow_local_remote:
@@ -1129,6 +1147,17 @@ def _get_vault_effective_urls(vault: Path) -> tuple[list[str], list[str]]:
     return fetch_urls, push_urls
 
 
+def _validate_clone_remote(raw_remote: str, *, allow_local_remote: bool) -> str:
+    """Validate raw remote AND offline `insteadOf`-resolved URL before running `git clone`."""
+    remote_url = validate_remote_transport(raw_remote, allow_local_remote=allow_local_remote)
+    rc, out_b, _ = _git(["ls-remote", "--get-url", "--", remote_url], vault=None, check=False)
+    effective = out_b.decode("utf-8", errors="replace").strip() if rc == 0 else ""
+    if not effective:
+        raise SyncError("could not resolve effective remote URL before clone")
+    validate_remote_transport(effective, allow_local_remote=allow_local_remote)
+    return remote_url
+
+
 def _validate_vault_remotes(vault: Path, *, allow_local_remote: bool) -> tuple[list[str], list[str]]:
     fetch_urls, push_urls = _get_vault_effective_urls(vault)
     for url in fetch_urls:
@@ -1194,14 +1223,15 @@ def _inspect_vault_status(vault: Path) -> tuple[list[str], set[str]]:
     disallowed: list[str] = []
     allowlisted_recoverable: set[str] = set()
     for code, rel in _parse_porcelain_z(status_b):
-        if rel == ".conflicts" or rel.startswith(".conflicts/"):
+        # Exempt `.conflicts/` ONLY when genuinely untracked (`??`).
+        if (rel == ".conflicts" or rel.startswith(".conflicts/")) and code == "??":
             continue
         x_code = code[0] if len(code) >= 1 else " "
         # Refuse any pre-staged index entry, deletion, rename, copy, or unmerged state.
         if x_code not in (" ", "?") or "D" in code or "R" in code or "C" in code or "U" in code or code in ("AA", "DD"):
             disallowed.append(rel)
             continue
-        if code in ("??", " M") and _STAGED_PATH_RE.match(rel):
+        if code in ("??", " M") and _STAGED_PATH_RE.fullmatch(rel):
             allowlisted_recoverable.add(rel)
             continue
         if code != "??":
@@ -1301,7 +1331,7 @@ def scan_payload_fail_closed(
             has_secret_finding = True
         else:
             has_pii_finding = True
-        safe_rule = rule if _SAFE_RULE_RE.match(rule) else "rule"
+        safe_rule = rule if _SAFE_RULE_RE.fullmatch(rule) else "rule"
         finding_labels.append(f"{sev}:{safe_rule}")
 
     summary_suffix = ", ".join(finding_labels[:6]) if finding_labels else "blocked"
@@ -1322,7 +1352,7 @@ def scan_payload_fail_closed(
 
 
 def _validate_id(raw: str, pattern: re.Pattern[str], label: str) -> str:
-    if not raw or "/" in raw or "\\" in raw or ".." in raw or "\x00" in raw or raw.startswith("-") or not pattern.match(raw):
+    if not raw or "/" in raw or "\\" in raw or ".." in raw or "\x00" in raw or raw.startswith("-") or not pattern.fullmatch(raw):
         raise SyncError(f"unsafe or invalid {label}")
     return raw
 
@@ -1427,7 +1457,7 @@ def _strict_equal(a: Any, b: Any) -> bool:
 
 
 def _resolve_note(
-    pid: str, item_id: str, lbytes: bytes, vbytes: bytes, lmeta: Any, vmeta: Any, base: dict[str, str], next_base: dict[str, str]
+    _pid: str, item_id: str, lbytes: bytes, vbytes: bytes, lmeta: Any, vmeta: Any, base: dict[str, str], next_base: dict[str, str]
 ) -> tuple[str, str]:
     lstatus = str(lmeta[0].get("status", "active"))
     vstatus = str(vmeta[0].get("status", "active"))
@@ -1435,12 +1465,12 @@ def _resolve_note(
     lhash, vhash = _sha256_hex(lbytes), _sha256_hex(vbytes)
     if lrank > vrank:
         if lstatus == "withdrawn":
-            _assert_withdrawn_cleared(lmeta[0], lmeta[1], f"local note {pid}/{item_id}")
+            _assert_withdrawn_cleared(lmeta[0], lmeta[1], "local note")
         next_base[item_id] = lhash
         return "push", f"{lstatus} > {vstatus}"
     if vrank > lrank:
         if vstatus == "withdrawn":
-            _assert_withdrawn_cleared(vmeta[0], vmeta[1], f"vault note {pid}/{item_id}")
+            _assert_withdrawn_cleared(vmeta[0], vmeta[1], "vault note")
         next_base[item_id] = vhash
         return "apply", f"{vstatus} > {lstatus}"
     if lstatus == "active" and base.get(item_id) == vhash:
@@ -1521,10 +1551,10 @@ def _resolve_conflict_target(vault: Path, pid: str, subdir_name: str, item_id: s
         path = vault / rel
         if not path.exists():
             return rel, True
-        existing = read_bounded_bytes(path, max(MAX_NOTE_BYTES, MAX_GUARD_BYTES, MAX_DRAFT_BYTES), f"conflict file {rel}")
+        existing = read_bounded_bytes(path, max(MAX_NOTE_BYTES, MAX_GUARD_BYTES, MAX_DRAFT_BYTES), "conflict file")
         if existing == content:
             return rel, False
-    raise SyncError(f"could not allocate non-colliding conflict filename for {pid}/{item_id}")
+    raise SyncError(f"could not allocate non-colliding conflict filename for {pid}")
 
 
 def _plan_artifact_dir(
@@ -1536,25 +1566,28 @@ def _plan_artifact_dir(
     allowlisted_dirty: set[str],
     actions: list[FileAction],
     base_hashes: dict[str, str],
-    next_base_hashes: dict[str, str],
+    pushed_base_hashes: dict[str, str],
+    final_base_hashes: dict[str, str],
 ) -> None:
     local_files = _list_subdir_entries(local_dir, spec.ext, spec.id_re, f"local {spec.subdir_name} ({pid})")
     vault_files = _list_subdir_entries(vault_dir, spec.ext, spec.id_re, f"vault {spec.subdir_name} ({pid})")
     for item_id in sorted(local_files.keys() | vault_files.keys()):
         lpath, vpath = local_files.get(item_id), vault_files.get(item_id)
-        lbytes = read_bounded_bytes(lpath, spec.max_bytes, f"local {spec.kind} {pid}/{item_id}") if lpath else None
-        vbytes = read_bounded_bytes(vpath, spec.max_bytes, f"vault {spec.kind} {pid}/{item_id}") if vpath else None
-        lmeta = spec.parse(lbytes, item_id, f"local {spec.kind} {pid}/{item_id}") if lbytes is not None else None
-        vmeta = spec.parse(vbytes, item_id, f"vault {spec.kind} {pid}/{item_id}") if vbytes is not None else None
+        lbytes = read_bounded_bytes(lpath, spec.max_bytes, f"local {spec.kind}") if lpath else None
+        vbytes = read_bounded_bytes(vpath, spec.max_bytes, f"vault {spec.kind}") if vpath else None
+        lmeta = spec.parse(lbytes, item_id, f"local {spec.kind}") if lbytes is not None else None
+        vmeta = spec.parse(vbytes, item_id, f"vault {spec.kind}") if vbytes is not None else None
         rel_vault = f"projects/{pid}/{spec.subdir_name}/{item_id}{spec.ext}"
         target_local = local_dir / f"{item_id}{spec.ext}"
         target_vault = vault_dir / f"{item_id}{spec.ext}"
 
         if lbytes is not None and vbytes is None:
             if spec.kind == "note" and lmeta[0].get("status", "active") == "withdrawn":
-                _assert_withdrawn_cleared(lmeta[0], lmeta[1], f"local note {pid}/{item_id}")
+                _assert_withdrawn_cleared(lmeta[0], lmeta[1], "local note")
             if spec.kind == "note":
-                next_base_hashes[item_id] = _sha256_hex(lbytes)
+                h = _sha256_hex(lbytes)
+                pushed_base_hashes[item_id] = h
+                final_base_hashes[item_id] = h
             actions.append(
                 FileAction(spec.kind, pid, item_id, "push", rel_vault, target_local, target_vault, None, lbytes, scan_kind=spec.scan_kind, summary=f"push {spec.kind} {pid}/{item_id}")
             )
@@ -1562,9 +1595,9 @@ def _plan_artifact_dir(
 
         if vbytes is not None and lbytes is None:
             if spec.kind == "note" and vmeta[0].get("status", "active") == "withdrawn":
-                _assert_withdrawn_cleared(vmeta[0], vmeta[1], f"vault note {pid}/{item_id}")
+                _assert_withdrawn_cleared(vmeta[0], vmeta[1], "vault note")
             if spec.kind == "note":
-                next_base_hashes[item_id] = _sha256_hex(vbytes)
+                final_base_hashes[item_id] = _sha256_hex(vbytes)
             actions.append(
                 FileAction(spec.kind, pid, item_id, "apply", rel_vault, target_local, target_vault, None, vbytes, overwrite_local=False, scan_kind=spec.scan_kind, summary=f"apply {spec.kind} {pid}/{item_id}")
             )
@@ -1577,14 +1610,23 @@ def _plan_artifact_dir(
         assert lbytes is not None and vbytes is not None
         if lbytes == vbytes or (spec.kind == "guard" and _strict_equal(lmeta, vmeta)):
             if spec.kind == "note":
-                next_base_hashes[item_id] = _sha256_hex(lbytes)
+                h = _sha256_hex(lbytes)
+                pushed_base_hashes[item_id] = h
+                final_base_hashes[item_id] = h
             if rel_vault in allowlisted_dirty:
                 actions.append(
                     FileAction(spec.kind, pid, item_id, "push", rel_vault, target_local, target_vault, None, vbytes if spec.kind == "guard" else lbytes, write_vault=False, scan_kind=spec.scan_kind, summary=f"stage {spec.kind} {pid}/{item_id} (interrupted vault write)")
                 )
             continue
 
-        direction, detail = spec.resolve(pid, item_id, lbytes, vbytes, lmeta, vmeta, base_hashes, next_base_hashes)
+        temp_next: dict[str, str] = {}
+        direction, detail = spec.resolve(pid, item_id, lbytes, vbytes, lmeta, vmeta, base_hashes, temp_next)
+        if spec.kind == "note" and item_id in temp_next:
+            final_base_hashes[item_id] = temp_next[item_id]
+            if direction == "push":
+                pushed_base_hashes[item_id] = temp_next[item_id]
+            elif item_id in base_hashes:
+                pushed_base_hashes[item_id] = base_hashes[item_id]
         if direction == "push":
             actions.append(
                 FileAction(spec.kind, pid, item_id, "push", rel_vault, target_local, target_vault, None, lbytes, scan_kind=spec.scan_kind, summary=f"push {spec.kind} {pid}/{item_id} ({detail})")
@@ -1671,7 +1713,7 @@ def _load_vault_meta(project_dir: Path, project_id: str) -> tuple[dict[str, Any]
         raise SyncError(f"vault meta.toml for {project_id} is missing remote_url")
     if compute_project_id_from_stored_remote(remote_url) != project_id:
         raise SyncError(f"vault project {project_id} remote_url does not match remote-normalized project_id")
-    meta["remote_url"] = remote_url.strip()
+    meta["remote_url"] = remote_url
     if meta.get("label") is not None and not isinstance(meta.get("label"), str):
         raise SyncError(f"vault meta.toml for {project_id} has invalid label")
     meta["dismissed_review_ids"] = _validate_dismissed_ids(meta.get("dismissed_review_ids"), f"vault meta.toml ({project_id})")
@@ -1702,16 +1744,24 @@ def _canonical_vault_scope_url(vault_dir: Path, raw_url: str) -> str:
         scheme, rest = scheme_pair
         scheme_l = _ascii_lower(scheme)
         if scheme_l == "file":
-            after_lh = _strip_prefix_ignore_ascii_case(rest, "localhost/")
-            path_part = ("/" + after_lh) if after_lh is not None else rest
-            path_part = _strip_query_and_fragment(path_part)
+            rest_clean = _strip_query_and_fragment(rest)
+            if rest_clean.startswith("/"):
+                path_part = rest_clean
+            else:
+                authority, slash, tail = rest_clean.partition("/")
+                # Strip optional userinfo on `file://user@localhost/path`.
+                host = authority.rsplit("@", 1)[-1]
+                if not host or _ascii_lower(host) == "localhost":
+                    path_part = (slash + tail) if slash else "/"
+                else:
+                    path_part = rest_clean
             resolved = os.path.realpath(path_part if os.path.isabs(path_part) else os.path.join(str(vault_dir), path_part))
             return f"file://{resolved}"
         rest_clean = _strip_query_and_fragment(rest)
         authority, slash, path = rest_clean.partition("/")
         host_port = authority.rsplit("@", 1)[-1]
         return f"{scheme_l}://{host_port}{slash}{path}"
-    if _SCP_REMOTE_RE.match(trimmed):
+    if _SCP_REMOTE_RE.fullmatch(trimmed):
         cleaned = _strip_query_and_fragment(trimmed)
         return cleaned.split("@", 1)[1]
     resolved = os.path.realpath(trimmed if os.path.isabs(trimmed) else os.path.join(str(vault_dir), trimmed))
@@ -1748,7 +1798,7 @@ def _load_note_base_hashes(data_dir: Path, scope_key: str, branch: str, project_
         raise SyncError(f"invalid sync-state notes map for {project_id}")
     out: dict[str, str] = {}
     for k, v in notes.items():
-        if not isinstance(k, str) or not isinstance(v, str) or not _SHA256_HEX_RE.match(v):
+        if not isinstance(k, str) or not isinstance(v, str) or not _SHA256_HEX_RE.fullmatch(v):
             raise SyncError(f"invalid sync-state entry for {project_id}")
         _validate_id(k, _SAFE_NOTE_ID_RE, f"sync-state note id ({project_id})")
         out[k] = v
@@ -1795,7 +1845,7 @@ def _plan_project_meta_sync(
     eff_local_label = local_label if (isinstance(local_label, str) and local_label) else eff_vault_label
 
     if local_cfg is not None:
-        canonical_remote = str(local_cfg["remote_url"]).strip()
+        canonical_remote = str(local_cfg["remote_url"])
     else:
         assert vault_meta is not None
         canonical_remote = vault_meta["remote_url"]
@@ -1877,7 +1927,7 @@ def _create_backup_snapshot(data_dir: Path, overwrite_actions: Sequence[FileActi
         if not act.local_path.exists():
             continue
         limit = MAX_NOTE_BYTES if act.kind == "note" else (MAX_PROJECT_CONFIG_BYTES if act.kind == "project_toml" else MAX_DRAFT_BYTES)
-        old_bytes = read_bounded_bytes(act.local_path, limit, f"backup source {act.project_id}/{act.item_id}")
+        old_bytes = read_bounded_bytes(act.local_path, limit, "backup source")
         write_atomic_private(snapshot_dir / act.local_path.relative_to(data_dir), old_bytes, "sync-backup file")
 
     _rotate_backups(backup_root, keep=MAX_BACKUP_SNAPSHOTS)
@@ -1889,7 +1939,7 @@ def _rotate_backups(backup_root: Path, *, keep: int) -> None:
     snapshots = [
         entry
         for entry in sorted(backup_root.iterdir(), key=lambda p: p.name)
-        if _BACKUP_NAME_RE.match(entry.name) and not stat.S_ISLNK(os.lstat(entry).st_mode) and stat.S_ISDIR(os.lstat(entry).st_mode)
+        if _BACKUP_NAME_RE.fullmatch(entry.name) and not stat.S_ISLNK(os.lstat(entry).st_mode) and stat.S_ISDIR(os.lstat(entry).st_mode)
     ]
     for old_dir in snapshots[: max(0, len(snapshots) - keep)]:
         resolved = old_dir.resolve(strict=True)
@@ -1931,19 +1981,14 @@ def _list_backups(data_dir: Path) -> list[str]:
     backup_root = data_dir / "sync-backup"
     if not backup_root.exists():
         return []
-    return [e.name for e in sorted(backup_root.iterdir(), key=lambda p: p.name) if _BACKUP_NAME_RE.match(e.name) and e.is_dir() and not e.is_symlink()]
-
-
-# ---------------------------------------------------------------------------
-# Git commit/push & recovery helpers
-# ---------------------------------------------------------------------------
+    return [e.name for e in sorted(backup_root.iterdir(), key=lambda p: p.name) if _BACKUP_NAME_RE.fullmatch(e.name) and e.is_dir() and not e.is_symlink()]
 
 
 def _verify_staged_paths(vault: Path, allowed_set: set[str]) -> list[str]:
     _, staged_b, _ = _git(["diff", "--cached", "--name-only", "-z"], vault=vault)
     staged = [entry.decode("utf-8", errors="replace") for entry in staged_b.split(b"\x00") if entry]
     for rel in staged:
-        if not _STAGED_PATH_RE.match(rel) or rel.startswith(".conflicts/") or rel not in allowed_set:
+        if not _STAGED_PATH_RE.fullmatch(rel) or rel.startswith(".conflicts/") or rel not in allowed_set:
             _git(["reset", "--", rel], vault=vault, check=False)
             raise SyncError("refusing to commit unexpected or disallowed path in vault")
     if set(staged) != allowed_set:
@@ -1990,8 +2035,8 @@ def _commit_and_push(
         return "noop", committed, created_sha, pre_head
 
     try:
-        rc, _stdout_b, stderr_s = _git(
-            ["push", "--set-upstream", "origin", f"HEAD:refs/heads/{branch}"],
+        rc, stdout_b, stderr_s = _git(
+            ["push", "--porcelain", "--set-upstream", "origin", f"HEAD:refs/heads/{branch}"],
             vault=vault,
             allow_offline=False,
             check=False,
@@ -2002,16 +2047,20 @@ def _commit_and_push(
         raise
     if rc == 0:
         return "pushed", committed, created_sha, pre_head
+    stdout_s = stdout_b.decode("utf-8", errors="replace")
+    saw_rej, is_non_ff, rej_reason = _parse_porcelain_push_rejections(stdout_s)
+    if saw_rej:
+        if is_non_ff:
+            raise NonFastForwardError(
+                "git push rejected (non-fast-forward)",
+                committed=committed,
+                created_commit_sha=created_sha,
+                pre_head=pre_head,
+                pre_vault_bytes=pre_vault_bytes,
+            )
+        raise SyncError(f"git push failed (exit {rc}): {rej_reason or 'push rejected'}")
     if allow_offline and _is_offline_stderr(stderr_s):
         return "pending", committed, created_sha, pre_head
-    if _is_non_ff_stderr(stderr_s):
-        raise NonFastForwardError(
-            "git push rejected (non-fast-forward)",
-            committed=committed,
-            created_commit_sha=created_sha,
-            pre_head=pre_head,
-            pre_vault_bytes=pre_vault_bytes,
-        )
     err_kind = _classify_git_error(stderr_s)
     raise SyncError(f"git push failed (exit {rc}): {err_kind}")
 
@@ -2030,22 +2079,22 @@ def _rollback_sync_commit(
         rc_p, _, _ = _git(["rev-parse", "--verify", "--quiet", "HEAD^"], vault=vault, check=False)
         if rc_p == 0:
             raise SyncError("refusing to undo commit with unexpected parent")
-        _git(["update-ref", "-d", f"refs/heads/{branch}"], vault=vault, check=False)
+        _git(["update-ref", "-d", f"refs/heads/{branch}", created_commit_sha], vault=vault, check=True)
         index_path = vault / ".git" / "index"
         if index_path.exists() and not index_path.is_symlink():
             index_path.unlink()
-        for rel, old_bytes in pre_vault_bytes.items():
-            target = vault / rel
-            if old_bytes is None:
-                if target.exists() and not target.is_symlink():
-                    target.unlink()
-            else:
-                write_atomic_private(target, old_bytes, f"restore vault {rel}")
     else:
         rc_p, parent_b, _ = _git(["rev-parse", "--verify", "--quiet", "HEAD^"], vault=vault, check=False)
         if rc_p != 0 or parent_b.decode("utf-8").strip() != pre_head:
             raise SyncError("refusing to undo unexpected vault commits")
         _git(["reset", "--hard", pre_head], vault=vault)
+    for rel, old_bytes in pre_vault_bytes.items():
+        target = vault / rel
+        if old_bytes is None:
+            if target.exists() and not target.is_symlink():
+                target.unlink()
+        else:
+            write_atomic_private(target, old_bytes, "restore vault file")
 
 
 def _ff_merge_with_untracked_manifest(vault: Path, remote_ref: str) -> None:
@@ -2107,20 +2156,22 @@ def cmd_init(args: argparse.Namespace) -> int:
     if not vault_res.exists():
         if not args.remote:
             raise SyncError("--remote is required when initializing a new vault directory")
-        remote_url = validate_remote_transport(args.remote, allow_local_remote=args.allow_local_remote)
+        remote_url = _validate_clone_remote(args.remote, allow_local_remote=args.allow_local_remote)
         _ensure_private_dir(vault_res.parent, "vault parent directory")
         _git(["clone", "--", remote_url, str(vault_res)], vault=None)
         _set_dir_private_leaf(vault_res)
         validate_vault_boundaries(vault_res, data_dir, allow_missing_vault=False)
+        _validate_vault_remotes(vault_res, allow_local_remote=args.allow_local_remote)
     elif not (vault_res / ".git").exists():
         if any(vault_res.iterdir()):
             raise SyncError("existing vault directory is not empty and is not a git repository")
         if not args.remote:
             raise SyncError("--remote is required when initializing an empty vault directory")
-        remote_url = validate_remote_transport(args.remote, allow_local_remote=args.allow_local_remote)
+        remote_url = _validate_clone_remote(args.remote, allow_local_remote=args.allow_local_remote)
         _git(["clone", "--", remote_url, str(vault_res)], vault=None)
         _set_dir_private_leaf(vault_res)
         validate_vault_boundaries(vault_res, data_dir, allow_missing_vault=False)
+        _validate_vault_remotes(vault_res, allow_local_remote=args.allow_local_remote)
     else:
         fetch_urls, _push_urls = _validate_vault_remotes(vault_res, allow_local_remote=args.allow_local_remote)
         existing_origin = fetch_urls[0]
@@ -2137,7 +2188,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     manifest_doc, existing_allowed = _load_manifest(vault_res)
     needs_manifest_write = not manifest_path.exists() or (allowed_ids is not None and allowed_ids != existing_allowed)
     has_head = _get_head_oid(vault_res) is not None
-    if needs_manifest_write and has_head:
+    if needs_manifest_write:
+        # Check vault index/worktree cleanliness unconditionally (including unborn branches).
         _check_vault_clean(vault_res, allow_recoverable=False)
 
     manifest_updated = False
@@ -2180,7 +2232,7 @@ def _snapshot_vault_files(vault: Path, rel_paths: Sequence[str]) -> dict[str, by
     for rel in rel_paths:
         path = vault / rel
         if path.exists():
-            snap[rel] = read_bounded_bytes(path, max(MAX_NOTE_BYTES, MAX_GUARD_BYTES, MAX_DRAFT_BYTES), f"vault snapshot {rel}")
+            snap[rel] = read_bounded_bytes(path, max(MAX_NOTE_BYTES, MAX_GUARD_BYTES, MAX_DRAFT_BYTES), "vault snapshot")
         else:
             snap[rel] = None
     return snap
@@ -2250,21 +2302,41 @@ def _run_sync_attempt(
             raise SyncError("; ".join(refused_projects))
 
         actions: list[FileAction] = []
-        next_base_by_pid: dict[str, dict[str, str]] = {}
+        pushed_base_by_pid: dict[str, dict[str, str]] = {}
+        final_base_by_pid: dict[str, dict[str, str]] = {}
         for pid in eligible_ids:
             l_root = data_res / "projects" / pid
             v_root = vault_res / "projects" / pid
             base_hashes = _load_note_base_hashes(data_res, scope_key, branch, pid)
-            next_hashes: dict[str, str] = {}
+            pushed_hashes: dict[str, str] = {}
+            final_hashes: dict[str, str] = {}
             _plan_project_meta_sync(pid, l_root, v_root, local_cfgs[pid], vault_meta_pairs[pid], allowlisted_dirty, actions)
             for spec in _ARTIFACT_SPECS:
-                _plan_artifact_dir(spec, pid, l_root / spec.subdir_name, v_root / spec.subdir_name, vault_res, allowlisted_dirty, actions, base_hashes, next_hashes)
+                _plan_artifact_dir(spec, pid, l_root / spec.subdir_name, v_root / spec.subdir_name, vault_res, allowlisted_dirty, actions, base_hashes, pushed_hashes, final_hashes)
             if args.include_drafts:
-                _plan_artifact_dir(_DRAFT_SPEC, pid, l_root / "state" / "drafts", v_root / "drafts", vault_res, allowlisted_dirty, actions, base_hashes, next_hashes)
-            next_base_by_pid[pid] = next_hashes
+                _plan_artifact_dir(_DRAFT_SPEC, pid, l_root / "state" / "drafts", v_root / "drafts", vault_res, allowlisted_dirty, actions, base_hashes, pushed_hashes, final_hashes)
+            pushed_base_by_pid[pid] = pushed_hashes
+            final_base_by_pid[pid] = final_hashes
 
-        # Fail-closed scan of EVERY push/apply/conflict payload BEFORE any mutation.
+        stage_manifest = "manifest.toml" in allowlisted_dirty or (
+            (vault_res / "manifest.toml").exists() and _get_head_oid(vault_res) is None
+        )
+        manifest_bytes = (
+            read_bounded_bytes(vault_res / "manifest.toml", MAX_MANIFEST_BYTES, "manifest.toml")
+            if stage_manifest
+            else None
+        )
+
+        # Fail-closed scan of manifest.toml (if staged) and EVERY push/apply/conflict payload BEFORE any mutation.
         # Labels use fixed direction/kind only (no raw IDs or filenames in scan diagnostics).
+        if manifest_bytes is not None:
+            scan_payload_fail_closed(
+                args.passdown_bin,
+                manifest_bytes,
+                scan_kind="text",
+                allow_personal=args.allow_personal,
+                label="push manifest",
+            )
         for act in actions:
             scan_payload_fail_closed(
                 args.passdown_bin,
@@ -2294,18 +2366,21 @@ def _run_sync_attempt(
 
         # Stage, commit, and PUSH to vault BEFORE mutating local <data_dir>.
         staged_rel_paths: list[str] = []
-        if "manifest.toml" in allowlisted_dirty or ((vault_res / "manifest.toml").exists() and _get_head_oid(vault_res) is None):
+        if stage_manifest:
             staged_rel_paths.append("manifest.toml")
-        writable_vault_rels = [a.rel_vault for a in push_actions if a.write_vault and a.rel_vault is not None]
-        pre_vault_bytes = _snapshot_vault_files(vault_res, writable_vault_rels)
+        for act in push_actions:
+            assert act.rel_vault is not None
+            staged_rel_paths.append(act.rel_vault)
+        staged_rel_paths = sorted(set(staged_rel_paths))
+        # Snapshot EVERY planned staged path (including recovered write_vault=False files and manifest.toml).
+        pre_vault_bytes = _snapshot_vault_files(vault_res, staged_rel_paths)
         for act in push_actions:
             assert act.vault_path is not None and act.rel_vault is not None
             if act.write_vault:
-                write_atomic_private(act.vault_path, act.content, f"vault {act.kind} {act.project_id}/{act.item_id}")
-            staged_rel_paths.append(act.rel_vault)
+                write_atomic_private(act.vault_path, act.content, f"vault {act.kind}")
 
         push_status, committed, _created_sha, _pre_head = _commit_and_push(
-            vault_res, branch, sorted(set(staged_rel_paths)), pre_vault_bytes, allow_offline=True
+            vault_res, branch, staged_rel_paths, pre_vault_bytes, allow_offline=True
         )
         if push_status == "pending":
             payload = {
@@ -2328,6 +2403,10 @@ def _run_sync_attempt(
             ]
             return payload, lines, EX_TEMPFAIL
 
+        # Step 1: persist pushed base hashes immediately after push succeeds (before local apply).
+        for pid, p_hashes in pushed_base_by_pid.items():
+            _save_note_base_hashes(data_res, scope_key, branch, pid, p_hashes)
+
         # Push succeeded (or noop): now acquire locks for vault-only restores and apply locally.
         for pid in sorted({a.project_id for a in apply_actions if a.project_id not in locked_pids}):
             lock = AdvisoryLock(data_res / "projects" / pid / "state")
@@ -2341,16 +2420,17 @@ def _run_sync_attempt(
         backup_dir = _create_backup_snapshot(data_res, overwrite_local)
         for act in apply_actions:
             assert act.local_path is not None
-            write_atomic_private(act.local_path, act.content, f"local {act.kind} {act.project_id}/{act.item_id}")
+            write_atomic_private(act.local_path, act.content, f"local {act.kind}")
 
         _ensure_conflicts_excluded(vault_res)
         for act in conflict_actions:
             if act.write_conflict:
                 assert act.conflict_path is not None
-                write_atomic_private(vault_res / act.conflict_path, act.content, f"conflict {act.kind} {act.project_id}/{act.item_id}")
+                write_atomic_private(vault_res / act.conflict_path, act.content, f"conflict {act.kind}")
 
-        for pid, next_hashes in next_base_by_pid.items():
-            _save_note_base_hashes(data_res, scope_key, branch, pid, next_hashes)
+        # Step 2: persist applied base hashes after all local writes succeed.
+        for pid, f_hashes in final_base_by_pid.items():
+            _save_note_base_hashes(data_res, scope_key, branch, pid, f_hashes)
 
         exit_code = EXIT_CONFLICT if conflict_actions else 0
         status_label = "conflict" if conflict_actions else "ok"
