@@ -1805,7 +1805,8 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         self.assertNotIn(secret_tok, res_hist.stderr)
         subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
 
-        # 2. Tracked regular file replaced with symlink (`T`, mode 120000) MUST block push.
+        # 2. Tracked regular file replaced with symlink (`T`, mode 120000) in history, then restored to regular
+        #    file in HEAD (so the outgoing history scanner itself catches it), plus a `160000` gitlink entry.
         if os.name != "nt":
             v_note = self.vault_a / "projects" / self.pid / "notes" / "n-r5.md"
             v_note.unlink()
@@ -1815,10 +1816,37 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
                 ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "typechange-symlink"],
                 check=True, capture_output=True,
             )
+            v_note.unlink()
+            v_note.write_bytes(note_a)
+            subprocess.run(["git", "-C", str(self.vault_a), "add", f"projects/{self.pid}/notes/n-r5.md"], check=True)
+            subprocess.run(
+                ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "restore-regular"],
+                check=True, capture_output=True,
+            )
             res_tc = self._sync(self.vault_a, self.data_a)
             self.assertEqual(res_tc.returncode, 1)
             self.assertIn("symlink or non-regular", res_tc.stderr)
             subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+
+        head_oid = subprocess.run(
+            ["git", "-C", str(self.vault_a), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        gl_rel = f"projects/{self.pid}/notes/n-gl.md"
+        (self.vault_a / gl_rel).mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "update-index", "--add", "--cacheinfo", f"160000,{head_oid},{gl_rel}"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "gitlink-entry"],
+            check=True, capture_output=True,
+        )
+        res_gl = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_gl.returncode, 1)
+        self.assertIn("symlink or non-regular", res_gl.stderr)
+        subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+        if (self.vault_a / gl_rel).is_dir():
+            (self.vault_a / gl_rel).rmdir()
 
         # 3. Pending unpushed commit touching excluded project or drafts/ (without --include-drafts) MUST block.
         other_pid = project_id_for("https://github.com/Org/OtherR5.git")
@@ -1896,6 +1924,174 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         res_recover = self._sync(self.vault_a, self.data_a)
         self.assertEqual(res_recover.returncode, 0, msg=res_recover.stderr)
         self.assertEqual((proj_a / "notes" / "n-r5.md").read_bytes(), note_a)
+
+    def test_round6_size_cache_pending_ambiguous_tip_oid_vault_lock_and_malformed_pending(self) -> None:
+        from unittest import mock
+
+        proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
+        proj_b = write_project(self.data_b, self.pid, remote_url="github.com/org/repo")
+        self._init_vault(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+        note_a = make_note("n-r6", body="base-A")
+        (proj_a / "notes" / "n-r6.md").write_bytes(note_a)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        # 1. Identical 65,537-byte blob first seen as a guard (256 KiB cap), then as manifest.toml (64 KiB cap).
+        big_text = b'schema_version = 1\n# ' + (b"x" * (65_537 - 21))
+        self.assertEqual(len(big_text), 65_537)
+        g_rel = f"projects/{self.pid}/guards/g-big.toml"
+        v_g = self.vault_a / g_rel
+        v_g.parent.mkdir(parents=True, exist_ok=True)
+        v_g.write_bytes(big_text)
+        m_path = self.vault_a / "manifest.toml"
+        m_orig = m_path.read_bytes()
+        m_path.write_bytes(big_text)
+        subprocess.run(["git", "-C", str(self.vault_a), "add", g_rel, "manifest.toml"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "shared-big-blob"],
+            check=True, capture_output=True,
+        )
+        # Ensure _scan_outgoing_commits_before_push checks guard first, then catches manifest.toml > 64 KiB.
+        tip = subprocess.run(
+            ["git", "-C", str(self.vault_a), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        oid = subprocess.run(
+            ["git", "-C", str(self.vault_a), "hash-object", str(m_path)], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        with mock.patch.object(
+            passdown_sync,
+            "_list_outgoing_entries",
+            return_value=[("A", "100644", oid, g_rel), ("M", "100644", oid, "manifest.toml")],
+        ):
+            with self.assertRaises(passdown_sync.SyncError) as ctx_sz:
+                passdown_sync._scan_outgoing_commits_before_push(
+                    self.vault_a,
+                    "refs/remotes/origin/main",
+                    tip,
+                    passdown_bin=str(self.stub),
+                    allow_personal=False,
+                    eligible_ids={self.pid},
+                    include_drafts=False,
+                )
+        self.assertIn("exceeds maximum size", str(ctx_sz.exception))
+        subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+        self.assertEqual(m_path.read_bytes(), m_orig)
+
+        # 2. Malformed `pending_incoming` (explicit null, non-dict, bad key/digest) rejected strictly.
+        scope_key = passdown_sync._vault_scope_key(self.vault_a, [str(self.origin)], "main")
+        state_path = passdown_sync._sync_state_path(self.data_a, scope_key, self.pid)
+        for bad_pending in (None, [], {"ok\n": "a" * 64}, {"n-ok": ("a" * 64) + "\n"}):
+            state_path.write_text(
+                json.dumps(
+                    {"schema_version": 1, "vault_scope": scope_key, "branch": "main", "notes": {}, "pending_incoming": bad_pending}
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(passdown_sync.SyncError):
+                passdown_sync._load_sync_state(self.data_a, scope_key, "main", self.pid)
+
+        # 3. Restore clean state, then test:
+        #    (a) post-write state-save failure A -> B, user edits local B -> C, remote reverts B -> A -> conflict (exit 3)!
+        #    (b) unreadable pending note fails closed without pushing over remote revert!
+        passdown_sync._save_note_base_hashes(
+            self.data_a, scope_key, "main", self.pid, {"n-r6": passdown_sync._sha256_hex(note_a)}
+        )
+        note_b = make_note("n-r6", body="incoming-B")
+        note_c = make_note("n-r6", body="user-edit-C")
+        (proj_b / "notes" / "n-r6.md").write_bytes(note_b)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        orig_save = passdown_sync._save_note_base_hashes
+
+        def fail_post_apply(
+            data_dir: Path, sk: str, br: str, pid: str, hashes: dict[str, str], *, pending_incoming: dict[str, str] | None = None
+        ) -> None:
+            if (proj_a / "notes" / "n-r6.md").read_bytes() == note_b and not pending_incoming:
+                raise passdown_sync.SyncError("simulated post-apply failure")
+            orig_save(data_dir, sk, br, pid, hashes, pending_incoming=pending_incoming)
+
+        with mock.patch.object(passdown_sync, "_save_note_base_hashes", fail_post_apply):
+            self.assertEqual(
+                passdown_sync.main(
+                    ["sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+                     "--passdown-bin", str(self.stub), "--allow-local-remote"]
+                ),
+                1,
+            )
+
+        # Remote reverts B -> A.
+        (proj_b / "notes" / "n-r6.md").write_bytes(note_a)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+        # (a) Local user edits B -> C: ambiguous ancestry must quarantine (exit 3), keeping local C and remote A.
+        (proj_a / "notes" / "n-r6.md").write_bytes(note_c)
+        res_amb = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_amb.returncode, 3, msg=res_amb.stdout + res_amb.stderr)
+        self.assertEqual((proj_a / "notes" / "n-r6.md").read_bytes(), note_c)
+        self.assertEqual((self.vault_a / "projects" / self.pid / "notes" / "n-r6.md").read_bytes(), note_a)
+
+        # (b) Pending note read failure fails closed (does not silently ignore and push over revert).
+        passdown_sync._save_note_base_hashes(
+            self.data_a,
+            scope_key,
+            "main",
+            self.pid,
+            {"n-r6": passdown_sync._sha256_hex(note_a)},
+            pending_incoming={"n-r6": passdown_sync._sha256_hex(note_b)},
+        )
+        orig_read = passdown_sync.read_bounded_bytes
+
+        def fail_pending_read(path: Path, max_bytes: int, label: str) -> bytes:
+            if label == "local note" and path.name == "n-r6.md":
+                raise passdown_sync.SyncError("simulated pending local read error")
+            return orig_read(path, max_bytes, label)
+
+        with mock.patch.object(passdown_sync, "read_bounded_bytes", fail_pending_read):
+            rc_read = passdown_sync.main(
+                ["sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+                 "--passdown-bin", str(self.stub), "--allow-local-remote"]
+            )
+        self.assertEqual(rc_read, 1)
+        self.assertEqual((self.vault_a / "projects" / self.pid / "notes" / "n-r6.md").read_bytes(), note_a)
+
+        # 4. Exact tip OID is passed to `git push --porcelain` AND vault advisory lock serializes concurrent runs.
+        (proj_a / "notes" / "n-oid.md").write_bytes(make_note("n-oid"))
+        seen_push_cmds: list[list[str]] = []
+        orig_git = passdown_sync._git
+
+        def capture_push(args: Sequence[str], **kwargs: Any) -> tuple[int, bytes, str]:
+            if args and args[0] == "push":
+                seen_push_cmds.append(list(args))
+            return orig_git(args, **kwargs)
+
+        passdown_sync._save_note_base_hashes(
+            self.data_a, scope_key, "main", self.pid, {"n-r6": passdown_sync._sha256_hex(note_a)}
+        )
+        (proj_a / "notes" / "n-r6.md").write_bytes(note_a)
+        with mock.patch.object(passdown_sync, "_git", capture_push):
+            rc_oid = passdown_sync.main(
+                ["sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+                 "--passdown-bin", str(self.stub), "--allow-local-remote"]
+            )
+        self.assertEqual(rc_oid, 0)
+        head_now = subprocess.run(
+            ["git", "-C", str(self.vault_a), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        self.assertTrue(seen_push_cmds)
+        self.assertIn(f"{head_now}:refs/heads/main", seen_push_cmds[0])
+
+        if os.name == "posix":
+            import fcntl
+
+            vlock = self.vault_a / ".git" / "passdown-sync.lock"
+            with vlock.open("a+") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    res_vl = self._sync(self.vault_a, self.data_a)
+                    self.assertEqual(res_vl.returncode, 1)
+                    self.assertIn("lock", res_vl.stderr.lower())
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def test_init_project_on_existing_vault_allows_immediate_sync(self) -> None:
         write_project(self.data_a, self.pid, remote_url="github.com/org/repo")

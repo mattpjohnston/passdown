@@ -832,11 +832,11 @@ def write_atomic_private(path: Path, content: bytes, label: str) -> None:
 class AdvisoryLock:
     """Bounded non-blocking advisory lock matching `src/store.rs` `.passdown.lock`."""
 
-    def __init__(self, state_dir: Path, timeout_secs: float = LOCK_TIMEOUT_SECS) -> None:
-        self.state_dir = state_dir
+    def __init__(self, lock_dir: Path, timeout_secs: float = LOCK_TIMEOUT_SECS, *, lock_name: str = _LOCK_FILE_NAME) -> None:
+        self.state_dir = lock_dir
         self.timeout_secs = timeout_secs
         self._fd: int | None = None
-        self.path = state_dir / _LOCK_FILE_NAME
+        self.path = lock_dir / lock_name
 
     def __enter__(self) -> AdvisoryLock:
         _ensure_private_dir(self.state_dir, "state directory")
@@ -1572,13 +1572,34 @@ def _plan_artifact_dir(
     base_hashes: dict[str, str],
     pushed_base_hashes: dict[str, str],
     final_base_hashes: dict[str, str],
+    pending_incoming: dict[str, str] | None = None,
 ) -> None:
     local_files = _list_subdir_entries(local_dir, spec.ext, spec.id_re, f"local {spec.subdir_name} ({pid})")
     vault_files = _list_subdir_entries(vault_dir, spec.ext, spec.id_re, f"vault {spec.subdir_name} ({pid})")
-    for item_id in sorted(local_files.keys() | vault_files.keys()):
+    all_ids = sorted(local_files.keys() | vault_files.keys())
+    if spec.kind == "note" and pending_incoming:
+        for stale_id in list(pending_incoming.keys()):
+            if stale_id not in local_files:
+                pending_incoming.pop(stale_id, None)
+                base_hashes.pop(stale_id, None)
+    for item_id in all_ids:
         lpath, vpath = local_files.get(item_id), vault_files.get(item_id)
         lbytes = read_bounded_bytes(lpath, spec.max_bytes, f"local {spec.kind}") if lpath else None
         vbytes = read_bounded_bytes(vpath, spec.max_bytes, f"vault {spec.kind}") if vpath else None
+        if spec.kind == "note" and pending_incoming is not None and item_id in pending_incoming:
+            pending_sha = pending_incoming.pop(item_id)
+            if lbytes is None:
+                base_hashes.pop(item_id, None)
+            else:
+                lsha = _sha256_hex(lbytes)
+                prev_base = base_hashes.get(item_id)
+                if lsha == pending_sha:
+                    base_hashes[item_id] = pending_sha
+                elif prev_base is not None and lsha == prev_base:
+                    base_hashes[item_id] = prev_base
+                else:
+                    # Ambiguous ancestry (edited after state-save failure); force conflict on divergence.
+                    base_hashes.pop(item_id, None)
         lmeta = spec.parse(lbytes, item_id, f"local {spec.kind}") if lbytes is not None else None
         vmeta = spec.parse(vbytes, item_id, f"vault {spec.kind}") if vbytes is not None else None
         rel_vault = f"projects/{pid}/{spec.subdir_name}/{item_id}{spec.ext}"
@@ -1811,8 +1832,7 @@ def _load_sync_state(data_dir: Path, scope_key: str, branch: str, project_id: st
         return out
 
     notes = _validate_hash_map(data.get("notes"), "notes")
-    pending_raw = data.get("pending_incoming")
-    pending = _validate_hash_map(pending_raw, "pending_incoming") if pending_raw is not None else {}
+    pending = _validate_hash_map(data["pending_incoming"], "pending_incoming") if "pending_incoming" in data else {}
     return notes, pending
 
 
@@ -2060,9 +2080,9 @@ def _outgoing_blob_spec(rel: str) -> tuple[str, int]:
     raise SyncError("refusing to push unexpected vault path")
 
 
-def _list_outgoing_entries(vault: Path, remote_ref: str) -> list[tuple[str, str, str, str]]:
-    """Return `(status, new_mode, new_oid, rel_path)` across EVERY outgoing commit."""
-    rev_args = ["rev-list", "--reverse", f"{remote_ref}..HEAD"] if _ref_exists(vault, remote_ref) else ["rev-list", "--reverse", "HEAD"]
+def _list_outgoing_entries(vault: Path, remote_ref: str, tip_oid: str) -> list[tuple[str, str, str, str]]:
+    """Return `(status, new_mode, new_oid, rel_path)` across EVERY outgoing commit up to `tip_oid`."""
+    rev_args = ["rev-list", "--reverse", f"{remote_ref}..{tip_oid}"] if _ref_exists(vault, remote_ref) else ["rev-list", "--reverse", tip_oid]
     _, revs_b, _ = _git(rev_args, vault=vault)
     commits = [line.strip() for line in revs_b.decode("ascii", errors="replace").splitlines() if line.strip()]
     entries: list[tuple[str, str, str, str]] = []
@@ -2098,17 +2118,19 @@ def _check_outgoing_scope(rel: str, *, eligible_ids: set[str], include_drafts: b
 def _scan_outgoing_commits_before_push(
     vault: Path,
     remote_ref: str,
+    tip_oid: str,
     *,
     passdown_bin: str,
     allow_personal: bool,
     eligible_ids: set[str],
     include_drafts: bool,
 ) -> list[str]:
-    """Scan every blob across every outgoing commit (deduped by oid/kind/policy) before pushing."""
+    """Scan every blob across every outgoing commit up to `tip_oid` before pushing."""
     scanned: set[tuple[str, str, bool]] = set()
+    blob_sizes: dict[str, int] = {}
     summary_paths: list[str] = []
     seen_summary: set[str] = set()
-    for status, new_mode, new_oid, rel in _list_outgoing_entries(vault, remote_ref):
+    for status, new_mode, new_oid, rel in _list_outgoing_entries(vault, remote_ref, tip_oid):
         if not _STAGED_PATH_RE.fullmatch(rel) or rel.startswith(".conflicts/"):
             raise SyncError("refusing unexpected or disallowed path in outgoing vault commit")
         _check_outgoing_scope(rel, eligible_ids=eligible_ids, include_drafts=include_drafts)
@@ -2120,18 +2142,23 @@ def _scan_outgoing_commits_before_push(
         if new_mode not in ("100644", "100755"):
             raise SyncError("refusing symlink or non-regular file in outgoing vault commit")
         scan_kind, max_bytes = _outgoing_blob_spec(rel)
+        # Enforce per-path max_bytes unconditionally BEFORE consulting the scan dedup cache.
+        if new_oid in blob_sizes:
+            blob_size = blob_sizes[new_oid]
+        else:
+            _, size_b, _ = _git(["cat-file", "-s", new_oid], vault=vault)
+            try:
+                blob_size = int(size_b.decode("ascii").strip())
+            except ValueError as exc:
+                raise SyncError("invalid outgoing blob size metadata") from exc
+            blob_sizes[new_oid] = blob_size
+        if blob_size > max_bytes:
+            raise SyncError("outgoing vault object exceeds maximum size")
         eff_allow_personal = allow_personal and (scan_kind != "draft")
         dedup_key = (new_oid, scan_kind, eff_allow_personal)
         if dedup_key in scanned:
             continue
         scanned.add(dedup_key)
-        _, size_b, _ = _git(["cat-file", "-s", new_oid], vault=vault)
-        try:
-            blob_size = int(size_b.decode("ascii").strip())
-        except ValueError as exc:
-            raise SyncError("invalid outgoing blob size metadata") from exc
-        if blob_size > max_bytes:
-            raise SyncError("outgoing vault object exceeds maximum size")
         _, blob_bytes, _ = _git(["cat-file", "blob", new_oid], vault=vault)
         if len(blob_bytes) > max_bytes:
             raise SyncError("outgoing vault object exceeds maximum size")
@@ -2170,18 +2197,23 @@ def _commit_and_push(
         committed = True
         created_sha = _get_head_oid(vault)
 
+    tip_oid = _get_head_oid(vault)
+    if tip_oid is None:
+        return "noop", committed, created_sha, pre_head
+
     remote_ref = f"refs/remotes/origin/{branch}"
     needs_push = committed or not _ref_exists(vault, remote_ref)
     if not needs_push:
-        _, ahead_b, _ = _git(["rev-list", "--count", f"{remote_ref}..HEAD"], vault=vault)
+        _, ahead_b, _ = _git(["rev-list", "--count", f"{remote_ref}..{tip_oid}"], vault=vault)
         needs_push = int(ahead_b.decode("utf-8").strip() or "0") > 0
     if not needs_push:
         return "noop", committed, created_sha, pre_head
 
-    # Scan every blob across every outgoing commit (including prior unpushed/intermediate commits).
+    # Scan every blob up to exact `tip_oid` and push that exact `tip_oid` (never literal HEAD).
     _scan_outgoing_commits_before_push(
         vault,
         remote_ref,
+        tip_oid,
         passdown_bin=passdown_bin,
         allow_personal=allow_personal,
         eligible_ids=eligible_ids,
@@ -2190,7 +2222,7 @@ def _commit_and_push(
 
     try:
         rc, stdout_b, stderr_s = _git(
-            ["push", "--porcelain", "--set-upstream", "origin", f"HEAD:refs/heads/{branch}"],
+            ["push", "--porcelain", "--set-upstream", "origin", f"{tip_oid}:refs/heads/{branch}"],
             vault=vault,
             allow_offline=False,
             check=False,
@@ -2474,22 +2506,27 @@ def _run_sync_attempt(
             l_root = data_res / "projects" / pid
             v_root = vault_res / "projects" / pid
             base_hashes, raw_pending = _load_sync_state(data_res, scope_key, branch, pid)
-            for note_id, pending_sha in raw_pending.items():
-                candidate = l_root / "notes" / f"{note_id}.md"
-                if candidate.exists():
-                    try:
-                        if _sha256_hex(read_bounded_bytes(candidate, MAX_NOTE_BYTES, "local note")) == pending_sha:
-                            base_hashes[note_id] = pending_sha
-                    except SyncError:
-                        continue
-            pending_by_pid[pid] = dict(raw_pending)
+            pending_for_plan = dict(raw_pending)
             pushed_hashes: dict[str, str] = {}
             final_hashes: dict[str, str] = {}
             _plan_project_meta_sync(pid, l_root, v_root, local_cfgs[pid], vault_meta_pairs[pid], allowlisted_dirty, actions)
             for spec in _ARTIFACT_SPECS:
-                _plan_artifact_dir(spec, pid, l_root / spec.subdir_name, v_root / spec.subdir_name, vault_res, allowlisted_dirty, actions, base_hashes, pushed_hashes, final_hashes)
+                _plan_artifact_dir(
+                    spec,
+                    pid,
+                    l_root / spec.subdir_name,
+                    v_root / spec.subdir_name,
+                    vault_res,
+                    allowlisted_dirty,
+                    actions,
+                    base_hashes,
+                    pushed_hashes,
+                    final_hashes,
+                    pending_incoming=pending_for_plan if spec.kind == "note" else None,
+                )
             if args.include_drafts:
                 _plan_artifact_dir(_DRAFT_SPEC, pid, l_root / "state" / "drafts", v_root / "drafts", vault_res, allowlisted_dirty, actions, base_hashes, pushed_hashes, final_hashes)
+            pending_by_pid[pid] = pending_for_plan
             pushed_base_by_pid[pid] = pushed_hashes
             final_base_by_pid[pid] = final_hashes
 
@@ -2528,15 +2565,17 @@ def _run_sync_attempt(
         if args.dry_run:
             pending_commit_paths: list[str] = []
             remote_ref = f"refs/remotes/origin/{branch}"
-            if _get_head_oid(vault_res) is not None:
+            tip_oid = _get_head_oid(vault_res)
+            if tip_oid is not None:
                 needs_pending_scan = not _ref_exists(vault_res, remote_ref)
                 if not needs_pending_scan:
-                    _, ahead_b, _ = _git(["rev-list", "--count", f"{remote_ref}..HEAD"], vault=vault_res)
+                    _, ahead_b, _ = _git(["rev-list", "--count", f"{remote_ref}..{tip_oid}"], vault=vault_res)
                     needs_pending_scan = int(ahead_b.decode("utf-8").strip() or "0") > 0
                 if needs_pending_scan:
                     pending_commit_paths = _scan_outgoing_commits_before_push(
                         vault_res,
                         remote_ref,
+                        tip_oid,
                         passdown_bin=args.passdown_bin,
                         allow_personal=args.allow_personal,
                         eligible_ids=eligible_set,
@@ -2704,48 +2743,58 @@ def cmd_sync(args: argparse.Namespace) -> int:
     if not (vault_res / ".git").is_dir():
         raise SyncError("vault is not an initialized git repository; run init first")
 
-    fetch_urls, _push_urls = _validate_vault_remotes(vault_res, allow_local_remote=args.allow_local_remote)
-    _check_vault_clean(vault_res)
-    branch = _get_vault_branch(vault_res)
-    _manifest, manifest_allowed = _load_manifest(vault_res)
+    vault_lock: AdvisoryLock | None = None
+    try:
+        # Serialize concurrent passdown-sync runs on the same vault (skipped on --dry-run).
+        if not args.dry_run:
+            vault_lock = AdvisoryLock(vault_res / ".git", lock_name="passdown-sync.lock")
+            vault_lock.__enter__()
 
-    filter_ids = {_validate_id(p, _PROJECT_ID_RE, "--project") for p in args.project} if args.project else None
-    if filter_ids is not None and manifest_allowed is not None and not filter_ids.issubset(manifest_allowed):
-        raise SyncError("requested --project is not in manifest.toml allowed_project_ids")
+        fetch_urls, _push_urls = _validate_vault_remotes(vault_res, allow_local_remote=args.allow_local_remote)
+        _check_vault_clean(vault_res)
+        branch = _get_vault_branch(vault_res)
+        _manifest, manifest_allowed = _load_manifest(vault_res)
 
-    if not args.dry_run:
-        try:
-            _sync_fetch_and_ff(vault_res, branch)
-        except OfflineError:
-            code = EX_TEMPFAIL if args.require_online else 0
-            payload = {"status": "offline", "push_status": "not_attempted", "pushed": False, "exit_code": code}
-            _emit(args, payload, ["Remote unreachable during fetch; local state untouched."])
-            return code
+        filter_ids = {_validate_id(p, _PROJECT_ID_RE, "--project") for p in args.project} if args.project else None
+        if filter_ids is not None and manifest_allowed is not None and not filter_ids.issubset(manifest_allowed):
+            raise SyncError("requested --project is not in manifest.toml allowed_project_ids")
 
-    for attempt in range(MAX_PUSH_RETRIES + 1):
-        try:
-            payload, lines, exit_code = _run_sync_attempt(args, vault_res, data_res, fetch_urls, branch, filter_ids)
-            _emit(args, payload, lines)
-            return exit_code
-        except NonFastForwardError as exc:
-            if not exc.committed:
-                raise SyncError("existing unpushed vault commit rejected (non-fast-forward); reconcile vault history before syncing") from exc
-            _rollback_sync_commit(vault_res, branch, exc.created_commit_sha, exc.pre_head, exc.pre_vault_bytes)
-            if attempt >= MAX_PUSH_RETRIES:
-                raise SyncError("git push rejected after retry (remote kept advancing); rolled back local commit, re-run sync") from exc
+        if not args.dry_run:
             try:
                 _sync_fetch_and_ff(vault_res, branch)
-            except (OfflineError, SubprocessTimeoutError):
-                payload = {
-                    "status": "offline_pending_push",
-                    "push_status": "pending",
-                    "pushed": False,
-                    "local_commit_created": False,
-                    "exit_code": EX_TEMPFAIL,
-                }
-                _emit(args, payload, ["Remote unreachable during retry fetch; rolled back unpushed commit, local state untouched."])
-                return EX_TEMPFAIL
-    raise SyncError("sync failed unexpectedly")
+            except OfflineError:
+                code = EX_TEMPFAIL if args.require_online else 0
+                payload = {"status": "offline", "push_status": "not_attempted", "pushed": False, "exit_code": code}
+                _emit(args, payload, ["Remote unreachable during fetch; local state untouched."])
+                return code
+
+        for attempt in range(MAX_PUSH_RETRIES + 1):
+            try:
+                payload, lines, exit_code = _run_sync_attempt(args, vault_res, data_res, fetch_urls, branch, filter_ids)
+                _emit(args, payload, lines)
+                return exit_code
+            except NonFastForwardError as exc:
+                if not exc.committed:
+                    raise SyncError("existing unpushed vault commit rejected (non-fast-forward); reconcile vault history before syncing") from exc
+                _rollback_sync_commit(vault_res, branch, exc.created_commit_sha, exc.pre_head, exc.pre_vault_bytes)
+                if attempt >= MAX_PUSH_RETRIES:
+                    raise SyncError("git push rejected after retry (remote kept advancing); rolled back local commit, re-run sync") from exc
+                try:
+                    _sync_fetch_and_ff(vault_res, branch)
+                except (OfflineError, SubprocessTimeoutError):
+                    payload = {
+                        "status": "offline_pending_push",
+                        "push_status": "pending",
+                        "pushed": False,
+                        "local_commit_created": False,
+                        "exit_code": EX_TEMPFAIL,
+                    }
+                    _emit(args, payload, ["Remote unreachable during retry fetch; rolled back unpushed commit, local state untouched."])
+                    return EX_TEMPFAIL
+        raise SyncError("sync failed unexpectedly")
+    finally:
+        if vault_lock is not None:
+            vault_lock.__exit__(None, None, None)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
