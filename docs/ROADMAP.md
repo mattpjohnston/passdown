@@ -2,7 +2,7 @@
 
 Passdown advances in evidence-gated milestones. Each step verifies real retention, safety, or parser invariants before taking on new complexity or operating a hosted service.
 
-## Shipped baseline (`v0.2.0` and PR `#66` at `0d194c0`)
+## Shipped baseline (`main` at `b371285`, `v0.2.0` + Path 2 Milestone 2 items 1 and 2, PR 1)
 
 - **Path 2 Milestone 1 (issues `#52` to `#55`, delivered via PRs `#57` to `#62`) and `v0.2.0` release (`#64`, `#65`):**
   - Unified `schema_version: 1` `ProposalEnvelope` and private `passdown draft` queue (`#57`, Windows Clippy fix `#60`).
@@ -14,32 +14,51 @@ Passdown advances in evidence-gated milestones. Each step verifies real retentio
   - Rust `macro_rules!` body skipping (Unicode macro names, raw identifiers, `Pattern_White_Space`).
   - Go fail-safe file/tool directive denylist, `Rc`-shared untargeted group directives, Unicode-aware file-wide `//go:linkname` / `//go:linknamestd` handling, byte-exact `raw_symbol_body_len`, and unchanged-file `GoDirectiveMode::LegacyV020` compatibility requiring both hashes.
   - Explicit `passdown reverify` symbol truncation notices covering line cap, `1600`-byte cap, and partial first line.
+- **Direct Windows dreamer verification and cross-OS CI (PR `#69`, `c1e55aa`, closing `#63`):**
+  - Direct Windows 11 Pro 26H2 verification of `integrations/dreamer/test_passdown_dream.py` (`4/4 OK` with real symlink rejection active via `SeCreateSymbolicLinkPrivilege`, covering both default `TEMP` and `TEMP` with spaces).
+  - macOS and Windows dreamer CI coverage added to `.github/workflows/cross-os.yml` (`Cross-OS` run `52863988880`).
+- **Offline scan, inventory, and UX paper-cuts (PR `#70`, `3d40ede`):**
+  - Offline `passdown scan --json` exposing `src/secrets.rs` for text, notes, and strict draft JSON without duplicating regexes in wrappers.
+  - `passdown list` for concise inventory of active, stale, and wrong notes without running a search query (with `--status`, `--label`, `--verdict`, `--sharing`, and `--format plain|json`).
+  - `passdown draft dismiss --reason <text>` (secret/PII scanned fail-closed with no `--allow-personal` bypass) for feeding dreamer prompt tuning.
+  - `anchor.line_range` drift validation on `draft add` and `draft approve`.
+  - Verified on `Cross-OS` run `52869079789`.
+- **Zero-infra private Git sync (PR `#72`, `04dd28c`, Path 2 M2 item 1):**
+  - Shipped `integrations/sync/passdown_sync.py` (stdlib Python 3.11+ strictly outside `src/`, keeping the Rust binary offline with zero subprocesses).
+  - Remote-normalized `project_id` vault layout, `Withdrawn (2) > Wrong (1) > Active (0)` conflict precedence with `.conflicts/` quarantine, pre-push `passdown scan --json` gate over full outgoing commit history, atomic `0600`/`0700` install under `.passdown.lock`, incoming apply deferred until push succeeds, and last-5 local backup snapshots.
+  - Verified on `Cross-OS` run `52874723687`.
+- **Default-off `extra-langs` `--symbol` support (PR `#71`, `b371285`, Path 2 M2 item 2):**
+  - Added default-off Cargo feature `extra-langs` (`src/symbol_extra.rs`, `tree-sitter 0.26.13`, `tree-sitter-python 0.25.0`, `tree-sitter-javascript 0.25.0`, `tree-sitter-typescript 0.23.2`, preserving MSRV `1.89`) for `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, and `.cjs`.
+  - Enforces a cooperative `50 ms` deadline (`progress_callback`, `64 KiB` chunk reads, and post-parse elapsed check), iterative `TreeCursor` caps (`MAX_NESTING_DEPTH = 128`, `MAX_SCAN_STEPS = 4_000_000`, `MAX_SYMBOL_NAME_LEN = 128`), full-tree `ERROR`/`MISSING` validation, raw-slice `interpolation`/`format_specifier` normalization, and LF fast paths in `src/section.rs` and `src/symbol.rs`.
+  - All 6 release targets verified with `--features extra-langs` via `workflow_dispatch` (`52876488678`); default release archives remain zero-C unless explicitly promoted.
 - **Live dogfooding status:** Installed and initialized across 6 repositories locally. Separate from the Spike 1 report (`16/18` verified on `passdown 0.1.3`, `15/16` graded high-value, human triage timing unmeasured), local maintainer triage on `v0.2.0` approved `13/16` Spike 1 drafts across `passdown`, `gantry`, and `baro`.
 
-## Near-term polish and dogfooding
+## Active and upcoming work
 
-- **1-week `v0.2.0` dogfooding and Benchmark v2 refresh:** Capture real hook hit quality, false-positive friction, and triage speed over a week of daily use, then rerun [BENCHMARK_V2.md](BENCHMARK_V2.md) on `v0.2.0+` with expanded blind-prompt tasks and negative controls.
-- **Direct Windows test run ([#63](https://github.com/mattpjohnston/passdown/issues/63)):** Run `integrations/dreamer/test_passdown_dream.py` directly on a real Windows host (confirm symlink refusal, `shell=False`, path quoting, and output caps outside Linux/macOS).
-- **Windows Authenticode signing ([#13](https://github.com/mattpjohnston/passdown/issues/13)):** Enable SignPath signing for Windows release binaries (`v0.2.0` Windows artifacts are currently unsigned).
-- **Three live dogfooding UX paper-cuts (scheduled alongside the benchmark refresh):**
-  1. `passdown list` for a concise inventory of active, stale, and wrong notes without running a search query.
-  2. `passdown draft dismiss --reason <text>` (secret/PII scanned) so dismissal reasons feed dreamer prompt tuning.
-  3. `anchor.line_range` drift validation so stale or out-of-bounds line ranges fail clearly before draft approval.
+- **Live multi-machine dogfooding and Benchmark v2.1 refresh:** Run daily multi-machine dogfooding with `integrations/sync/passdown_sync.py` to capture real hook hit quality, false-positive friction, and triage speed, and refresh [BENCHMARK_V2.md](BENCHMARK_V2.md) with expanded blind-prompt, negative-control, and `--symbol` tasks alongside an isolated Codex `HOME`.
+- **`v0.3.0` release prep:** Decide explicitly whether `v0.3.0` default release archives stay zero-C (keeping `extra-langs` opt-in) or promote `--features extra-langs`, and confirm the Intel macOS (`x86_64-apple-darwin`) `self-test` handling before any promotion.
+- **Optional `passdown audit-md` ([#36](https://github.com/mattpjohnston/passdown/issues/36)):** Read-only hygiene audit for static Markdown instruction files (`AGENTS.md`, `CLAUDE.md`, `MEMORY.md`) flagging oversized files, missing Xu and Wu conflict rule, and candidates better moved to Passdown notes.
+- **Human-gated Windows Authenticode signing ([#13](https://github.com/mattpjohnston/passdown/issues/13)):** Enable SignPath Foundation signing for Windows release binaries (current Windows artifacts remain unsigned).
+- **Parked Path 3 (`passdown-cloud`, [#56](https://github.com/mattpjohnston/passdown/issues/56)):** Separate repository outside `mattpjohnston/passdown`, gated on `>= 2` switching triggers below.
+
+### Completed near-term items (archived)
+
+- Direct Windows test run (`#63`): **Shipped** in PR `#69` (`c1e55aa`).
+- Three live dogfooding UX paper-cuts (`passdown list`, `passdown draft dismiss --reason`, `anchor.line_range` drift validation): **Shipped** in PR `#70` (`3d40ede`).
 
 ## Path 2 Milestone 2 ([#67](https://github.com/mattpjohnston/passdown/issues/67))
 
 **Goal:** Deliver cross-machine private sync, safe multi-language `--symbol` support, and audited Markdown hygiene while keeping `src/` 100% offline and zero-subprocess.
 
-1. **Zero-infra private Git sync (`passdown-sync` / `integrations/sync/`) and `passdown scan --json`:**
-   - Dedicated private Git repository layout outside `PASSDOWN_DATA_DIR` (`manifest.toml`, `projects/<project_id>/{notes,guards,drafts,meta.toml}`) excluding machine-local state and `.passdown.lock`.
-   - Offline `passdown scan --json` command exposing `src/secrets.rs` so external wrappers reuse the single Rust scanner instead of duplicating regexes.
-   - `Withdrawn (2) > Wrong (1) > Active (0)` conflict precedence, `.conflicts/` quarantine outside `notes/`, remote-normalized `project_id` enforcement, pre-push secret/PII gate, last-5 local backup snapshots, offline clean exit, and optional `age`/`git-crypt` encryption at rest.
-2. **`v0.3.0` `extra-langs` `tree-sitter` `--symbol` support (`.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, `.cjs`):**
-   - **PR 1 (default-off feature):** Gate `tree-sitter` behind `extra-langs` (default builds stay zero-C, 5 runtime deps, `4.12 MiB` baseline). Test `tree-sitter 0.26.13` first for ABI compatibility with `py 0.25.0`, `js 0.25.0`, and `ts 0.23.2` to preserve MSRV `1.89` (else bump to `1.90` with `0.27.3`). Enforce `50 ms` `progress_callback` deadline, `MAX_NESTING_DEPTH = 128` cursor walk, Python `interpolation`/`format_specifier` raw-slice preservation, ASI newline and JSX spacing rules, `cargo deny --all-features check`, `cargo test --locked --workspace --all-features`, and all 34 semantic + 27 DoS/nesting regression tests (including the 256 KB `=/[` cancellation check).
-   - **6-target verification gate:** Run `.github/workflows/release.yml` across all 6 targets with `--features extra-langs` (paying special attention to `x86_64-apple-darwin` cross-build on `macos-latest` and `aarch64-pc-windows-msvc` compiling `tree-sitter-typescript`). Because `.github/workflows/release.yml` currently sets `run_self_test: false` for cross-compiled `x86_64-apple-darwin`, define an explicit Intel macOS execution plan to verify `self-test` on that target before enabling `extra-langs` by default.
-   - **PR 2 (default decision and docs):** Ship `--features extra-langs` in default release archives (`~7.96 MiB` stripped) only after all 6 targets pass build and `self-test`; otherwise keep it opt-in or keep `.py`/`.js`/`.ts`/`.jsx`/`.tsx`/`.mjs`/`.cjs` on `SymbolError::UnsupportedLanguage` if zero-C release policy wins.
-   - **Re-plan triggers:** ABI mismatch forcing MSRV bump, C cross-compile failure on any release target, or adversarial grammar input evading the `50 ms` `progress_callback`.
-3. **Gated `passdown audit-md` ([#36](https://github.com/mattpjohnston/passdown/issues/36)):**
+1. **Zero-infra private Git sync (`integrations/sync/passdown_sync.py`) and `passdown scan --json` — Shipped (PRs `#70`, `#72`):**
+   - Shipped offline `passdown scan --json` exposing `src/secrets.rs` (PR `#70`, `3d40ede`) so external wrappers share the single Rust scanner instead of duplicating regexes.
+   - Shipped `integrations/sync/passdown_sync.py` (PR `#72`, `04dd28c`) with dedicated private Git vault layout outside `PASSDOWN_DATA_DIR`, `Withdrawn (2) > Wrong (1) > Active (0)` conflict precedence, `.conflicts/` quarantine outside `notes/`, remote-normalized `project_id` enforcement, pre-push secret/PII scan over full outgoing commit history, last-5 local backup snapshots, and clean offline exit. Optional `age`/`git-crypt` encryption at rest remains user-configured outside the script.
+2. **`v0.3.0` `extra-langs` `tree-sitter` `--symbol` support (`.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, `.cjs`) — Default-off PR shipped (PR `#71`); default-archive decision open:**
+   - **PR 1 (default-off feature) — Shipped (PR `#71`, `b371285`):** Gated `tree-sitter 0.26.13` (`py 0.25.0`, `js 0.25.0`, `ts 0.23.2`, preserving MSRV `1.89`) behind `extra-langs` (default builds stay zero-C with 5 runtime deps). Enforces cooperative `50 ms` deadline, `MAX_NESTING_DEPTH = 128` iterative `TreeCursor` walk, Python `interpolation`/`format_specifier` raw-slice preservation, ASI newline and JSX spacing rules, LF fast paths in `src/section.rs` and `src/symbol.rs`, `cargo deny --all-features check`, `cargo test --locked --workspace --all-features`, and all 34 semantic + 27 DoS/nesting regression tests (including the 256 KB `=/[` cancellation check).
+   - **6-target verification gate — Verified (`workflow_dispatch` run `52876488678`):** All 6 targets passed `--features extra-langs` builds via `.github/workflows/release.yml` (using `--target-dir target/extra-langs` so zero-C tag binaries stay untouched). Because `.github/workflows/release.yml` currently sets `run_self_test: false` for cross-compiled `x86_64-apple-darwin`, an explicit Intel macOS `self-test` execution plan is still required before promoting `extra-langs` as the default release archive.
+   - **PR 2 (default decision and docs) — Open:** Ship `--features extra-langs` in default release archives only if explicitly promoted after Intel macOS `self-test` resolution; otherwise keep `extra-langs` opt-in so default release binaries remain zero-C.
+   - **Re-plan triggers (still apply to default promotion):** ABI mismatch forcing MSRV bump, C cross-compile failure on any release target, or adversarial grammar input evading the cooperative `50 ms` deadline.
+3. **Gated `passdown audit-md` ([#36](https://github.com/mattpjohnston/passdown/issues/36)) — Open (optional):**
    - Read-only hygiene audit for static Markdown instruction files (`AGENTS.md`, `CLAUDE.md`, `MEMORY.md`) flagging oversized files, missing Xu and Wu conflict rule, and candidates better moved to Passdown notes. Tracked alongside remaining Spike 1 to 3 follow-ups in [#36](https://github.com/mattpjohnston/passdown/issues/36).
 
 ## Path 3: Optional hosted team control plane ([#56](https://github.com/mattpjohnston/passdown/issues/56), separate `passdown-cloud` repo)

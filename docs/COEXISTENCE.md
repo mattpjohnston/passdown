@@ -38,6 +38,6 @@ Passdown rejects these additions to preserve its small, offline, auditable desig
 4. No issue tracker, task graph, or sprint state (use dedicated task tools instead).
 5. No always-loaded codebase overviews or full `AGENTS.md` replacement (`agents-index` stays capped at 10 team-shared `how` notes).
 6. No silent writes into git-tracked files. Writes need `share --confirm <digest>`, `handover --confirm <digest>`, or an explicit `agents-index --write`.
-7. No multi-tenant API server, web dashboard daemon, or hosted sync service in this repository. Any optional hosted team control plane (Path 3) lives in a separate service repository (`passdown-cloud`), keeps Git-committed `.passdown/notes/*.md` canonical with zero lock-in, and never adds network, account, or daemon dependencies to `src/` or the core CLI binary (while opt-in external helpers in `integrations/` and planned `passdown-sync` stay strictly outside `src/`).
+7. No multi-tenant API server, web dashboard daemon, or hosted sync service in this repository. Any optional hosted team control plane (Path 3) lives in a separate service repository (`passdown-cloud`), keeps Git-committed `.passdown/notes/*.md` canonical with zero lock-in, and never adds network, account, or daemon dependencies to `src/` or the core CLI binary (while opt-in external helpers in `integrations/` and `integrations/sync/passdown_sync.py` stay strictly outside `src/`).
 
 See [VISION.md](VISION.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [ROADMAP.md](ROADMAP.md) for product strategy, system boundaries, and milestone gates.

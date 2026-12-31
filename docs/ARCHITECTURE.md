@@ -7,9 +7,9 @@ flowchart TD
     subgraph Core["Inner Deterministic Core (src/, offline, zero subprocess)"]
         H["Tier-1 Hooks and Tier-2B BM25+ (src/hooks.rs, src/recall.rs)"]
         V["Truth Verifier and Symbol Anchors (src/truth_check.rs, src/symbol.rs)"]
-        S["Secret and PII Gate plus untrusted-note framing"]
+        S["Secret and PII Gate, scan --json, untrusted-note"]
         D["Private Draft Queue and Inbox (src/draft.rs, src/cli/inbox.rs)"]
-        L["Layered Store (Withdrawn > Wrong > Active)"]
+        L["Layered Store and list (Withdrawn > Wrong > Active)"]
         H --> V
         V --> S
         D -->|"approve_draft (hash check on new/refresh)"| L
@@ -19,7 +19,7 @@ flowchart TD
     subgraph Outer["Opt-in Outer Workflow Plane (integrations/, outside src/)"]
         DR["passdown_dream.py (BYO claude or codex CLI)"]
         GA["passdown-dream-pr.yml (non-blocking PR Action)"]
-        SY["Planned M2 passdown-sync (private Git vault)"]
+        SY["passdown_sync.py (private Git vault)"]
         DR -->|"passdown draft add --json -"| D
         GA --> DR
         SY <-->|"pre-push passdown scan --json"| L
@@ -44,7 +44,7 @@ flowchart TD
 ### Build and runtime invariants
 
 - Compiled with `#![forbid(unsafe_code)]` and strict Clippy denies (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`).
-- Exactly 5 runtime dependencies in `Cargo.toml`: `serde`, `serde_json`, `sha2`, `thiserror`, and `toml`.
+- Exactly 5 runtime dependencies in default builds (`Cargo.toml` lists 5 required plus 4 optional `tree-sitter` crates behind `extra-langs`): `serde`, `serde_json`, `sha2`, `thiserror`, and `toml`.
 - Zero `std::net` and zero `std::process::Command` in `src/`, enforced by static scan, AST Clippy rules, and an isolated network-namespace `passdown self-test` run (see [DATA-SECURITY.md](DATA-SECURITY.md)).
 - Compatible with legacy `v0.1.x` notes on read. Shared notes containing `[sources.symbol]` require `v0.2.0+` because `v0.1.3` uses `#[serde(deny_unknown_fields)]`.
 
@@ -65,7 +65,7 @@ flowchart TD
 
 ### Lexer-aware `--symbol` anchoring (`src/symbol.rs`, `src/truth_check.rs`)
 
-Shipped for `.rs` and `.go` in `v0.2.0` and hardened in PR `#66` (`0d194c0`). Optional default-off Cargo feature `--features extra-langs` (`src/symbol_extra.rs`) adds `tree-sitter`-backed `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, and `.cjs` support with full-tree `ERROR`/`MISSING`/depth validation and a cooperative `50 ms` deadline (`progress_callback`, `64 KiB` chunk checks, and post-parse elapsed check). Markdown files (`.md`/`.markdown`) use `--section`; unsupported extensions fail closed with `SymbolError::UnsupportedLanguage` and stay on `--quote` or `--lines`.
+Shipped for `.rs` and `.go` in `v0.2.0` and hardened in PR `#66` (`0d194c0`). Default-off Cargo feature `--features extra-langs` (`src/symbol_extra.rs`, shipped in PR `#71`, `b371285`) adds `tree-sitter 0.26.13`-backed `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.mjs`, and `.cjs` support (preserving MSRV `1.89`) with full-tree `ERROR`/`MISSING`/depth validation, LF fast paths in `src/section.rs`/`src/symbol.rs`, and a cooperative `50 ms` deadline (`progress_callback`, `64 KiB` chunk checks, and post-parse elapsed check). Markdown files (`.md`/`.markdown`) use `--section`; unsupported extensions fail closed with `SymbolError::UnsupportedLanguage` and stay on `--quote` or `--lines`.
 
 - **Rust handling:** Skips `macro_rules!` bodies including Unicode macro names, raw identifiers, and `Pattern_White_Space` separators so malformed inputs like `macro_rules! fn after() {}` cannot swallow following `fn` items. Attaches outer doc comments (`///`, `/** */`) to the following declaration while preserving inner doc comments (`//!`, `/*! */`) inside symbol bodies.
 - **Go handling (PR `#66`):**
@@ -87,12 +87,12 @@ A dedicated parser spike evaluated pure-Rust recursive-descent parsers against `
 | `rustpython-parser 0.4.0` | **Rejected** | Unmaintained since Aug 2024; fails both PEP 701 test cases (`rf"\{d["#a"]}"` and `{x # comment\n + 1}`); fails `deny.toml` (`LGPL-3.0-only` defaults; `CC0-1.0` and `Unicode-DFS-2016` with `num-bigint`). |
 | `tree-sitter` (`0.27.3` tested; `py 0.25.0`, `js 0.25.0`, `ts 0.23.2`) | **Recommended (opt-in feature `extra-langs`)** | Iterative C GLR parser with `0` crashes across all 27 DoS/nesting fixtures; `50 ms` `ParseOptions::progress_callback` deadline cancelled adversarial 256 KB `=/[` input in `65.34 ms` (vs 15 s timeout). Initial naive leaf walk scored `30/34` semantic cases (including 2 false-valid Python misses on `format_specifier` and debug `=` whitespace, fixed by the normalizer rules below). `cargo deny` clean (`0` warnings, `0` duplicates). Projected `~+3.84 MiB` stripped binary delta (`~7.96 MiB` vs `4.12 MiB` baseline on `f7815ce`). Zero `socket(`, `connect(`, `popen(`, `system(`, `execve(`, or `fork(` calls found in the ~24.8 MB of C source trees. |
 
-Required implementation rules for `extra-langs` (if enabled in `v0.3.0`):
+Shipped implementation rules for `extra-langs` (PR `#71`, `b371285`):
 
-- Keep `extra-langs` default-off initially so minimal Cargo consumers remain zero-C. Test `tree-sitter 0.26.13` (`rust-version = "1.77"`) first for ABI compatibility to preserve MSRV `1.89`; fall back to `0.27.3` (`rust-version = "1.90"`) only if incompatible.
-- Enforce `50 ms` `progress_callback` cancellation, `MAX_NESTING_DEPTH = 128` via iterative `TreeCursor` depth check, `MAX_SCAN_STEPS = 4_000_000`, and `MAX_SYMBOL_NAME_LEN = 128`.
-- Preserve raw source slices inside Python `interpolation` and `format_specifier` nodes (skipping `comment` subtrees only) so `%d  %m`, `#010x`, and `{d  =}` edits alter hashes; decrement paren depth after newline checks; preserve ASI newlines and JSX text verbatim without inserting spaces around `{`/`}` in JSX expressions.
-- Update CI to run `cargo deny --all-features check`. If release policy instead forbids any C code in shipped binaries, keep `.py`/`.js`/`.ts`/`.jsx`/`.tsx`/`.mjs`/`.cjs` failing closed with `SymbolError::UnsupportedLanguage`.
+- Kept default-off so minimal Cargo consumers and default release archives remain zero-C (5 runtime deps). Ships on `tree-sitter 0.26.13` (`tree-sitter-python 0.25.0`, `tree-sitter-javascript 0.25.0`, `tree-sitter-typescript 0.23.2`), preserving MSRV `1.89` without falling back to `0.27.3` (`1.90`).
+- Enforces a cooperative `50 ms` deadline (`progress_callback`, `64 KiB` chunk reads, post-parse elapsed check), `MAX_NESTING_DEPTH = 128` via iterative `TreeCursor` depth check, `MAX_SCAN_STEPS = 4_000_000`, `MAX_SYMBOL_NAME_LEN = 128`, and LF fast paths in `src/section.rs` and `src/symbol.rs`.
+- Preserves raw source slices inside Python `interpolation` and `format_specifier` nodes (skipping `comment` subtrees only) so `%d  %m`, `#010x`, and `{d  =}` edits alter hashes; preserves ASI newlines (including `U+2028`/`U+2029`) and JSX text verbatim without inserting spaces around `{`/`}` in JSX expressions.
+- Verified with `cargo deny --all-features check`, `cargo test --locked --workspace --all-features`, and all 6 release targets via `workflow_dispatch` (`52876488678`) using `--target-dir target/extra-langs`. Default release archives stay zero-C unless explicitly promoted (which also requires resolving Intel macOS `x86_64-apple-darwin` `self-test`).
 
 ### Tier-2B blind-prompt recall (`src/recall.rs`)
 
@@ -118,24 +118,28 @@ PR `#66` (`0d194c0`) adds `symbol_truncation_notice` with `SnippetTruncation` fl
 - [passdown-dream-pr.yml](../integrations/github-actions/passdown-dream-pr.yml) runs non-blocking from the trusted base-branch checkout, uploads proposal markdown and envelopes as a workflow artifact, and never mutates branches automatically.
 - **Empirical grounding (Spike 1 report, measured on `passdown 0.1.3`):** Across `passdown`, `gantry`, and `baro`, `16/18` (`88.9%`) proposals verified (`15/16` graded high-value, `0` hallucinated quotes, `0` secret/PII leaks; human triage seconds per card were not measured in Spike 1) at `$0.4723` total notional Sonnet cost (`$0.1441` to `$0.1838`/repo). The 2 rejections were both `trigger_phrase` emitted on `dont` labels (fixed in the shipped adapter). **Separate local maintainer dogfooding on `v0.2.0`:** `13/16` Spike 1 drafts were approved across those 3 repositories (with 6 repositories initialized locally).
 
-### Path 2 M2 private Git sync (`passdown-sync`, planned)
+### Private Git sync (`integrations/sync/passdown_sync.py`, shipped)
 
-Zero-infra multi-machine sync lives outside `src/` (for example `integrations/sync/passdown_sync.py` or a companion `passdown-sync` binary) and targets one dedicated **private Git repository** checked out outside `PASSDOWN_DATA_DIR` (never `.passdown/notes/` or an orphan branch in a work repo):
+Shipped in PR `#72` (`04dd28c`) alongside offline `passdown scan --json` (PR `#70`, `3d40ede`). Zero-infra multi-machine sync lives strictly outside `src/` (stdlib Python 3.11+ only) and targets one dedicated **private Git repository** checked out outside `PASSDOWN_DATA_DIR`, any `.passdown/` directory, and any other repository's `.git` directory (see [integrations/sync/README.md](../integrations/sync/README.md)):
 
 ```text
 <sync-repo>/
-  manifest.toml                    # schema_version = 1, allowed project_ids
+  manifest.toml                    # schema_version = 1, optional allowed_project_ids
   projects/<project_id>/           # remote-normalized 16-hex project_id only
-    notes/<note_id>.md             # private notes + Wrong/Withdrawn overrides
-    guards/<guard_id>.toml         # private guards
-    drafts/<draft_id>.json         # optional opt-in ProposalEnvelope v1 queue (off by default)
-    meta.toml                      # portable subset only (remote_url, label, dismissed_review_ids)
+    meta.toml                      # project_id, normalized remote_url, label, dismissed_review_ids
+    notes/<note_id>.md
+    guards/<guard_id>.toml
+    drafts/<draft_id>.json         # opt-in only via --include-drafts
+  .conflicts/<project_id>/           # untracked/excluded; never committed
+    notes/<id>.remote.md
+    guards/<id>.remote.toml
+    drafts/<id>.remote.json
 ```
 
-- **Excluded machine-local files:** verbatim `project.toml` (may hold local `external_notes_dir` paths), `.passdown.lock`, `events.jsonl`, `events.jsonl.corrupt`, `deliveries.json`, `external_receipts.json`, `hooks_seen.json`, `guard_stats.json`, and `hub.html`.
-- **Conflict resolution:** notes mirror `Withdrawn (2) > Wrong (1) > Active (0)`. Diverging `Active` notes are never resolved by mtime and never written as `*.conflict.md` inside `notes/` (which would flag corruption in `src/store.rs`); remote copies are quarantined under `<sync-repo>/.conflicts/<project_id>/<id>.remote.md` for explicit resolution. Drafts prefer terminal (`Approved`/`Dismissed`) over `Pending` and quarantine conflicting terminals. Guards prefer stricter mode (`block` > `warn`) or quarantine. Legacy path-based `project_id` stores are refused until migrated.
-- **Pre-push gate and recovery:** stages outbound files through a planned offline `passdown scan --json` command (exposing `src/secrets.rs` without duplicating regexes). Hard-blocks secrets; blocks personal details unless `--allow-personal` is passed (never on `drafts/`). Fetches before pushing, exits cleanly when offline, refuses plaintext `http://`/`git://` remotes, snapshots overwritten local files (last 5) before atomic replace, and supports optional `age` or `git-crypt` encryption at rest.
-- **Hard ceilings of Git sync:** designed for solo multi-machine (`desktop <-> laptop`) and tiny trusted teams (2 to 5 devs) (hypothesis; Spike 4 was a read-only architecture study, not an implemented sync test). Expected hard ceilings are Slack/Linear/Jira/PR-thread webhook ingestion, interactive Team Web Inbox, cross-repo org search, RBAC/SSO/SCIM, immutable compliance audit logs, and seat billing.
+- **Excluded machine-local files:** verbatim `project.toml` (`external_notes_dir` is stripped into portable `meta.toml`), `state/.passdown.lock`, `events.jsonl*`, `deliveries.json`, `external_receipts.json`, `hooks_seen.json`, `guard_stats.json`, and `hub.html`.
+- **Conflict resolution (never by mtime):** notes mirror `withdrawn (2) > wrong (1) > active (0)`, using local machine-only `<data_dir>/sync-state/<vault_scope>/<project_id>.json` last-agreed SHA-256 hashes (scoped to vault URL and branch) so single-writer `active` edits fast-forward cleanly while concurrent or baseless diverging edits leave local untouched and quarantine the remote copy under `.conflicts/` (exit `3`, never writing `*.conflict.md` into `notes/`). Drafts (`--include-drafts`) prefer terminal (`approved`/`dismissed`) over `pending` and quarantine conflicts (exit `3`). Guards prefer stricter `mode` (`block` > `warn`) only when `mode` is the sole difference between parsed TOML dicts; otherwise quarantined (exit `3`). `dismissed_review_ids` uses a sorted deduplicated union (capped at `1024` entries and `65,536` serialized bytes), and `label` keeps an existing non-empty vault label. Legacy path-based or remote-less projects are refused.
+- **Pre-push gate and recovery:** calls offline `passdown scan --json --kind <note|draft|text> --file <path>` (exposing `src/secrets.rs` without duplicating regexes) on outbound and inbound payloads and over the full outgoing commit history. Secrets are hard-blocked with zero override; `--allow-personal` is never forwarded for `drafts/`. Checks all effective fetch and push URLs for `origin` (refusing `http://` and `git://`; local bare repos require `--allow-local-remote`). Snapshots overwritten local files under `<data_dir>/sync-backup/<utc-ts>-<seq>/` (retaining the last 5) and writes atomically (`0600` files / `0700` dirs on Unix) under `.passdown.lock`, applying incoming local writes only after `git push` succeeds (or when no push is needed). Exits `0` offline on unreachable fetch (`75` with `--require-online`), `75` with `push_status: "pending"` on unreachable post-commit push, and rolls back/retries once on genuine non-fast-forward `git push --porcelain` rejection. Optional `age` or `git-crypt` encryption at rest remains user-configured outside the script.
+- **Hard ceilings of Git sync:** designed for solo multi-machine (`desktop <-> laptop`) and tiny trusted teams (2 to 5 devs) (hypothesis; multi-machine production limits are not yet measured at scale). Expected hard ceilings are Slack/Linear/Jira/PR-thread webhook ingestion, interactive Team Web Inbox, cross-repo org search, RBAC/SSO/SCIM, immutable compliance audit logs, and seat billing.
 
 ## Optional hosted Path 3 control plane (`passdown-cloud`, separate repository)
 
@@ -171,7 +175,7 @@ A server that parses PR diffs, calls LLMs, indexes FTS5, or opens PRs processes 
 
 | Area | Status | Basis |
 | --- | --- | --- |
-| Core invariants, `ProposalEnvelope` v1 rules, `Withdrawn > Wrong > Active`, PR `#66` symbol/reverify changes, `src/recall.rs` constants | **Verified locally** | Direct source code and test suite at `0d194c0` |
+| Core invariants, `ProposalEnvelope` v1 rules, `Withdrawn > Wrong > Active`, PR `#66` symbol/reverify changes, PR `#69` Windows/cross-OS dreamer CI, PR `#70` `scan`/`list`/`dismiss --reason`/`line_range`, PR `#71` default-off `extra-langs` (`tree-sitter 0.26.13`, 6-target `workflow_dispatch` `52876488678`), PR `#72` `integrations/sync/passdown_sync.py`, `src/recall.rs` constants | **Verified locally / CI** | Direct source code, test suite at `b371285`, and `Cross-OS` / `release.yml` runs |
 | Spike 1 report (`16/18`, `15/16` high-value, `$0.4723`, triage timing unmeasured), Spike 2 (`162/162` FP cut, `25/25` TP, `7/7`+`2/2` heal), Spike 3 (`17/18` R@1, `0/3` FP, `6/6` all live arms, `256.98 MiB` rejected), parser spike (`rc=134` vs `tree-sitter` `30/34` initial / `0` crashes) | **Measured locally** | Isolated local experiments (`v0.1.3` for Spikes 1 to 3; `v0.2.0` `f7815ce` for parser spike) |
 | Local maintainer `v0.2.0` dogfooding (`13/16` Spike 1 drafts approved across 3 repos; 6 repos initialized) | **Reported dogfooding result** | Local maintainer triage separate from Spike 1 report |
 | Cloudflare D1/R2/Queues/Workers pricing and limits, GitHub App 1-hour tokens and HMAC, `OWASP ASI06` definitions | **Web-verified summaries (Dec 2026)** | Re-verify official docs before launch billing or SLAs |
