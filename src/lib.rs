@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod audit_md;
 pub mod draft;
 pub mod git_tree;
 pub mod guards;

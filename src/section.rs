@@ -315,7 +315,7 @@ fn strip_up_to_three_spaces(line: &str) -> Option<&str> {
     line.get(spaces..)
 }
 
-fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
+pub(crate) fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
     let rest = strip_up_to_three_spaces(line)?;
     let first = *rest.as_bytes().first()?;
     if first != b'`' && first != b'~' {
@@ -332,7 +332,7 @@ fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
     Some((first, count))
 }
 
-fn is_closing_fence(line: &str, fence_byte: u8, open_len: usize) -> bool {
+pub(crate) fn is_closing_fence(line: &str, fence_byte: u8, open_len: usize) -> bool {
     let Some(rest) = strip_up_to_three_spaces(line) else {
         return false;
     };
@@ -344,7 +344,7 @@ fn is_closing_fence(line: &str, fence_byte: u8, open_len: usize) -> bool {
         .is_some_and(|tail| tail.bytes().all(|b| b == b' ' || b == b'\t'))
 }
 
-fn parse_atx_heading(line: &str) -> Option<&str> {
+pub(crate) fn parse_atx_heading(line: &str) -> Option<&str> {
     let rest = strip_up_to_three_spaces(line)?;
     let hashes = rest.bytes().take_while(|b| *b == b'#').count();
     if hashes == 0 || hashes > 6 {

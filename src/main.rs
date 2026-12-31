@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use passdown::sanitize::sanitize_single_line_capped;
 use passdown::secrets::sanitize_or_redact_secret;
 
+use crate::cli::audit_md::run_audit_md;
 use crate::cli::draft::run_draft;
 use crate::cli::guard::run_guard;
 use crate::cli::hooks_cmd::{run_hook_os, run_inspect_hook, run_mcp, run_setup_hooks};
@@ -32,6 +33,7 @@ Usage:
   passdown list [--status active|wrong|withdrawn|all] [--label why|dont|how|map|handoff] [--verdict valid|unchecked_how|file_changed_since|pointers_only|stale|all] [--sharing private|team|restricted|all] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--format plain|json]
   passdown search [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--] \"<query>\"
   passdown scan [--json | --format json|plain] [--kind text|note|draft] [--allow-personal] [--field <name>] (--file <path> | --stdin | [--] <path|->)
+  passdown audit-md [--repo <dir>] [--format plain|json] [--] <path>
   passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>
   passdown withdraw [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>
   passdown review [--repo <dir>] [--data-dir <dir>] [--dismiss <id>] [--today <YYYY-MM-DD>] [--format plain|json]
@@ -146,6 +148,7 @@ fn run(args: &[String]) -> CliResult<()> {
         "list" => run_list(rest),
         "search" => run_search(rest),
         "scan" => run_scan(rest),
+        "audit-md" => run_audit_md(rest),
         "review" => run_review(rest),
         "reverify" => run_reverify(rest),
         "share" => run_share(rest),
@@ -187,6 +190,7 @@ pub(crate) fn print_subcommand_help(cmd: &str) -> CliResult<()> {
         "list" => "Usage: passdown list [--status active|wrong|withdrawn|all] [--label why|dont|how|map|handoff] [--verdict valid|unchecked_how|file_changed_since|pointers_only|stale|all] [--sharing private|team|restricted|all] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--format plain|json]\n  `--verdict stale` matches drifted, expired, failed-command, or non-offline pointers-only active notes (excluding unexpired `unchecked_how` and offline-only external notes).\n",
         "search" => "Usage: passdown search [--limit <N>] [--format framed|plain|json] [--blind-review] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>] [--] \"<query>\"\n",
         "scan" => return crate::cli::scan::print_scan_help(),
+        "audit-md" => return crate::cli::audit_md::print_audit_md_help(),
         "wrong" => "Usage: passdown wrong [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",
         "withdraw" => "Usage: passdown withdraw [--reason <text>] [--allow-personal] [--repo <dir>] [--data-dir <dir>] [--] <id>\n",
         "review" => "Usage: passdown review [--repo <dir>] [--data-dir <dir>] [--dismiss <id>] [--today <YYYY-MM-DD>] [--format plain|json]\n",
