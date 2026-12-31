@@ -1579,11 +1579,12 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         index_u = vault_u / ".git" / "index"
         self.assertTrue(index_u.exists())
         orig_git = passdown_sync._git
-        seen_update_ref: list[tuple[list[str], bool]] = []
+        seen_update_ref: list[tuple[list[str], object]] = []
 
         def fail_update_ref(args: Sequence[str], **kwargs: Any) -> tuple[int, bytes, str]:
             if args and args[0] == "update-ref":
-                seen_update_ref.append((list(args), bool(kwargs.get("check", True))))
+                assert kwargs.get("check") is True
+                seen_update_ref.append((list(args), kwargs.get("check")))
                 raise passdown_sync.SyncError("git update-ref failed")
             return orig_git(args, **kwargs)
 
@@ -1647,15 +1648,36 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         self.assertEqual(v_draft.read_bytes(), dirty_draft)
         subprocess.run(["git", "-C", str(self.vault_a), "checkout", "--", f"projects/{self.pid}/drafts/{draft_id}.json"], check=True)
 
-        # Dirty tracked note in excluded project MUST be refused.
+        # Seed and commit excluded-project note in vault first, then modify it before scoped sync.
         other_pid = project_id_for("https://github.com/Org/Other2.git")
-        v_other = self.vault_a / "projects" / other_pid / "notes" / "n-o.md"
+        v_other_root = self.vault_a / "projects" / other_pid
+        v_other = v_other_root / "notes" / "n-o.md"
         v_other.parent.mkdir(parents=True, exist_ok=True)
-        v_other.write_bytes(make_note("n-o"))
+        (v_other_root / "meta.toml").write_text(
+            passdown_sync.dump_simple_toml(
+                {"project_id": other_pid, "remote_url": "github.com/org/other2", "dismissed_review_ids": []}
+            ),
+            encoding="utf-8",
+        )
+        v_other.write_bytes(make_note("n-o", body="base-other"))
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "add", f"projects/{other_pid}/meta.toml", f"projects/{other_pid}/notes/n-o.md"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "seed-other"],
+            check=True, capture_output=True,
+        )
+        subprocess.run(["git", "-C", str(self.vault_a), "push", "origin", "HEAD:refs/heads/main"], check=True, capture_output=True)
+        dirty_other = make_note("n-o", body="dirty-other")
+        v_other.write_bytes(dirty_other)
         res_scope = self._sync(self.vault_a, self.data_a, "--project", self.pid)
         self.assertEqual(res_scope.returncode, 1)
         self.assertIn("outside selected project scope", res_scope.stderr)
-        __import__("shutil").rmtree(self.vault_a / "projects" / other_pid)
+        self.assertEqual(v_other.read_bytes(), dirty_other)
+        subprocess.run(["git", "-C", str(self.vault_a), "checkout", "--", f"projects/{other_pid}/notes/n-o.md"], check=True)
+        # Keep vault B in sync after seeding other project.
+        self.assertEqual(self._sync(self.vault_b, self.data_b, "--project", self.pid).returncode, 0)
 
         # 2. Partial incoming apply: n-1 applies, n-2 fails; remote reverts n-1 B -> A; next sync fast-forwards A.
         n1_a, n1_b = make_note("n-1", body="vA-1"), make_note("n-1", body="vB-1")
@@ -1680,8 +1702,8 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         self.assertEqual((proj_a / "notes" / "n-1.md").read_bytes(), n1_b)
         # Remote reverts n-1 back from B to A; next sync on A must fast-forward B -> A.
         (proj_b / "notes" / "n-1.md").write_bytes(n1_a)
-        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
-        res_ff = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(self._sync(self.vault_b, self.data_b, "--project", self.pid).returncode, 0)
+        res_ff = self._sync(self.vault_a, self.data_a, "--project", self.pid)
         self.assertEqual(res_ff.returncode, 0, msg=res_ff.stderr)
         self.assertEqual((proj_a / "notes" / "n-1.md").read_bytes(), n1_a)
 
@@ -1749,6 +1771,131 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
             passdown_sync._canonical_vault_scope_url(self.vault_a, "file://alice:pw@fileserver/srv/vault.git"),
             passdown_sync._canonical_vault_scope_url(self.vault_a, "file://fileserver/srv/vault.git"),
         )
+
+    def test_round5_history_scan_typechange_scope_pending_incoming_and_dryrun(self) -> None:
+        from unittest import mock
+
+        proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
+        proj_b = write_project(self.data_b, self.pid, remote_url="github.com/org/repo")
+        self._init_vault(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+        note_a = make_note("n-r5", body="base-A")
+        (proj_a / "notes" / "n-r5.md").write_bytes(note_a)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        # 1. Intermediate unpushed commit introducing a secret later removed in HEAD MUST block push.
+        secret_tok = "ghp_" + ("fedcba9876543210" * 2)
+        m_path = self.vault_a / "manifest.toml"
+        orig_m = m_path.read_text(encoding="utf-8")
+        m_path.write_text(f"# {secret_tok}\n" + orig_m, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.vault_a), "add", "manifest.toml"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "secret-in-mid"],
+            check=True, capture_output=True,
+        )
+        m_path.write_text(orig_m, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.vault_a), "add", "manifest.toml"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "clean-head"],
+            check=True, capture_output=True,
+        )
+        res_hist = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_hist.returncode, 1)
+        self.assertNotIn(secret_tok, res_hist.stderr)
+        subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+
+        # 2. Tracked regular file replaced with symlink (`T`, mode 120000) MUST block push.
+        if os.name != "nt":
+            v_note = self.vault_a / "projects" / self.pid / "notes" / "n-r5.md"
+            v_note.unlink()
+            v_note.symlink_to("/etc/hosts")
+            subprocess.run(["git", "-C", str(self.vault_a), "add", f"projects/{self.pid}/notes/n-r5.md"], check=True)
+            subprocess.run(
+                ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "typechange-symlink"],
+                check=True, capture_output=True,
+            )
+            res_tc = self._sync(self.vault_a, self.data_a)
+            self.assertEqual(res_tc.returncode, 1)
+            self.assertIn("symlink or non-regular", res_tc.stderr)
+            subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+
+        # 3. Pending unpushed commit touching excluded project or drafts/ (without --include-drafts) MUST block.
+        other_pid = project_id_for("https://github.com/Org/OtherR5.git")
+        v_other_meta = self.vault_a / "projects" / other_pid / "meta.toml"
+        v_other_meta.parent.mkdir(parents=True, exist_ok=True)
+        v_other_meta.write_text(
+            passdown_sync.dump_simple_toml(
+                {"project_id": other_pid, "remote_url": "github.com/org/otherr5", "dismissed_review_ids": []}
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.vault_a), "add", f"projects/{other_pid}/meta.toml"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "other-proj"],
+            check=True, capture_output=True,
+        )
+        res_out_proj = self._sync(self.vault_a, self.data_a, "--project", self.pid)
+        self.assertEqual(res_out_proj.returncode, 1)
+        self.assertIn("out-of-scope project", res_out_proj.stderr)
+        subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+
+        draft_id = "draft-555555555555"
+        v_draft = self.vault_a / "projects" / self.pid / "drafts" / f"{draft_id}.json"
+        v_draft.parent.mkdir(parents=True, exist_ok=True)
+        v_draft.write_bytes(make_draft(draft_id))
+        subprocess.run(["git", "-C", str(self.vault_a), "add", f"projects/{self.pid}/drafts/{draft_id}.json"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "pending-draft"],
+            check=True, capture_output=True,
+        )
+        res_out_draft = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_out_draft.returncode, 1)
+        self.assertIn("touches drafts", res_out_draft.stderr)
+        subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+
+        # 4. --dry-run includes already-committed pending manifest.toml changes (e.g. from init --project).
+        self.assertEqual(self._init_vault(self.vault_a, self.data_a, "--project", self.pid).returncode, 0)
+        res_dry = self._sync(self.vault_a, self.data_a, "--dry-run", "--format", "json")
+        self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
+        self.assertIn("push committed manifest.toml", json.loads(res_dry.stdout)["push"])
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
+
+        # 5. pending_incoming crash/write-failure safety: fail on post-apply sync-state save after A -> B,
+        #    revert remote B -> A, next sync MUST fast-forward local B -> A instead of pushing B over A.
+        note_b = make_note("n-r5", body="incoming-B")
+        (proj_b / "notes" / "n-r5.md").write_bytes(note_b)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        orig_save = passdown_sync._save_note_base_hashes
+
+        def fail_post_apply_save(
+            data_dir: Path,
+            scope_key: str,
+            branch: str,
+            project_id: str,
+            hashes: dict[str, str],
+            *,
+            pending_incoming: dict[str, str] | None = None,
+        ) -> None:
+            if (proj_a / "notes" / "n-r5.md").read_bytes() == note_b and not pending_incoming:
+                raise passdown_sync.SyncError("simulated post-apply sync-state failure")
+            orig_save(data_dir, scope_key, branch, project_id, hashes, pending_incoming=pending_incoming)
+
+        with mock.patch.object(passdown_sync, "_save_note_base_hashes", fail_post_apply_save):
+            rc_post = passdown_sync.main(
+                ["sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+                 "--passdown-bin", str(self.stub), "--allow-local-remote"]
+            )
+        self.assertEqual(rc_post, 1)
+        self.assertEqual((proj_a / "notes" / "n-r5.md").read_bytes(), note_b)
+
+        # Remote reverts B -> A; next sync on A MUST fast-forward local B -> A via pending_incoming.
+        (proj_b / "notes" / "n-r5.md").write_bytes(note_a)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+        res_recover = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_recover.returncode, 0, msg=res_recover.stderr)
+        self.assertEqual((proj_a / "notes" / "n-r5.md").read_bytes(), note_a)
 
     def test_init_project_on_existing_vault_allows_immediate_sync(self) -> None:
         write_project(self.data_a, self.pid, remote_url="github.com/org/repo")

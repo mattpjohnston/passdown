@@ -1781,10 +1781,11 @@ def _sync_state_path(data_dir: Path, scope_key: str, project_id: str) -> Path:
     return data_dir / "sync-state" / scope_key / f"{project_id}.json"
 
 
-def _load_note_base_hashes(data_dir: Path, scope_key: str, branch: str, project_id: str) -> dict[str, str]:
+def _load_sync_state(data_dir: Path, scope_key: str, branch: str, project_id: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Return `(notes, pending_incoming)` with strict fullmatch validation."""
     path = _sync_state_path(data_dir, scope_key, project_id)
     if not path.exists():
-        return {}
+        return {}, {}
     raw = read_bounded_utf8(path, MAX_SYNC_STATE_BYTES, f"sync-state ({project_id})")
     try:
         data = json.loads(raw)
@@ -1797,27 +1798,63 @@ def _load_note_base_hashes(data_dir: Path, scope_key: str, branch: str, project_
         raise SyncError(f"invalid sync-state schema_version for {project_id}")
     if data.get("vault_scope") != scope_key or data.get("branch") != branch:
         raise SyncError(f"sync-state scope mismatch for {project_id}")
-    notes = data.get("notes")
-    if not isinstance(notes, dict):
-        raise SyncError(f"invalid sync-state notes map for {project_id}")
-    out: dict[str, str] = {}
-    for k, v in notes.items():
-        if not isinstance(k, str) or not isinstance(v, str) or not _SHA256_HEX_RE.fullmatch(v):
-            raise SyncError(f"invalid sync-state entry for {project_id}")
-        _validate_id(k, _SAFE_NOTE_ID_RE, f"sync-state note id ({project_id})")
-        out[k] = v
-    return out
+
+    def _validate_hash_map(raw_map: Any, field_name: str) -> dict[str, str]:
+        if not isinstance(raw_map, dict):
+            raise SyncError(f"invalid sync-state {field_name} map for {project_id}")
+        out: dict[str, str] = {}
+        for k, v in raw_map.items():
+            if not isinstance(k, str) or not isinstance(v, str) or not _SHA256_HEX_RE.fullmatch(v):
+                raise SyncError(f"invalid sync-state entry for {project_id}")
+            _validate_id(k, _SAFE_NOTE_ID_RE, f"sync-state note id ({project_id})")
+            out[k] = v
+        return out
+
+    notes = _validate_hash_map(data.get("notes"), "notes")
+    pending_raw = data.get("pending_incoming")
+    pending = _validate_hash_map(pending_raw, "pending_incoming") if pending_raw is not None else {}
+    return notes, pending
 
 
-def _save_note_base_hashes(data_dir: Path, scope_key: str, branch: str, project_id: str, hashes: dict[str, str]) -> None:
-    payload = (
-        json.dumps(
-            {"schema_version": SCHEMA_VERSION, "vault_scope": scope_key, "branch": branch, "notes": dict(sorted(hashes.items()))},
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-        + "\n"
-    ).encode("utf-8")
+def _load_note_base_hashes(
+    data_dir: Path,
+    scope_key: str,
+    branch: str,
+    project_id: str,
+    local_notes_dir: Path | None = None,
+) -> dict[str, str]:
+    notes, pending = _load_sync_state(data_dir, scope_key, branch, project_id)
+    if local_notes_dir is not None and pending:
+        for note_id, pending_sha in pending.items():
+            candidate = local_notes_dir / f"{note_id}.md"
+            if candidate.exists():
+                try:
+                    raw = read_bounded_bytes(candidate, MAX_NOTE_BYTES, "local note")
+                except SyncError:
+                    continue
+                if _sha256_hex(raw) == pending_sha:
+                    notes[note_id] = pending_sha
+    return notes
+
+
+def _save_note_base_hashes(
+    data_dir: Path,
+    scope_key: str,
+    branch: str,
+    project_id: str,
+    hashes: dict[str, str],
+    *,
+    pending_incoming: dict[str, str] | None = None,
+) -> None:
+    doc: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "vault_scope": scope_key,
+        "branch": branch,
+        "notes": dict(sorted(hashes.items())),
+    }
+    if pending_incoming:
+        doc["pending_incoming"] = dict(sorted(pending_incoming.items()))
+    payload = (json.dumps(doc, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
     if len(payload) > MAX_SYNC_STATE_BYTES:
         raise SyncError(f"sync-state for {project_id} exceeds maximum size of {MAX_SYNC_STATE_BYTES} bytes")
     write_atomic_private(_sync_state_path(data_dir, scope_key, project_id), payload, f"sync-state ({project_id})")
@@ -2023,11 +2060,17 @@ def _outgoing_blob_spec(rel: str) -> tuple[str, int]:
     raise SyncError("refusing to push unexpected vault path")
 
 
-def _list_outgoing_blobs(vault: Path, remote_ref: str) -> list[tuple[str, str]]:
-    """Return `(mode, rel_path)` for all added/modified entries to be pushed to `origin`."""
-    out: list[tuple[str, str]] = []
-    if _ref_exists(vault, remote_ref):
-        _, raw_b, _ = _git(["diff-tree", "-r", "-z", "--no-renames", "--diff-filter=AMR", remote_ref, "HEAD"], vault=vault)
+def _list_outgoing_entries(vault: Path, remote_ref: str) -> list[tuple[str, str, str, str]]:
+    """Return `(status, new_mode, new_oid, rel_path)` across EVERY outgoing commit."""
+    rev_args = ["rev-list", "--reverse", f"{remote_ref}..HEAD"] if _ref_exists(vault, remote_ref) else ["rev-list", "--reverse", "HEAD"]
+    _, revs_b, _ = _git(rev_args, vault=vault)
+    commits = [line.strip() for line in revs_b.decode("ascii", errors="replace").splitlines() if line.strip()]
+    entries: list[tuple[str, str, str, str]] = []
+    for sha in commits:
+        _, raw_b, _ = _git(
+            ["diff-tree", "--root", "-r", "-m", "-z", "--no-renames", "--no-commit-id", "--raw", sha],
+            vault=vault,
+        )
         tokens = [t for t in raw_b.split(b"\x00") if t]
         if len(tokens) % 2 != 0:
             raise SyncError("unexpected git diff-tree output")
@@ -2035,22 +2078,21 @@ def _list_outgoing_blobs(vault: Path, remote_ref: str) -> list[tuple[str, str]]:
             meta = tokens[idx].decode("ascii", errors="replace")
             rel = tokens[idx + 1].decode("utf-8", errors="replace")
             parts = meta.split()
-            if len(parts) < 5:
+            if len(parts) < 5 or not parts[0].startswith(":"):
                 raise SyncError("unexpected git diff-tree metadata")
-            out.append((parts[1], rel))
-    else:
-        _, raw_b, _ = _git(["ls-tree", "-r", "-z", "HEAD"], vault=vault)
-        for rec in raw_b.split(b"\x00"):
-            if not rec:
-                continue
-            head_b, sep, path_b = rec.partition(b"\t")
-            if not sep:
-                raise SyncError("unexpected git ls-tree output")
-            parts = head_b.decode("ascii", errors="replace").split()
-            if len(parts) < 3 or parts[1] != "blob":
-                raise SyncError("refusing non-blob object in outgoing vault commit")
-            out.append((parts[0], path_b.decode("utf-8", errors="replace")))
-    return out
+            new_mode, new_oid, status = parts[1], parts[3], parts[4]
+            entries.append((status, new_mode, new_oid, rel))
+    return entries
+
+
+def _check_outgoing_scope(rel: str, *, eligible_ids: set[str], include_drafts: bool) -> None:
+    if rel == "manifest.toml":
+        return
+    parts = rel.split("/")
+    if len(parts) < 3 or parts[0] != "projects" or parts[1] not in eligible_ids:
+        raise SyncError("pending outgoing vault commit touches out-of-scope project; re-run with matching --project or reconcile vault")
+    if parts[2] == "drafts" and not include_drafts:
+        raise SyncError("pending outgoing vault commit touches drafts; re-run with --include-drafts or reconcile vault")
 
 
 def _scan_outgoing_commits_before_push(
@@ -2059,22 +2101,38 @@ def _scan_outgoing_commits_before_push(
     *,
     passdown_bin: str,
     allow_personal: bool,
-) -> None:
-    """Scan every outgoing blob in HEAD (including prior unpushed commits) before pushing."""
-    for mode, rel in _list_outgoing_blobs(vault, remote_ref):
-        if mode not in ("100644", "100755"):
-            raise SyncError("refusing symlink or non-regular file in outgoing vault commit")
+    eligible_ids: set[str],
+    include_drafts: bool,
+) -> list[str]:
+    """Scan every blob across every outgoing commit (deduped by oid/kind/policy) before pushing."""
+    scanned: set[tuple[str, str, bool]] = set()
+    summary_paths: list[str] = []
+    seen_summary: set[str] = set()
+    for status, new_mode, new_oid, rel in _list_outgoing_entries(vault, remote_ref):
         if not _STAGED_PATH_RE.fullmatch(rel) or rel.startswith(".conflicts/"):
             raise SyncError("refusing unexpected or disallowed path in outgoing vault commit")
+        _check_outgoing_scope(rel, eligible_ids=eligible_ids, include_drafts=include_drafts)
+        if rel not in seen_summary:
+            seen_summary.add(rel)
+            summary_paths.append(rel)
+        if status[:1] not in ("A", "M", "T", "R", "C"):
+            continue
+        if new_mode not in ("100644", "100755"):
+            raise SyncError("refusing symlink or non-regular file in outgoing vault commit")
         scan_kind, max_bytes = _outgoing_blob_spec(rel)
-        _, size_b, _ = _git(["cat-file", "-s", f"HEAD:{rel}"], vault=vault)
+        eff_allow_personal = allow_personal and (scan_kind != "draft")
+        dedup_key = (new_oid, scan_kind, eff_allow_personal)
+        if dedup_key in scanned:
+            continue
+        scanned.add(dedup_key)
+        _, size_b, _ = _git(["cat-file", "-s", new_oid], vault=vault)
         try:
             blob_size = int(size_b.decode("ascii").strip())
         except ValueError as exc:
             raise SyncError("invalid outgoing blob size metadata") from exc
         if blob_size > max_bytes:
             raise SyncError("outgoing vault object exceeds maximum size")
-        _, blob_bytes, _ = _git(["show", f"HEAD:{rel}"], vault=vault)
+        _, blob_bytes, _ = _git(["cat-file", "blob", new_oid], vault=vault)
         if len(blob_bytes) > max_bytes:
             raise SyncError("outgoing vault object exceeds maximum size")
         scan_payload_fail_closed(
@@ -2084,6 +2142,7 @@ def _scan_outgoing_commits_before_push(
             allow_personal=allow_personal,
             label=f"outgoing {scan_kind}",
         )
+    return summary_paths
 
 
 def _commit_and_push(
@@ -2094,6 +2153,8 @@ def _commit_and_push(
     *,
     passdown_bin: str,
     allow_personal: bool,
+    eligible_ids: set[str],
+    include_drafts: bool,
     allow_offline: bool,
 ) -> tuple[str, bool, str | None, str | None]:
     """Return `(push_status, committed_this_run, created_commit_sha, pre_commit_head)`."""
@@ -2117,9 +2178,14 @@ def _commit_and_push(
     if not needs_push:
         return "noop", committed, created_sha, pre_head
 
-    # Scan every outgoing blob in HEAD (including prior unpushed commits or init --project commits).
+    # Scan every blob across every outgoing commit (including prior unpushed/intermediate commits).
     _scan_outgoing_commits_before_push(
-        vault, remote_ref, passdown_bin=passdown_bin, allow_personal=allow_personal
+        vault,
+        remote_ref,
+        passdown_bin=passdown_bin,
+        allow_personal=allow_personal,
+        eligible_ids=eligible_ids,
+        include_drafts=include_drafts,
     )
 
     try:
@@ -2403,10 +2469,20 @@ def _run_sync_attempt(
         actions: list[FileAction] = []
         pushed_base_by_pid: dict[str, dict[str, str]] = {}
         final_base_by_pid: dict[str, dict[str, str]] = {}
+        pending_by_pid: dict[str, dict[str, str]] = {}
         for pid in eligible_ids:
             l_root = data_res / "projects" / pid
             v_root = vault_res / "projects" / pid
-            base_hashes = _load_note_base_hashes(data_res, scope_key, branch, pid)
+            base_hashes, raw_pending = _load_sync_state(data_res, scope_key, branch, pid)
+            for note_id, pending_sha in raw_pending.items():
+                candidate = l_root / "notes" / f"{note_id}.md"
+                if candidate.exists():
+                    try:
+                        if _sha256_hex(read_bounded_bytes(candidate, MAX_NOTE_BYTES, "local note")) == pending_sha:
+                            base_hashes[note_id] = pending_sha
+                    except SyncError:
+                        continue
+            pending_by_pid[pid] = dict(raw_pending)
             pushed_hashes: dict[str, str] = {}
             final_hashes: dict[str, str] = {}
             _plan_project_meta_sync(pid, l_root, v_root, local_cfgs[pid], vault_meta_pairs[pid], allowlisted_dirty, actions)
@@ -2450,7 +2526,27 @@ def _run_sync_attempt(
         conflict_actions = [a for a in actions if a.direction == "conflict"]
 
         if args.dry_run:
-            push_summaries = (["push manifest.toml"] if stage_manifest else []) + [a.summary for a in push_actions]
+            pending_commit_paths: list[str] = []
+            remote_ref = f"refs/remotes/origin/{branch}"
+            if _get_head_oid(vault_res) is not None:
+                needs_pending_scan = not _ref_exists(vault_res, remote_ref)
+                if not needs_pending_scan:
+                    _, ahead_b, _ = _git(["rev-list", "--count", f"{remote_ref}..HEAD"], vault=vault_res)
+                    needs_pending_scan = int(ahead_b.decode("utf-8").strip() or "0") > 0
+                if needs_pending_scan:
+                    pending_commit_paths = _scan_outgoing_commits_before_push(
+                        vault_res,
+                        remote_ref,
+                        passdown_bin=args.passdown_bin,
+                        allow_personal=args.allow_personal,
+                        eligible_ids=eligible_set,
+                        include_drafts=bool(args.include_drafts),
+                    )
+            push_summaries = (
+                [f"push committed {rel}" for rel in pending_commit_paths]
+                + (["push manifest.toml"] if stage_manifest else [])
+                + [a.summary for a in push_actions]
+            )
             exit_code = EXIT_CONFLICT if conflict_actions else 0
             payload = {
                 "status": "dry_run",
@@ -2461,9 +2557,8 @@ def _run_sync_attempt(
                 "exit_code": exit_code,
             }
             lines = [f"Dry run across {len(eligible_ids)} project(s): {len(push_summaries)} push, {len(apply_actions)} apply, {len(conflict_actions)} conflict(s)."]
-            if stage_manifest:
-                lines.append("  - push manifest.toml")
-            lines.extend(f"  - {a.summary}" for a in actions)
+            lines.extend(f"  - {item}" for item in push_summaries)
+            lines.extend(f"  - {a.summary}" for a in actions if a.direction != "push")
             return payload, lines, exit_code
 
         # Stage, commit, and PUSH to vault BEFORE mutating local <data_dir>.
@@ -2489,6 +2584,8 @@ def _run_sync_attempt(
             pre_vault_bytes,
             passdown_bin=args.passdown_bin,
             allow_personal=args.allow_personal,
+            eligible_ids=eligible_set,
+            include_drafts=bool(args.include_drafts),
             allow_offline=True,
         )
         if push_status == "pending":
@@ -2514,8 +2611,13 @@ def _run_sync_attempt(
 
         # Step 1: persist pushed base hashes immediately after push succeeds (before local apply).
         live_base_by_pid = {pid: dict(p_hashes) for pid, p_hashes in pushed_base_by_pid.items()}
+        live_pending_by_pid = {pid: dict(pend) for pid, pend in pending_by_pid.items()}
         for pid, p_hashes in live_base_by_pid.items():
-            _save_note_base_hashes(data_res, scope_key, branch, pid, p_hashes)
+            for nid in p_hashes:
+                live_pending_by_pid[pid].pop(nid, None)
+            _save_note_base_hashes(
+                data_res, scope_key, branch, pid, p_hashes, pending_incoming=live_pending_by_pid[pid]
+            )
 
         # Push succeeded (or noop): now acquire locks for vault-only restores and apply locally.
         for pid in sorted({a.project_id for a in apply_actions if a.project_id not in locked_pids}):
@@ -2530,11 +2632,33 @@ def _run_sync_attempt(
         backup_dir = _create_backup_snapshot(data_res, overwrite_local)
         for act in apply_actions:
             assert act.local_path is not None
-            write_atomic_private(act.local_path, act.content, f"local {act.kind}")
-            # Step 2: persist each incoming note's base hash immediately after its write succeeds.
             if act.kind == "note":
-                live_base_by_pid[act.project_id][act.item_id] = _sha256_hex(act.content)
-                _save_note_base_hashes(data_res, scope_key, branch, act.project_id, live_base_by_pid[act.project_id])
+                incoming_sha = _sha256_hex(act.content)
+                # Step 2a: intent-log pending_incoming BEFORE replacing local note file.
+                live_pending_by_pid[act.project_id][act.item_id] = incoming_sha
+                _save_note_base_hashes(
+                    data_res,
+                    scope_key,
+                    branch,
+                    act.project_id,
+                    live_base_by_pid[act.project_id],
+                    pending_incoming=live_pending_by_pid[act.project_id],
+                )
+                # Step 2b: atomically write local note file.
+                write_atomic_private(act.local_path, act.content, "local note")
+                # Step 2c: promote to agreed notes map and clear pending_incoming.
+                live_base_by_pid[act.project_id][act.item_id] = incoming_sha
+                live_pending_by_pid[act.project_id].pop(act.item_id, None)
+                _save_note_base_hashes(
+                    data_res,
+                    scope_key,
+                    branch,
+                    act.project_id,
+                    live_base_by_pid[act.project_id],
+                    pending_incoming=live_pending_by_pid[act.project_id],
+                )
+            else:
+                write_atomic_private(act.local_path, act.content, f"local {act.kind}")
 
         _ensure_conflicts_excluded(vault_res)
         for act in conflict_actions:
@@ -2542,7 +2666,7 @@ def _run_sync_attempt(
                 assert act.conflict_path is not None
                 write_atomic_private(vault_res / act.conflict_path, act.content, f"conflict {act.kind}")
 
-        # Finalize any remaining note hash entries (e.g. conflict baselines) after all writes succeed.
+        # Finalize any remaining note hash entries (e.g. conflict baselines) and clear pending_incoming.
         for pid, f_hashes in final_base_by_pid.items():
             _save_note_base_hashes(data_res, scope_key, branch, pid, f_hashes)
 
