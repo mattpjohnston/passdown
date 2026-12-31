@@ -3,8 +3,9 @@ use super::{
     next_checked_arg_inline, note_err, parse_audience, parse_date_arg, parse_format,
     parse_plain_json_format, project_err, read_text_file_bounded, reject_inline_value,
     require_project, require_project_redacted, resolve_data_root, resolve_repo_dir,
-    resolve_version_assignments, split_eq_pair, split_flag_inline, store_err, unknown_arg_err,
-    usage_err, write_stderr_warning, write_stdout, CliResult, Parsed, StatusFormat,
+    resolve_version_assignments, split_eq_pair, split_flag_inline, store_err, take_redacted_arg,
+    take_redacted_path_arg, unknown_arg_err, usage_err, write_stderr_warning, write_stdout,
+    CliResult, Parsed, StatusFormat,
 };
 use crate::print_subcommand_help;
 use passdown::draft::redact_if_sensitive;
@@ -662,13 +663,19 @@ impl ListVerdictFilter {
     fn matches(self, note: &Note, outcome: &CheckOutcome) -> bool {
         match self {
             Self::All => true,
-            Self::Valid => matches!(outcome.verdict, Verdict::Valid),
+            Self::Valid => is_valid_outcome(note, outcome),
             Self::UncheckedHow => matches!(outcome.verdict, Verdict::UncheckedHow { .. }),
             Self::FileChangedSince => matches!(outcome.verdict, Verdict::FileChangedSince { .. }),
             Self::PointersOnly => matches!(outcome.verdict, Verdict::PointersOnly { .. }),
             Self::Stale => is_stale_outcome(note, outcome),
         }
     }
+}
+
+fn is_valid_outcome(note: &Note, outcome: &CheckOutcome) -> bool {
+    note.header.status == Status::Active
+        && matches!(outcome.verdict, Verdict::Valid)
+        && !outcome.has_failed_command_claim()
 }
 
 fn is_stale_outcome(note: &Note, outcome: &CheckOutcome) -> bool {
@@ -799,8 +806,8 @@ pub(crate) fn run_list(args: &[String]) -> CliResult<()> {
         external_snapshots: &[],
     };
 
-    let counts_base = summarize_list_notes(&report.notes, &opts);
     let rows = build_list_rows(report.notes, &team_notes, parsed.sharing, &opts);
+    let counts_base = summarize_list_rows(&rows);
     let filtered: Vec<&CheckedListRow> = rows
         .iter()
         .filter(|row| {
@@ -854,10 +861,10 @@ pub(crate) fn run_list(args: &[String]) -> CliResult<()> {
     }
 }
 
-fn summarize_list_notes(notes: &[Note], opts: &CheckOptions<'_>) -> ListCounts {
+fn summarize_list_rows(rows: &[CheckedListRow]) -> ListCounts {
     let mut counts = ListCounts {
         shown: 0,
-        total: notes.len(),
+        total: rows.len(),
         active: 0,
         wrong: 0,
         withdrawn: 0,
@@ -865,19 +872,17 @@ fn summarize_list_notes(notes: &[Note], opts: &CheckOptions<'_>) -> ListCounts {
         unchecked: 0,
         stale: 0,
     };
-    for note in notes {
-        match note.header.status {
+    for row in rows {
+        match row.note.header.status {
             Status::Active => counts.active += 1,
             Status::Wrong => counts.wrong += 1,
             Status::Withdrawn => counts.withdrawn += 1,
         }
-        let outcome = check_note(note, opts);
-        if is_stale_outcome(note, &outcome) {
+        if is_stale_outcome(&row.note, &row.outcome) {
             counts.stale += 1;
-        } else if is_unchecked_outcome(note, &outcome) {
+        } else if is_unchecked_outcome(&row.note, &row.outcome) {
             counts.unchecked += 1;
-        } else if note.header.status == Status::Active && matches!(outcome.verdict, Verdict::Valid)
-        {
+        } else if is_valid_outcome(&row.note, &row.outcome) {
             counts.valid += 1;
         }
     }
@@ -1037,37 +1042,29 @@ fn parse_list_args(args: &[String]) -> CliResult<Parsed<ListArgs>> {
                 return Ok(Parsed::Help);
             }
             "--status" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--status", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--status", false)?;
                 parsed.status = parse_list_status(raw)?;
             }
             "--label" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--label", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--label", false)?;
                 parsed.label = Some(parse_list_label(raw)?);
             }
             "--verdict" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--verdict", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--verdict", false)?;
                 parsed.verdict = parse_list_verdict(raw)?;
             }
             "--sharing" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--sharing", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--sharing", false)?;
                 parsed.sharing = parse_list_sharing(raw)?;
             }
             "--repo" => {
-                parsed.repo = Some(PathBuf::from(next_checked_arg_inline(
-                    args, &mut i, inline, "--repo", false,
-                )?));
+                parsed.repo = Some(take_redacted_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(PathBuf::from(next_checked_arg_inline(
-                    args,
-                    &mut i,
-                    inline,
-                    "--data-dir",
-                    false,
-                )?));
+                parsed.data_dir = Some(take_redacted_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--today", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--today", false)?;
                 parsed.today = Some(raw.parse().map_err(|_| {
                     usage_err(format!(
                         "invalid date {:?}; expected YYYY-MM-DD",
@@ -1076,7 +1073,7 @@ fn parse_list_args(args: &[String]) -> CliResult<Parsed<ListArgs>> {
                 })?);
             }
             "--format" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--format", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--format", false)?;
                 parsed.format = parse_plain_json_format(raw, "list")?;
             }
             other => return Err(unknown_arg_err("list", other)),

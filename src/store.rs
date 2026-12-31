@@ -200,6 +200,46 @@ pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<(), StoreErro
     write_atomic_inner(path, content, true)
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
+const UNIX_NONBLOCK_NOFOLLOW: i32 = 0o4000 | 0o400_000;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_NONBLOCK_NOFOLLOW: i32 = 0o4000 | 0o100_000;
+#[cfg(target_os = "macos")]
+const UNIX_NONBLOCK_NOFOLLOW: i32 = 0x0004 | 0x0100;
+
+/// Open `path` read-only with `O_NONBLOCK | O_NOFOLLOW` on Linux and macOS so
+/// callers cannot block on a FIFO swap or follow a final-component symlink race.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if opening fails (including `ELOOP` on symlinks
+/// when `O_NOFOLLOW` is active).
+pub fn open_readonly_nofollow_nonblock(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_NONBLOCK_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
 fn ensure_not_symlink_dir(dir: &Path, label: &str) -> Result<(), StoreError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {

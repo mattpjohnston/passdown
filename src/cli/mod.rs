@@ -155,6 +155,42 @@ pub(crate) fn next_arg_inline<'a>(
     next_arg(args, index, flag)
 }
 
+pub(crate) fn take_redacted_arg<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+    allow_single_dash: bool,
+) -> CliResult<&'a str> {
+    if let Some(val) = inline {
+        return Ok(val);
+    }
+    *index += 1;
+    let val = args
+        .get(*index)
+        .map(String::as_str)
+        .ok_or_else(|| usage_err(format!("missing value for {flag}")))?;
+    if val.starts_with('-') && !(allow_single_dash && val == "-") {
+        return Err(usage_err(format!(
+            "missing value for {flag} (got flag-like value; use `{flag}=<value>` if intentional)"
+        )));
+    }
+    Ok(val)
+}
+
+pub(crate) fn take_redacted_path_arg(
+    args: &[String],
+    index: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> CliResult<PathBuf> {
+    let val = take_redacted_arg(args, index, inline, flag, false)?;
+    if val.trim().is_empty() {
+        return Err(usage_err(format!("{flag} must not be empty")));
+    }
+    Ok(PathBuf::from(val))
+}
+
 pub(crate) fn next_checked_arg_inline<'a>(
     args: &'a [String],
     index: &mut usize,

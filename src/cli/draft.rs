@@ -20,8 +20,8 @@ use serde_json::json;
 
 use super::{
     current_unix_secs, current_utc_date, io_err, log_event_best_effort, reject_inline_value,
-    require_project_redacted, split_flag_inline, usage_err, write_stdout, CliError, CliResult,
-    Parsed, StatusFormat,
+    require_project_redacted, split_flag_inline, take_redacted_arg, take_redacted_path_arg,
+    usage_err, write_stdout, CliError, CliResult, Parsed, StatusFormat,
 };
 use crate::print_subcommand_help;
 
@@ -112,42 +112,6 @@ pub(super) fn parse_draft_format(raw: &str, cmd_name: &str) -> CliResult<StatusF
             redact_if_sensitive("format", other, 120)
         ))),
     }
-}
-
-pub(super) fn take_draft_arg<'a>(
-    args: &'a [String],
-    index: &mut usize,
-    inline: Option<&'a str>,
-    flag: &str,
-    allow_single_dash: bool,
-) -> CliResult<&'a str> {
-    if let Some(val) = inline {
-        return Ok(val);
-    }
-    *index += 1;
-    let val = args
-        .get(*index)
-        .map(String::as_str)
-        .ok_or_else(|| usage_err(format!("missing value for {flag}")))?;
-    if val.starts_with('-') && !(allow_single_dash && val == "-") {
-        return Err(usage_err(format!(
-            "missing value for {flag} (got flag-like value; use `{flag}=<value>` if intentional)"
-        )));
-    }
-    Ok(val)
-}
-
-pub(super) fn take_draft_path_arg(
-    args: &[String],
-    index: &mut usize,
-    inline: Option<&str>,
-    flag: &str,
-) -> CliResult<PathBuf> {
-    let val = take_draft_arg(args, index, inline, flag, false)?;
-    if val.trim().is_empty() {
-        return Err(usage_err(format!("{flag} must not be empty")));
-    }
-    Ok(PathBuf::from(val))
 }
 
 pub(super) fn resolve_draft_project(
@@ -243,22 +207,22 @@ fn parse_draft_add_args(args: &[String]) -> CliResult<Parsed<DraftAddArgs>> {
             }
             "--json" => {
                 parsed.json_path =
-                    Some(take_draft_arg(args, &mut i, inline, "--json", true)?.to_owned());
+                    Some(take_redacted_arg(args, &mut i, inline, "--json", true)?.to_owned());
             }
             "--repo" => {
-                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
+                parsed.repo = Some(take_redacted_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
+                parsed.data_dir = Some(take_redacted_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" => {
-                parsed.today = Some(parse_draft_date(take_draft_arg(
+                parsed.today = Some(parse_draft_date(take_redacted_arg(
                     args, &mut i, inline, "--today", false,
                 )?)?);
             }
             "--format" => {
                 parsed.format = parse_draft_format(
-                    take_draft_arg(args, &mut i, inline, "--format", false)?,
+                    take_redacted_arg(args, &mut i, inline, "--format", false)?,
                     "draft add",
                 )?;
             }
@@ -402,18 +366,18 @@ fn parse_draft_list_args(args: &[String]) -> CliResult<Parsed<DraftListArgs>> {
                 return Ok(Parsed::Help);
             }
             "--status" => {
-                let raw = take_draft_arg(args, &mut i, inline, "--status", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--status", false)?;
                 parsed.status_filter = parse_status_filter(raw)?;
             }
             "--repo" => {
-                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
+                parsed.repo = Some(take_redacted_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
+                parsed.data_dir = Some(take_redacted_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--format" => {
                 parsed.format = parse_draft_format(
-                    take_draft_arg(args, &mut i, inline, "--format", false)?,
+                    take_redacted_arg(args, &mut i, inline, "--format", false)?,
                     "draft list",
                 )?;
             }
@@ -657,22 +621,22 @@ fn parse_draft_id_args(
                     return Err(usage_err("cannot pass --reason more than once"));
                 }
                 parsed.reason =
-                    Some(take_draft_arg(args, &mut i, inline, "--reason", false)?.to_owned());
+                    Some(take_redacted_arg(args, &mut i, inline, "--reason", false)?.to_owned());
             }
             "--repo" => {
-                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
+                parsed.repo = Some(take_redacted_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
+                parsed.data_dir = Some(take_redacted_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" if allow_today => {
-                parsed.today = Some(parse_draft_date(take_draft_arg(
+                parsed.today = Some(parse_draft_date(take_redacted_arg(
                     args, &mut i, inline, "--today", false,
                 )?)?);
             }
             "--format" => {
                 parsed.format = parse_draft_format(
-                    take_draft_arg(args, &mut i, inline, "--format", false)?,
+                    take_redacted_arg(args, &mut i, inline, "--format", false)?,
                     cmd_name,
                 )?;
             }

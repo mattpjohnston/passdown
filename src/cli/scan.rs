@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -8,15 +8,16 @@ use passdown::draft::{
     MAX_DRAFT_BYTES,
 };
 use passdown::hook_input::parse_hook_json;
-use passdown::note::{parse_note_with_unparsed, MAX_NOTE_BYTES};
+use passdown::note::{parse_note_with_unparsed, NoteError, MAX_NOTE_BYTES};
 use passdown::read_bounded;
 use passdown::secrets::{scan_note, scan_text, Finding, Severity};
+use passdown::store::open_readonly_nofollow_nonblock;
 use passdown::HookInputError;
 use serde_json::{json, Value};
 
 use super::{
-    next_checked_arg_inline, parse_plain_json_format, reject_inline_value, split_flag_inline,
-    usage_err, write_stdout_with_exit, CliResult, Parsed, StatusFormat,
+    parse_plain_json_format, reject_inline_value, split_flag_inline, take_redacted_arg,
+    take_redacted_path_arg, usage_err, CliResult, Parsed, StatusFormat,
 };
 
 const SCAN_USAGE: &str = "\
@@ -47,7 +48,20 @@ struct ScanArgs {
 }
 
 pub(crate) fn print_scan_help() -> CliResult<()> {
-    write_stdout_with_exit(SCAN_USAGE, ExitCode::from(2))
+    write_scan_stdout(SCAN_USAGE)
+}
+
+fn write_scan_stdout(text: &str) -> CliResult<()> {
+    let mut out = io::stdout().lock();
+    write_scan_stdout_to(&mut out, text)
+}
+
+fn write_scan_stdout_to(out: &mut impl io::Write, text: &str) -> CliResult<()> {
+    // Map every output error (including BrokenPipe) to exit 2 so exit 1 is reserved
+    // strictly for blocked scan findings.
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|err| (ExitCode::from(2), format!("failed to write stdout: {err}")))
 }
 
 pub(crate) fn run_scan(args: &[String]) -> CliResult<()> {
@@ -78,7 +92,6 @@ pub(crate) fn run_scan(args: &[String]) -> CliResult<()> {
     let clean = findings.is_empty();
     let blocked = has_secrets || (has_personal_details && !parsed.allow_personal);
 
-    // Reserve exit code `1` strictly for blocked findings; output errors exit `2`.
     match parsed.format {
         StatusFormat::Json => {
             let payload = json!({
@@ -92,18 +105,18 @@ pub(crate) fn run_scan(args: &[String]) -> CliResult<()> {
             });
             let encoded = serde_json::to_string(&payload)
                 .map_err(|err| usage_err(format!("json error: {err}")))?;
-            write_stdout_with_exit(&format!("{encoded}\n"), ExitCode::from(2))?;
+            write_scan_stdout(&format!("{encoded}\n"))?;
         }
         StatusFormat::Plain => {
             if clean {
-                write_stdout_with_exit("clean\n", ExitCode::from(2))?;
+                write_scan_stdout("clean\n")?;
             } else {
                 let mut out = String::new();
                 for finding in &findings {
                     out.push_str(&finding.to_string());
                     out.push('\n');
                 }
-                write_stdout_with_exit(&out, ExitCode::from(2))?;
+                write_scan_stdout(&out)?;
             }
         }
     }
@@ -149,11 +162,11 @@ fn parse_scan_args(args: &[String]) -> CliResult<Parsed<ScanArgs>> {
                 saw_json = true;
             }
             "--format" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--format", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--format", false)?;
                 format_flag = Some(parse_plain_json_format(raw, "scan")?);
             }
             "--kind" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--kind", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--kind", false)?;
                 kind = parse_scan_kind(raw)?;
             }
             "--allow-personal" => {
@@ -161,7 +174,7 @@ fn parse_scan_args(args: &[String]) -> CliResult<Parsed<ScanArgs>> {
                 allow_personal = true;
             }
             "--field" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--field", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--field", false)?;
                 if raw.trim().is_empty() {
                     return Err(usage_err("--field must not be empty"));
                 }
@@ -172,11 +185,8 @@ fn parse_scan_args(args: &[String]) -> CliResult<Parsed<ScanArgs>> {
                 set_source(&mut source, ScanSource::Stdin)?;
             }
             "--file" => {
-                let raw = next_checked_arg_inline(args, &mut i, inline, "--file", false)?;
-                if raw.trim().is_empty() {
-                    return Err(usage_err("--file must not be empty"));
-                }
-                set_source(&mut source, ScanSource::File(PathBuf::from(raw)))?;
+                let path = take_redacted_path_arg(args, &mut i, inline, "--file")?;
+                set_source(&mut source, ScanSource::File(path))?;
             }
             "-" => set_source(&mut source, ScanSource::Stdin)?,
             other if other.starts_with('-') => {
@@ -303,22 +313,6 @@ fn reject_symlink_ancestors(path: &Path, display: &str) -> CliResult<()> {
     Ok(())
 }
 
-fn open_scan_file_safe(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    // Verified against Linux `bits/fcntl-linux.h`: O_NONBLOCK = 0o4000, O_NOFOLLOW = 0o400000.
-    // Prevents blocking on a FIFO swap and following a final-component symlink race.
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-    ))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o4000 | 0o400_000);
-    }
-    opts.open(path)
-}
-
 fn read_scan_file_checked(path: &Path, max_bytes: usize) -> CliResult<Vec<u8>> {
     let display = redact_if_sensitive("path", &path.display().to_string(), 160);
     reject_symlink_ancestors(path, &display)?;
@@ -336,7 +330,7 @@ fn read_scan_file_checked(path: &Path, max_bytes: usize) -> CliResult<Vec<u8>> {
             "refusing non-regular input file {display}"
         )));
     }
-    let file = open_scan_file_safe(path).map_err(|err| {
+    let file = open_readonly_nofollow_nonblock(path).map_err(|err| {
         usage_err(format!(
             "failed to open input file {display}: {}",
             redact_if_sensitive("error", &err.to_string(), 200)
@@ -374,11 +368,17 @@ fn read_scan_file_checked(path: &Path, max_bytes: usize) -> CliResult<Vec<u8>> {
 }
 
 fn scan_note_and_raw(text: &str) -> CliResult<Vec<Finding>> {
+    // Emit fixed input-value-free categories so malformed note content never leaks on stderr.
     let (note, unparsed) = parse_note_with_unparsed(text).map_err(|err| {
-        usage_err(format!(
-            "invalid note: {}",
-            redact_if_sensitive("error", &err.to_string(), 200)
-        ))
+        let category = match err {
+            NoteError::MissingFrontmatter => "missing or malformed frontmatter delimiters",
+            NoteError::InvalidFrontmatter(_) => "invalid note frontmatter",
+            NoteError::InvalidNoteId(_) => "invalid note id",
+            NoteError::InvalidDate(_) => "invalid date in note frontmatter",
+            NoteError::EmptyBody => "note body is empty",
+            _ => "note validation failed",
+        };
+        usage_err(format!("invalid note: {category}"))
     })?;
     let mut findings = scan_note(&note).findings;
     for region in unparsed {
@@ -388,10 +388,13 @@ fn scan_note_and_raw(text: &str) -> CliResult<Vec<Finding>> {
 }
 
 fn invalid_draft_json_err(err: &serde_json::Error) -> super::CliError {
-    usage_err(format!(
-        "invalid draft JSON: {}",
-        redact_if_sensitive("error", &err.to_string(), 200)
-    ))
+    let category = match err.classify() {
+        serde_json::error::Category::Syntax => "syntax error",
+        serde_json::error::Category::Data => "schema or field-type mismatch",
+        serde_json::error::Category::Eof => "unexpected end of input",
+        serde_json::error::Category::Io => "I/O error",
+    };
+    usage_err(format!("invalid draft JSON: {category}"))
 }
 
 fn scan_draft_payload(raw: &[u8]) -> CliResult<Vec<Finding>> {
@@ -399,10 +402,10 @@ fn scan_draft_payload(raw: &[u8]) -> CliResult<Vec<Finding>> {
         HookInputError::PayloadTooLarge { max_bytes: limit } => {
             usage_err(format!("draft JSON exceeds maximum size of {limit} bytes"))
         }
-        other => usage_err(format!(
-            "invalid draft JSON: {}",
-            redact_if_sensitive("error", &other.to_string(), 200)
-        )),
+        HookInputError::DuplicateKey(_) => usage_err("invalid draft JSON: duplicate key detected"),
+        HookInputError::InvalidUtf8 => usage_err("invalid draft JSON: invalid UTF-8"),
+        HookInputError::NotAnObject => usage_err("invalid draft JSON: root must be a JSON object"),
+        _ => usage_err("invalid draft JSON: malformed JSON"),
     })?;
     let has_dismiss_reason = map.contains_key("dismiss_reason");
     let value = Value::Object(map);
@@ -438,7 +441,7 @@ fn proposal_input_to_envelope(input: ProposalInput) -> ProposalEnvelope {
 
 #[cfg(test)]
 mod tests {
-    use super::super::write_stdout_to;
+    use super::write_scan_stdout_to;
     use std::io::{self, Write};
     use std::process::ExitCode;
 
@@ -455,12 +458,14 @@ mod tests {
     }
 
     #[test]
-    fn write_stdout_exit_code_maps_would_block_to_two_and_ignores_broken_pipe() {
-        let mut would_block = FailingWriter(io::ErrorKind::WouldBlock);
-        let err = write_stdout_to(&mut would_block, "clean\n", ExitCode::from(2));
-        assert!(matches!(err, Err((code, _)) if code == ExitCode::from(2)));
-
-        let mut broken_pipe = FailingWriter(io::ErrorKind::BrokenPipe);
-        assert!(write_stdout_to(&mut broken_pipe, "clean\n", ExitCode::from(2)).is_ok());
+    fn write_scan_stdout_maps_all_io_errors_including_broken_pipe_to_two() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::BrokenPipe] {
+            let mut writer = FailingWriter(kind);
+            let err = write_scan_stdout_to(&mut writer, "clean\n");
+            assert!(
+                matches!(err, Err((code, _)) if code == ExitCode::from(2)),
+                "expected exit 2 for {kind:?}, got {err:?}"
+            );
+        }
     }
 }

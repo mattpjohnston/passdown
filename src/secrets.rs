@@ -134,6 +134,38 @@ pub fn redact_if_secret(field: &str, text: &str) -> String {
     }
 }
 
+/// Return `true` if `raw` contains any secret, personal detail, or home-path
+/// marker (including after stripping leading `-`/`.` or splitting on `=`, `:`,
+/// `,`, `/`, `\`).
+#[must_use]
+pub fn is_sensitive_diagnostic(field: &str, raw: &str) -> bool {
+    if raw.contains("/home/") || raw.contains("/Users/") {
+        return true;
+    }
+    let trimmed_raw = raw.trim_start_matches(['-', '.']);
+    if !scan_text(field, raw).is_empty() || !scan_text(field, trimmed_raw).is_empty() {
+        return true;
+    }
+    raw.split(['=', ':', ',', '/', '\\']).any(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        let trimmed = part.trim_start_matches(['-', '.']);
+        !scan_text(field, part).is_empty() || !scan_text(field, trimmed).is_empty()
+    })
+}
+
+/// Return `"[redacted]"` if `raw` satisfies [`is_sensitive_diagnostic`];
+/// otherwise return a sanitized single-line preview capped to `max_chars`.
+#[must_use]
+pub fn redact_if_sensitive(field: &str, raw: &str, max_chars: usize) -> String {
+    if is_sensitive_diagnostic(field, raw) {
+        "[redacted]".to_owned()
+    } else {
+        sanitize_single_line_capped(raw, max_chars)
+    }
+}
+
 /// Format redacted findings into a single semicolon-delimited summary line.
 #[must_use]
 pub fn format_findings_summary(findings: &[&Finding]) -> String {

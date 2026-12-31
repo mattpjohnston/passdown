@@ -16,6 +16,7 @@ use crate::note::{
     SourceKind, Status, SymbolRef, MAX_NOTE_BYTES,
 };
 use crate::sanitize::sanitize_single_line_capped;
+pub use crate::secrets::redact_if_sensitive;
 use crate::secrets::{format_findings_summary, scan_note, scan_text, Finding};
 use crate::section::{
     extract_line_range, is_valid_sha256_hex, normalize_line_endings, parse_line_range, sha256_hex,
@@ -369,35 +370,6 @@ pub enum DraftError {
 
     #[error("draft id mismatch: expected {expected:?}, found {found:?}")]
     IdMismatch { expected: String, found: String },
-}
-
-fn is_sensitive_diagnostic(field: &str, raw: &str) -> bool {
-    if raw.contains("/home/") || raw.contains("/Users/") {
-        return true;
-    }
-    if !scan_text(field, raw).is_empty()
-        || !scan_text(field, raw.trim_start_matches('-')).is_empty()
-    {
-        return true;
-    }
-    raw.split(['=', ':', ',']).any(|part| {
-        !part.is_empty()
-            && (!scan_text(field, part).is_empty()
-                || !scan_text(field, part.trim_start_matches('-')).is_empty())
-    })
-}
-
-/// Return `"[redacted]"` if `raw` contains any secret, personal detail, or
-/// home-path marker (including after stripping leading `-` or splitting on
-/// `=`, `:`, `,`); otherwise return a sanitized single-line preview capped to
-/// `max_chars`.
-#[must_use]
-pub fn redact_if_sensitive(field: &str, raw: &str, max_chars: usize) -> String {
-    if is_sensitive_diagnostic(field, raw) {
-        "[redacted]".to_owned()
-    } else {
-        sanitize_single_line_capped(raw, max_chars)
-    }
 }
 
 /// Return the private draft queue directory (`<state-dir>/drafts`).

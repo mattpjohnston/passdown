@@ -557,7 +557,7 @@ fn draft_detects_non_quote_source_drift_and_rejects_bad_quotes() -> Result<(), B
     assert!(!bad_quote_out.status.success());
     let bad_quote_err = String::from_utf8_lossy(&bad_quote_out.stderr);
     assert!(
-        bad_quote_err.contains("not found") || bad_quote_err.contains("missing"),
+        bad_quote_err.contains("quote not found in source: quote #1"),
         "{bad_quote_err}"
     );
 
@@ -1419,17 +1419,34 @@ fn draft_anchor_line_range_validates_on_add_and_approve() -> Result<(), Box<dyn 
     };
 
     // Malformed, out-of-bounds, quote-outside-range, and mismatched anchor.source fail on add.
-    for (id, anchor_src, range) in [
-        ("draft-lr-bad", "src/range.rs", "3-1"),
-        ("draft-lr-oob", "src/range.rs", "1-10"),
-        ("draft-lr-miss", "src/range.rs", "1-2"),
-        ("draft-lr-src", "src/other.rs", "3"),
+    for (id, anchor_src, range, expected_err) in [
+        (
+            "draft-lr-bad",
+            "src/range.rs",
+            "3-1",
+            "invalid anchor.line_range",
+        ),
+        ("draft-lr-oob", "src/range.rs", "1-10", "is out of range"),
+        (
+            "draft-lr-miss",
+            "src/range.rs",
+            "1-2",
+            "not found within anchor.line_range",
+        ),
+        (
+            "draft-lr-src",
+            "src/other.rs",
+            "3",
+            "anchor.source must match note.source path when anchor.line_range is set",
+        ),
     ] {
         let p = mk_payload(id, "why-lr", anchor_src, range);
         let res = add_draft_stdin(&repo, &data, &p, "2026-02-01")?;
+        assert!(!res.status.success(), "expected failure for {id}");
+        let err = String::from_utf8_lossy(&res.stderr);
         assert!(
-            !res.status.success(),
-            "expected failure for {id} ({anchor_src}, {range})"
+            err.contains(expected_err),
+            "for {id}, expected {expected_err:?}, got: {err}"
         );
     }
 
@@ -1444,9 +1461,13 @@ fn draft_anchor_line_range_validates_on_add_and_approve() -> Result<(), Box<dyn 
             "source": "code:src/cache.rs", "pin": "file=src/cache.rs", "body": "Retire."
         }
     });
-    assert!(!add_draft_stdin(&repo, &data, &retire_lr, "2026-02-01")?
-        .status
-        .success());
+    let retire_res = add_draft_stdin(&repo, &data, &retire_lr, "2026-02-01")?;
+    assert!(!retire_res.status.success());
+    let retire_err = String::from_utf8_lossy(&retire_res.stderr);
+    assert!(
+        retire_err.contains("retire_note targets a note ID; omit anchor.line_range"),
+        "{retire_err}"
+    );
 
     let ext_lr = json!({
         "schema_version": 1, "draft_id": "draft-lr-ext", "proposal_kind": "new_note",
@@ -1457,12 +1478,33 @@ fn draft_anchor_line_range_validates_on_add_and_approve() -> Result<(), Box<dyn 
             "pin": "document=https://example.test/doc", "quote": "example", "body": "Docs."
         }
     });
-    assert!(!add_draft_stdin(&repo, &data, &ext_lr, "2026-02-01")?
-        .status
-        .success());
+    let ext_res = add_draft_stdin(&repo, &data, &ext_lr, "2026-02-01")?;
+    assert!(!ext_res.status.success());
+    let ext_err = String::from_utf8_lossy(&ext_res.stderr);
+    assert!(
+        ext_err.contains("anchor.line_range is only valid for local code or script sources"),
+        "{ext_err}"
+    );
+    Ok(())
+}
 
-    // Valid single-line anchor passes add; moving quote outside line range fails approve.
-    let valid = mk_payload("draft-lr-ok", "why-lr-ok", "src/range.rs", "3");
+#[test]
+fn draft_anchor_line_range_detects_approve_drift() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    let source = "line one\nline two\nlet target = 42;\nline four\n";
+    write_file(&repo.join("src/range.rs"), source)?;
+    let valid = json!({
+        "schema_version": 1,
+        "draft_id": "draft-lr-ok",
+        "proposal_kind": "new_note",
+        "provenance": { "origin_type": "review", "origin_ref": "r-1", "why_non_obvious": "Check." },
+        "anchor": { "source": "src/range.rs", "line_range": "3" },
+        "note": {
+            "id": "why-lr-ok", "label": "why", "source": "code:src/range.rs",
+            "pin": "file=src/range.rs", "quote": "let target = 42;", "body": "Target note."
+        }
+    });
     assert!(add_draft_stdin(&repo, &data, &valid, "2026-02-01")?
         .status
         .success());

@@ -819,3 +819,225 @@ fn scan_and_list_redact_sensitive_args_and_metadata() -> Result<(), Box<dyn Erro
     );
     Ok(())
 }
+
+#[test]
+fn scan_redacts_long_malformed_note_and_draft_and_dotted_paths() -> Result<(), Box<dyn Error>> {
+    let long_email_value = format!("{} synth@example.org", "x".repeat(148));
+    let dotted_paths = ["-./.synth@example.org/path", ".synth@example.org"];
+    for bad in dotted_paths {
+        let out = run_cli(&["scan", "--file", bad])?;
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("synth") && !stderr.contains("example.org"),
+            "leaked dotted path for {bad}: {stderr}"
+        );
+        let list_out = run_cli(&["list", "--status", bad])?;
+        assert_eq!(list_out.status.code(), Some(2));
+        let list_err = String::from_utf8_lossy(&list_out.stderr);
+        assert!(
+            !list_err.contains("synth") && !list_err.contains("example.org"),
+            "leaked dotted status for {bad}: {list_err}"
+        );
+    }
+
+    let bad_note = sample_note("Clean.", "self")?.replace("why-scan-note", &long_email_value);
+    let note_out = run_cli_with_stdin(&["scan", "--kind", "note", "--stdin"], bad_note.as_bytes())?;
+    assert_eq!(note_out.status.code(), Some(2));
+    let note_err = String::from_utf8_lossy(&note_out.stderr);
+    assert!(
+        !note_err.contains("synth") && !note_err.contains("example.org"),
+        "leaked note id email: {note_err}"
+    );
+
+    let mut bad_draft = sample_draft_input("Clean.");
+    bad_draft["note"]["expires"] = json!(long_email_value);
+    let draft_out = run_cli_with_stdin(
+        &["scan", "--kind", "draft", "--stdin"],
+        &serde_json::to_vec(&bad_draft)?,
+    )?;
+    assert_eq!(draft_out.status.code(), Some(2));
+    let draft_err = String::from_utf8_lossy(&draft_out.stderr);
+    assert!(
+        !draft_err.contains("synth") && !draft_err.contains("example.org"),
+        "leaked draft expiry email: {draft_err}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_closed_pipe_exits_two_in_plain_and_json_modes() -> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_passdown");
+    let secret = synthetic_gh_token();
+    let script = r#"
+import os, subprocess, sys
+bin_path, mode = sys.argv[1], sys.argv[2]
+kind_args = sys.argv[3:-1] if mode == "blocked" else sys.argv[3:]
+r_fd, w_fd = os.pipe()
+os.close(r_fd)
+data = b"all clear\n" if mode == "clean" else (sys.argv[-1] + "\n").encode()
+rc = subprocess.run([bin_path, "scan", *kind_args, "--stdin"], input=data, stdout=w_fd, stderr=subprocess.PIPE).returncode
+os.close(w_fd)
+print(rc)
+"#;
+    for (mode, args) in [
+        ("clean", vec!["--format", "plain"]),
+        ("blocked", vec!["--format", "plain"]),
+        ("clean", vec!["--json"]),
+        ("blocked", vec!["--json"]),
+    ] {
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(["-c", script, bin, mode]).args(&args);
+        if mode == "blocked" {
+            cmd.arg(format!("value {secret}"));
+        }
+        let out = cmd.output()?;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "2",
+            "expected exit 2 on closed pipe for mode={mode} args={args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn list_team_counts_match_swapped_copy() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/swap.rs"), "pub fn v1() {}\n")?;
+    keep_note(
+        &repo,
+        &data,
+        &[
+            "--id",
+            "why-swap",
+            "--label",
+            "why",
+            "--source",
+            "code:src/swap.rs",
+            "--quote",
+            "pub fn v1() {}",
+            "--body",
+            "V1.",
+            "--today",
+            "2026-02-01",
+        ],
+    )?;
+    share_note_confirmed(&repo, &data, "why-swap")?;
+    // Update source and private copy so private is valid while shared team copy stays stale.
+    write_file(&repo.join("src/swap.rs"), "pub fn v2() {}\n")?;
+    assert!(run_cli(&[
+        "wrong",
+        "--reason",
+        "stale v1",
+        "--repo",
+        path_str(&repo)?,
+        "--data-dir",
+        path_str(&data)?,
+        "why-swap",
+    ])?
+    .status
+    .success());
+    keep_note(
+        &repo,
+        &data,
+        &[
+            "--id",
+            "why-swap",
+            "--label",
+            "why",
+            "--source",
+            "code:src/swap.rs",
+            "--quote",
+            "pub fn v2() {}",
+            "--body",
+            "V2.",
+            "--replace-wrong",
+            "--today",
+            "2026-02-01",
+        ],
+    )?;
+    let team_json: Value = serde_json::from_slice(
+        &run_list(&repo, &data, &["--sharing", "team", "--format", "json"])?.stdout,
+    )?;
+    assert_eq!(team_json["counts"]["shown"], 1);
+    assert_eq!(team_json["counts"]["stale"], 1);
+    assert_eq!(team_json["counts"]["valid"], 0);
+    assert_eq!(team_json["notes"][0]["verdict"], "pointers_only");
+    Ok(())
+}
+
+#[test]
+fn list_failed_command_is_stale_not_valid() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, data) = setup_project(tmp.path(), "main")?;
+    write_file(&repo.join("src/cmd.rs"), "pub fn cmd() {}\n")?;
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()?
+        .success());
+    assert!(std::process::Command::new("git")
+        .args(["add", "src/cmd.rs"])
+        .current_dir(&repo)
+        .status()?
+        .success());
+    keep_note(
+        &repo,
+        &data,
+        &[
+            "--id",
+            "how-fail-cmd",
+            "--label",
+            "how",
+            "--source",
+            "command:cargo test",
+            "--exit-code",
+            "1",
+            "--body",
+            "Fails on current tree.",
+            "--today",
+            "2026-02-01",
+        ],
+    )?;
+    let valid_json: Value = serde_json::from_slice(
+        &run_list(&repo, &data, &["--verdict", "valid", "--format", "json"])?.stdout,
+    )?;
+    let stale_json: Value = serde_json::from_slice(
+        &run_list(&repo, &data, &["--verdict", "stale", "--format", "json"])?.stdout,
+    )?;
+    assert_eq!(valid_json["counts"]["shown"], 0);
+    assert_eq!(valid_json["counts"]["valid"], 0);
+    assert_eq!(valid_json["counts"]["stale"], 1);
+    assert_eq!(stale_json["counts"]["shown"], 1);
+    assert_eq!(stale_json["notes"][0]["id"], "how-fail-cmd");
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn open_readonly_nofollow_nonblock_handles_fifo_and_rejects_symlink() -> Result<(), Box<dyn Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let regular = tmp.path().join("regular.txt");
+    fs::write(&regular, "ok\n")?;
+    let link = tmp.path().join("link.txt");
+    std::os::unix::fs::symlink(&regular, &link)?;
+    assert!(
+        passdown::store::open_readonly_nofollow_nonblock(&link).is_err(),
+        "O_NOFOLLOW must reject symlink"
+    );
+
+    let fifo = tmp.path().join("pipe.fifo");
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(status.success());
+    let file = passdown::store::open_readonly_nofollow_nonblock(&fifo)?;
+    assert!(
+        !file.metadata()?.is_file(),
+        "FIFO must open non-blocking and report non-regular metadata"
+    );
+    Ok(())
+}

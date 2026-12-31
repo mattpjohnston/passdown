@@ -8,7 +8,9 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::guards::validate_bounded_pin_glob;
 use crate::sanitize::{sanitize_single_line_capped, sanitize_text};
-use crate::secrets::{redact_if_secret, sanitize_or_redact_secret};
+use crate::secrets::{
+    is_sensitive_diagnostic, redact_if_secret, redact_if_sensitive, sanitize_or_redact_secret,
+};
 use crate::section::{
     find_section, is_markdown_path, is_valid_sha256_hex, normalize_heading_query,
     normalize_line_endings, split_sections,
@@ -43,11 +45,8 @@ impl NoteId {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
         if !valid_len || !not_flag_like || !valid_chars {
-            return Err(NoteError::InvalidNoteId(sanitize_or_redact_secret(
-                "id",
-                raw,
-                160,
-                "[redacted]",
+            return Err(NoteError::InvalidNoteId(redact_if_sensitive(
+                "id", raw, 160,
             )));
         }
         Ok(Self(raw.to_owned()))
@@ -178,44 +177,23 @@ impl FromStr for CalendarDate {
     type Err = NoteError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let invalid = || NoteError::InvalidDate(redact_if_sensitive("date", s, 160));
         let bytes = s.as_bytes();
         if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
-            return Err(NoteError::InvalidDate(sanitize_or_redact_secret(
-                "date",
-                s,
-                160,
-                "[redacted]",
-            )));
+            return Err(invalid());
         }
-        let year_str = s.get(0..4).ok_or_else(|| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
-        let month_str = s.get(5..7).ok_or_else(|| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
-        let day_str = s.get(8..10).ok_or_else(|| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
+        let year_str = s.get(0..4).ok_or_else(invalid)?;
+        let month_str = s.get(5..7).ok_or_else(invalid)?;
+        let day_str = s.get(8..10).ok_or_else(invalid)?;
         if !year_str.bytes().all(|b| b.is_ascii_digit())
             || !month_str.bytes().all(|b| b.is_ascii_digit())
             || !day_str.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(NoteError::InvalidDate(sanitize_or_redact_secret(
-                "date",
-                s,
-                160,
-                "[redacted]",
-            )));
+            return Err(invalid());
         }
-        let year: u16 = year_str.parse().map_err(|_| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
-        let month: u8 = month_str.parse().map_err(|_| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
-        let day: u8 = day_str.parse().map_err(|_| {
-            NoteError::InvalidDate(sanitize_or_redact_secret("date", s, 160, "[redacted]"))
-        })?;
+        let year: u16 = year_str.parse().map_err(|_| invalid())?;
+        let month: u8 = month_str.parse().map_err(|_| invalid())?;
+        let day: u8 = day_str.parse().map_err(|_| invalid())?;
         Self::new(year, month, day)
     }
 }
@@ -671,7 +649,7 @@ pub fn is_safe_repo_relative_path(raw: &str) -> bool {
 /// Returns a [`NoteError`] if frontmatter is missing, malformed, or violates
 /// any structural invariant.
 pub fn parse_note(raw: &str) -> Result<Note, NoteError> {
-    parse_note_with_unparsed(raw).map(|(note, _)| note)
+    parse_note_inner(raw, false).map(|(note, _)| note)
 }
 
 /// Parse a Markdown note with [`parse_note`] and also return any unparsed raw
@@ -684,16 +662,19 @@ pub fn parse_note(raw: &str) -> Result<Note, NoteError> {
 /// Returns a [`NoteError`] if frontmatter is missing, malformed, or violates
 /// any structural invariant.
 pub fn parse_note_with_unparsed(raw: &str) -> Result<(Note, Vec<String>), NoteError> {
+    parse_note_inner(raw, true)
+}
+
+fn parse_note_inner(raw: &str, collect_unparsed: bool) -> Result<(Note, Vec<String>), NoteError> {
     let without_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let normalized = normalize_line_endings(without_bom);
     let (banner, toml_text, body_raw) = split_frontmatter_with_banner(&normalized)?;
     let header: NoteHeader = toml::from_str(toml_text).map_err(|err| {
-        let msg = sanitize_or_redact_secret(
-            "frontmatter",
-            err.message(),
-            240,
-            "redacted (secret detected)",
-        );
+        let msg = if is_sensitive_diagnostic("frontmatter", err.message()) {
+            "redacted (sensitive content detected)".to_owned()
+        } else {
+            sanitize_single_line_capped(err.message(), 240)
+        };
         let line_hint = err.span().map_or_else(String::new, |span| {
             let line = toml_text.get(..span.start).map_or(1, |prefix| {
                 prefix.bytes().filter(|b| *b == b'\n').count() + 1
@@ -705,12 +686,14 @@ pub fn parse_note_with_unparsed(raw: &str) -> Result<(Note, Vec<String>), NoteEr
     let body = body_raw.trim().to_owned();
     validate_note(&header, &body)?;
     let mut unparsed = Vec::new();
-    if let Some(banner_line) = banner {
-        unparsed.push(banner_line.to_owned());
-    }
-    let comments = extract_toml_comments(toml_text);
-    if !comments.is_empty() {
-        unparsed.push(comments.join("\n"));
+    if collect_unparsed {
+        if let Some(banner_line) = banner {
+            unparsed.push(banner_line.to_owned());
+        }
+        let comments = extract_toml_comments(toml_text);
+        if !comments.is_empty() {
+            unparsed.push(comments.join("\n"));
+        }
     }
     Ok((Note { header, body }, unparsed))
 }

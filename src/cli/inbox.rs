@@ -14,12 +14,11 @@ use passdown::store::{extra_notes_dirs, EventLog, NoteStore};
 
 use super::draft::{
     draft_err, log_approved_draft_event, log_dismiss_sensitive_event, parse_draft_date,
-    parse_draft_format, parse_status_filter, resolve_draft_project, safe_line, take_draft_arg,
-    take_draft_path_arg, write_json_line,
+    parse_draft_format, parse_status_filter, resolve_draft_project, safe_line, write_json_line,
 };
 use super::{
-    current_utc_date, reject_inline_value, split_flag_inline, usage_err, write_stdout, CliResult,
-    Parsed, StatusFormat,
+    current_utc_date, reject_inline_value, split_flag_inline, take_redacted_arg,
+    take_redacted_path_arg, usage_err, write_stdout, CliResult, Parsed, StatusFormat,
 };
 
 const INBOX_USAGE: &str = "Usage: passdown inbox [--list] [--status pending|approved|dismissed|all] [--format plain|json] [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]\n";
@@ -102,21 +101,21 @@ fn parse_inbox_args(args: &[String]) -> CliResult<Parsed<InboxArgs>> {
                 parsed.list = true;
             }
             "--status" => {
-                let raw = take_draft_arg(args, &mut i, inline, "--status", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--status", false)?;
                 parsed.status_filter = parse_status_filter(raw)?;
             }
             "--format" => {
-                let raw = take_draft_arg(args, &mut i, inline, "--format", false)?;
+                let raw = take_redacted_arg(args, &mut i, inline, "--format", false)?;
                 parsed.format = parse_draft_format(raw, "inbox")?;
             }
             "--repo" => {
-                parsed.repo = Some(take_draft_path_arg(args, &mut i, inline, "--repo")?);
+                parsed.repo = Some(take_redacted_path_arg(args, &mut i, inline, "--repo")?);
             }
             "--data-dir" => {
-                parsed.data_dir = Some(take_draft_path_arg(args, &mut i, inline, "--data-dir")?);
+                parsed.data_dir = Some(take_redacted_path_arg(args, &mut i, inline, "--data-dir")?);
             }
             "--today" => {
-                parsed.today = Some(parse_draft_date(take_draft_arg(
+                parsed.today = Some(parse_draft_date(take_redacted_arg(
                     args, &mut i, inline, "--today", false,
                 )?)?);
             }
