@@ -769,13 +769,51 @@ fn normalize_apostrophes_lower(text: &str) -> String {
     }
 }
 
+fn tokenize_precedence_words(lower: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    let mut word_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        let ch_opt = lower[i..].chars().next();
+        let Some(ch) = ch_opt else {
+            break;
+        };
+        if ch.is_ascii_alphanumeric() || ch == '\'' || ch == '.' {
+            if word_start.is_none() {
+                word_start = Some(i);
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if let Some(start) = word_start.take() {
+            let trimmed = lower[start..i].trim_matches('.');
+            if !trimmed.is_empty() {
+                out.push(trimmed);
+            }
+        }
+        if matches!(ch, ',' | ';' | ':' | '(' | ')' | '\u{2014}') {
+            out.push(",");
+        } else if ch == '-' && bytes.get(i + 1) == Some(&b'-') {
+            out.push(",");
+            i += 2;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    if let Some(start) = word_start {
+        let trimmed = lower[start..].trim_matches('.');
+        if !trimmed.is_empty() {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
 fn paragraph_has_code_precedence_rule(paragraph: &str) -> bool {
     let lower = normalize_apostrophes_lower(paragraph);
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '.')
-        .map(|w| w.trim_matches('.'))
-        .filter(|w| !w.is_empty())
-        .collect();
+    let words = tokenize_precedence_words(&lower);
 
     let mentions_doc = words.iter().any(|w| is_doc_word(w));
     let mentions_code = words.iter().any(|w| is_code_noun(w));
@@ -887,8 +925,10 @@ fn is_precedence_verb(w: &str) -> bool {
 }
 
 fn is_negated_before(words: &[&str], idx: usize, window: usize) -> bool {
-    for w in words[idx.saturating_sub(window)..idx].iter().rev() {
-        if is_doc_word(w) || is_precedence_verb(w) {
+    let mut remaining = window;
+    let mut prev_was_coord = false;
+    for w in words[..idx].iter().rev() {
+        if *w == "," || is_doc_word(w) {
             return false;
         }
         if matches!(
@@ -915,6 +955,18 @@ fn is_negated_before(words: &[&str], idx: usize, window: usize) -> bool {
         ) {
             return true;
         }
+        if is_precedence_verb(w) {
+            if prev_was_coord {
+                prev_was_coord = false;
+                continue;
+            }
+            return false;
+        }
+        if remaining == 0 {
+            return false;
+        }
+        remaining -= 1;
+        prev_was_coord = matches!(*w, "or" | "and");
     }
     false
 }
@@ -924,7 +976,7 @@ fn first_object_is_code(after_verb: &[&str]) -> bool {
     for w in &after_verb[..end] {
         if matches!(
             *w,
-            "over"
+            "," | "over"
                 | "instead"
                 | "rather"
                 | "than"
@@ -950,7 +1002,7 @@ fn first_object_is_code(after_verb: &[&str]) -> bool {
 
 fn closest_subject_is_code(before_pred: &[&str]) -> bool {
     for w in before_pred.iter().rev() {
-        if is_doc_word(w) {
+        if *w == "," || is_doc_word(w) {
             return false;
         }
         if is_code_noun(w) {
@@ -1364,7 +1416,7 @@ fn trim_token_punctuation(tok: &str) -> &str {
     let outer = tok
         .trim_start_matches(['(', '[', '"', '\''])
         .trim_end_matches([')', ']', '"', '\'', ',', ';', '.', ':', '!']);
-    // Handle trailing sentence `?` outside symmetric emphasis (e.g. `**docs/old.md**?`).
+    // Peel trailing sentence `?` outside symmetric emphasis (e.g. `**docs/old.md's**?`).
     let (candidate_emph, had_outer_q) = outer
         .strip_suffix('?')
         .map_or((outer, false), |stripped| (stripped, true));
@@ -1374,18 +1426,20 @@ fn trim_token_punctuation(tok: &str) -> &str {
     } else {
         unwrapped
     };
-    let with_q_restored = if had_outer_q {
-        let base = inner_trimmed.rsplit('/').next().unwrap_or(inner_trimmed);
-        if !inner_trimmed.contains('?') && has_recognized_extension(base) {
-            inner_trimmed
+    let (without_q, had_q) = inner_trimmed
+        .strip_suffix('?')
+        .map_or((inner_trimmed, had_outer_q), |stripped| (stripped, true));
+    let stem = strip_possessive_after_ext(without_q);
+    if had_q {
+        let base = stem.rsplit('/').next().unwrap_or(stem);
+        if !stem.contains('?') && has_recognized_extension(base) {
+            stem
         } else {
             outer
         }
     } else {
-        inner_trimmed
-    };
-    let stripped_q = strip_trailing_ext_question(with_q_restored);
-    strip_possessive_after_ext(stripped_q)
+        stem
+    }
 }
 
 fn unwrap_symmetric_emphasis(s: &str) -> &str {
@@ -1396,16 +1450,6 @@ fn unwrap_symmetric_emphasis(s: &str) -> &str {
     } else {
         s
     }
-}
-
-fn strip_trailing_ext_question(s: &str) -> &str {
-    if let Some(without_q) = s.strip_suffix('?') {
-        let base = without_q.rsplit('/').next().unwrap_or(without_q);
-        if !without_q.contains('?') && has_recognized_extension(base) {
-            return without_q;
-        }
-    }
-    s
 }
 
 fn strip_possessive_after_ext(s: &str) -> &str {
@@ -1662,13 +1706,15 @@ fn is_unterminated_descriptive_line(trimmed: &str, was_wrapped_desc: bool) -> bo
         return true;
     }
     let body = strip_bold_label(strip_list_marker(trimmed));
-    let raw_trimmed = normalize_apostrophes_lower(body);
+    let lower = normalize_apostrophes_lower(body);
+    let last_sentence = split_sentences(&lower).pop().unwrap_or(&lower);
+    let raw_trimmed = last_sentence.trim_start();
     let cleaned = raw_trimmed.trim_start_matches(['"', '\'', '(', '`']);
     let words: Vec<&str> = cleaned
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
         .collect();
-    !words.is_empty() && is_descriptive_product_subject(&raw_trimmed, &words)
+    !words.is_empty() && is_descriptive_product_subject(raw_trimmed, &words)
 }
 
 fn split_sentences(text: &str) -> Vec<&str> {

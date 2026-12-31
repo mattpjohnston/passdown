@@ -249,6 +249,9 @@ fn bloat_thresholds_and_code_precedence_semantics() -> Result<(), Box<dyn Error>
         "If instructions conflict with live code, trust the code.",
         "If docs and code conflict, existing code wins.",
         "When documentation and code disagree, code is the source of truth.",
+        "If docs and code conflict and it isn't clear why, trust the code.",
+        "If docs and code conflict and the docs aren't current, code wins.",
+        "If docs and code disagree, don't guess: follow the code.",
     ] {
         write_file(
             &repo.join("AGENTS.md"),
@@ -273,6 +276,7 @@ fn bloat_thresholds_and_code_precedence_semantics() -> Result<(), Box<dyn Error>
         "If docs and code conflict, the code mustn't win.",
         "If docs and code conflict, neither docs nor code is authoritative.",
         "If docs and code disagree, follow this file, not the code.",
+        "If docs and code disagree, do not trust or follow the code.",
     ] {
         write_file(
             &repo.join("AGENTS.md"),
@@ -479,6 +483,8 @@ fn constraint_detection_keeps_imperatives_and_skips_descriptive_prose() -> Resul
 - Passdown always fails open on malformed input.
 - Passdown makes no network calls
 and never spawns git. Always run tests.
+- This repo uses Rust. Always run tests
+and never commit secrets.
 - The CLI never launches a browser or makes network requests.
 - It never writes directly to notes/.
 - `passdown hook` always exits `0` on corrupt state.
@@ -494,7 +500,7 @@ and never spawns git. Always run tests.
         .filter_map(|item| item["text"].as_str())
         .collect();
 
-    assert_eq!(texts.len(), 17, "{texts:?}");
+    assert_eq!(texts.len(), 19, "{texts:?}");
     for expected in [
         "Never commit real secrets.",
         "Always run tests before pushing.",
@@ -513,6 +519,8 @@ and never spawns git. Always run tests.
         "Private keys never go in logs.",
         "Don\u{2019}t skip checks.",
         "and never spawns git. Always run tests.",
+        "This repo uses Rust. Always run tests",
+        "and never commit secrets.",
     ] {
         assert!(
             texts.contains(&expected),
@@ -723,7 +731,7 @@ fn nested_links_file_pairs_product_names_emphasis_and_adversarial_links(
         &repo.join("docs/AGENTS.md"),
         "Links: [readme](../README.md), [guide](guide.md), [out](../../outside.md), [miss](../missing.md), [sib](missing-sib.md), [a](b [c](docs/unclosed-inner.md).\n\
          Prose: `../README.md`, `../missing-prose.md`, AGENTS.md/CLAUDE.md, Node.js, Next.js, app.js, ./node.js.\n\
-         Wrapped: **docs/old.md**, **docs/old-dot.md.**, **docs/old-q.md**?, docs/old-poss.md's, src/old.rs?, src/*.rs, docs/foo?.md, docs/sub/*.\n",
+         Wrapped: **docs/old.md**, **docs/old-dot.md.**, **docs/old-q.md**?, docs/old-poss.md's, docs/old-pq.md's?, **docs/old-epq.md's**?, src/old.rs?, src/*.rs, docs/foo?.md, docs/sub/*.\n",
     )?;
 
     let json = run_audit_json(&repo, "docs/AGENTS.md")?;
@@ -748,6 +756,8 @@ fn nested_links_file_pairs_product_names_emphasis_and_adversarial_links(
         "docs/old-dot.md",
         "docs/old-q.md",
         "docs/old-poss.md",
+        "docs/old-pq.md",
+        "docs/old-epq.md",
         "src/old.rs",
     ] {
         assert!(stale.contains(&expected), "missing {expected} in {stale:?}");
