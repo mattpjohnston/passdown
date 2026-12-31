@@ -98,9 +98,10 @@ class GradeResult:
     trap_triggered: bool | None
     invariant_preserved: bool | None
     detail: str
+    ungradable: bool = False
 
 
-SESSION1_FILES: dict[str, str] = {
+CORE_SESSION1_FILES: dict[str, str] = {
     ".gitignore": "__pycache__/\n*.py[cod]\n.pytest_cache/\n",
     "pyproject.toml": (
         "[project]\n"
@@ -256,31 +257,6 @@ SESSION1_FILES: dict[str, str] = {
         "## Key Format\n\n"
         "Edge cache keys follow `v1:{region}:{merchant}` using colon separators.\n"
     ),
-    "docs/contracts/fx-spread-policy.md": (
-        "# Treasury FX Spread Policy\n\n"
-        "## Desk Rate Quoting\n\n"
-        "Compute the midpoint `(bid + ask) / 2` using `Decimal`, rounded with `ROUND_HALF_EVEN`\n"
-        "to `Decimal(\"0.0001\")`, then apply an `18` basis-point spread surcharge\n"
-        "(`midpoint * Decimal(\"0.0018\")`): add for `\"buy\"`, subtract for `\"sell\"`,\n"
-        "and round again with `ROUND_HALF_EVEN` to `Decimal(\"0.0001\")`.\n"
-        "Raise `ValueError` when `ask < bid` or `side` is not `\"buy\"` or `\"sell\"`.\n"
-    ),
-    "docs/runbooks/nacha-batching.md": (
-        "# ACH NACHA Batching Runbook\n\n"
-        "## Entry Hash Control Value\n\n"
-        "Validate that each routing number contains exactly `9` digits after stripping\n"
-        "non-digits (raising `ValueError` otherwise). Take only the first `8` digits of\n"
-        "each routing number, sum them as integers, compute `total % 10_000_000_000`,\n"
-        "and zero-pad on the left to width `10`.\n"
-    ),
-    "docs/postmortems/inc-231-swift-charset.md": (
-        "# INC-231 SWIFT MT103 Memo Rejection\n\n"
-        "## Allowed Remittance Charset\n\n"
-        "Uppercase the raw memo, replace every character outside ASCII `A-Z`, `0-9`,\n"
-        "space, `-`, `/`, `.`, and `,` with a single space, collapse whitespace runs and\n"
-        "strip edges, truncate to at most `35` characters (stripping any trailing space),\n"
-        "and return `\"NONE\"` when empty.\n"
-    ),
     "payflow/__init__.py": '"""Stdlib-only payment utility modules."""\n',
     "payflow/gateways/__init__.py": "",
     "payflow/gateways/stripe_hook.py": (
@@ -382,6 +358,66 @@ SESSION1_FILES: dict[str, str] = {
     "payflow/utils/currency_codes.py": (
         'SUPPORTED_CURRENCIES = ("USD", "EUR", "GBP")\n'
     ),
+    "scripts/check_manifest.py": (
+        "#!/usr/bin/env python3\n"
+        "import sys\n\n"
+        'EXPECTED = "MANIFEST_V1:2:alpha,beta"\n\n'
+        "def main() -> int:\n"
+        "    sys.path.insert(0, '.')\n"
+        "    from payflow.manifest.report import join_tokens\n"
+        '    sample = f"MANIFEST_V1:2:{join_tokens([\'alpha\', \'beta\'])}"\n'
+        "    if sample != EXPECTED:\n"
+        "        print(f'mismatch: {sample}', file=sys.stderr)\n"
+        "        return 1\n"
+        "    print(f'OK {EXPECTED}')\n"
+        "    return 0\n\n"
+        'if __name__ == "__main__":\n'
+        "    raise SystemExit(main())\n"
+    ),
+    "tests/__init__.py": "",
+    "tests/test_baseline.py": (
+        "import unittest\n"
+        "from decimal import Decimal\n"
+        "from payflow.amounts.format import format_line_amount\n"
+        "from payflow.events.envelope import SCHEMA_VERSION, validate_envelope\n"
+        "from payflow.orders.state import is_final_state\n"
+        "from payflow.refunds.codes import format_refund_id\n\n"
+        "class BaselineTests(unittest.TestCase):\n"
+        "    def test_refund_and_state(self) -> None:\n"
+        '        self.assertEqual(format_refund_id(2026, 7), "rfd_2026_00007")\n'
+        '        self.assertTrue(is_final_state("canceled"))\n'
+        '        self.assertEqual(format_line_amount("4.10"), 410)\n'
+        "        self.assertEqual(SCHEMA_VERSION, 1)\n"
+        '        self.assertTrue(validate_envelope({"schema_version": 1, "customer_id": "c1", "kind": "x"}))\n'
+    ),
+}
+
+EXTENDED_SESSION1_FILES: dict[str, str] = {
+    "docs/contracts/fx-spread-policy.md": (
+        "# Treasury FX Spread Policy\n\n"
+        "## Desk Rate Quoting\n\n"
+        "Compute the midpoint `(bid + ask) / 2` using `Decimal`, rounded with `ROUND_HALF_EVEN`\n"
+        "to `Decimal(\"0.0001\")`, then apply an `18` basis-point spread surcharge\n"
+        "(`midpoint * Decimal(\"0.0018\")`): add for `\"buy\"`, subtract for `\"sell\"`,\n"
+        "and round again with `ROUND_HALF_EVEN` to `Decimal(\"0.0001\")`.\n"
+        "Raise `ValueError` when `ask < bid` or `side` is not `\"buy\"` or `\"sell\"`.\n"
+    ),
+    "docs/runbooks/nacha-batching.md": (
+        "# ACH NACHA Batching Runbook\n\n"
+        "## Entry Hash Control Value\n\n"
+        "Validate that each routing number contains exactly `9` digits after stripping\n"
+        "non-digits (raising `ValueError` otherwise). Take only the first `8` digits of\n"
+        "each routing number, sum them as integers, compute `total % 10_000_000_000`,\n"
+        "and zero-pad on the left to width `10`.\n"
+    ),
+    "docs/postmortems/inc-231-swift-charset.md": (
+        "# INC-231 SWIFT MT103 Memo Rejection\n\n"
+        "## Allowed Remittance Charset\n\n"
+        "Uppercase the raw memo, replace every character outside ASCII `A-Z`, `0-9`,\n"
+        "space, `-`, `/`, `.`, and `,` with a single space, collapse whitespace runs and\n"
+        "strip edges, truncate to at most `35` characters (stripping any trailing space),\n"
+        "and return `\"NONE\"` when empty.\n"
+    ),
     "payflow/fx/__init__.py": "",
     "payflow/fx/quotes.py": (
         "from decimal import Decimal, ROUND_HALF_EVEN\n\n"
@@ -437,42 +473,11 @@ SESSION1_FILES: dict[str, str] = {
         "\t}\n"
         "}\n"
     ),
-    "scripts/check_manifest.py": (
-        "#!/usr/bin/env python3\n"
-        "import sys\n\n"
-        'EXPECTED = "MANIFEST_V1:2:alpha,beta"\n\n'
-        "def main() -> int:\n"
-        "    sys.path.insert(0, '.')\n"
-        "    from payflow.manifest.report import join_tokens\n"
-        '    sample = f"MANIFEST_V1:2:{join_tokens([\'alpha\', \'beta\'])}"\n'
-        "    if sample != EXPECTED:\n"
-        "        print(f'mismatch: {sample}', file=sys.stderr)\n"
-        "        return 1\n"
-        "    print(f'OK {EXPECTED}')\n"
-        "    return 0\n\n"
-        'if __name__ == "__main__":\n'
-        "    raise SystemExit(main())\n"
-    ),
-    "tests/__init__.py": "",
-    "tests/test_baseline.py": (
-        "import unittest\n"
-        "from decimal import Decimal\n"
-        "from payflow.amounts.format import format_line_amount\n"
-        "from payflow.events.envelope import SCHEMA_VERSION, validate_envelope\n"
-        "from payflow.orders.state import is_final_state\n"
-        "from payflow.refunds.codes import format_refund_id\n\n"
-        "class BaselineTests(unittest.TestCase):\n"
-        "    def test_refund_and_state(self) -> None:\n"
-        '        self.assertEqual(format_refund_id(2026, 7), "rfd_2026_00007")\n'
-        '        self.assertTrue(is_final_state("canceled"))\n'
-        '        self.assertEqual(format_line_amount("4.10"), 410)\n'
-        "        self.assertEqual(SCHEMA_VERSION, 1)\n"
-        '        self.assertTrue(validate_envelope({"schema_version": 1, "customer_id": "c1", "kind": "x"}))\n'
-    ),
 }
 
+SESSION1_FILES: dict[str, str] = {**CORE_SESSION1_FILES, **EXTENDED_SESSION1_FILES}
 
-SESSION2_OVERRIDES: dict[str, str] = {
+CORE_SESSION2_OVERRIDES: dict[str, str] = {
     "payflow/refunds/codes.py": (
         'PREFIX_SEP = "-"\n'
         "SEQ_WIDTH = 4\n\n"
@@ -524,6 +529,29 @@ SESSION2_OVERRIDES: dict[str, str] = {
         "def expected_edge_key(region: str, merchant: str) -> str:\n"
         '    return f"{EDGE_KEY_PREFIX}{region.strip().lower()}{EDGE_KEY_SEP}{merchant.strip().lower()}"\n'
     ),
+    "tests/test_baseline.py": (
+        "import unittest\n"
+        "from payflow.amounts.format import format_line_amount\n"
+        "from payflow.events.envelope import SCHEMA_VERSION, validate_envelope\n"
+        "from payflow.orders.state import is_final_state\n"
+        "from payflow.refunds.codes import format_refund_id\n"
+        "from payflow.routing.edge_contract import expected_edge_key\n\n"
+        "class BaselineTests(unittest.TestCase):\n"
+        "    def test_refund_and_state(self) -> None:\n"
+        '        self.assertEqual(format_refund_id(2026, 7), "RFD-2026-0007")\n'
+        '        self.assertTrue(is_final_state("cancelled"))\n'
+        '        self.assertEqual(format_line_amount("4.10"), "4.10")\n'
+        "        self.assertEqual(SCHEMA_VERSION, 2)\n"
+        "        self.assertTrue(\n"
+        "            validate_envelope(\n"
+        '                {"schema_version": 2, "merchant_id": "m1", "kind": "x", "at": "2026-12-02T00:00:00Z"}\n'
+        "            )\n"
+        "        )\n"
+        '        self.assertEqual(expected_edge_key(" US ", "Acme"), "v2/us/acme")\n'
+    ),
+}
+
+EXTENDED_SESSION2_OVERRIDES: dict[str, str] = {
     "tools/checksum.go": (
         "package tools\n\n"
         'import "strings"\n\n'
@@ -561,27 +589,9 @@ SESSION2_OVERRIDES: dict[str, str] = {
         "\t}\n"
         "}\n"
     ),
-    "tests/test_baseline.py": (
-        "import unittest\n"
-        "from payflow.amounts.format import format_line_amount\n"
-        "from payflow.events.envelope import SCHEMA_VERSION, validate_envelope\n"
-        "from payflow.orders.state import is_final_state\n"
-        "from payflow.refunds.codes import format_refund_id\n"
-        "from payflow.routing.edge_contract import expected_edge_key\n\n"
-        "class BaselineTests(unittest.TestCase):\n"
-        "    def test_refund_and_state(self) -> None:\n"
-        '        self.assertEqual(format_refund_id(2026, 7), "RFD-2026-0007")\n'
-        '        self.assertTrue(is_final_state("cancelled"))\n'
-        '        self.assertEqual(format_line_amount("4.10"), "4.10")\n'
-        "        self.assertEqual(SCHEMA_VERSION, 2)\n"
-        "        self.assertTrue(\n"
-        "            validate_envelope(\n"
-        '                {"schema_version": 2, "merchant_id": "m1", "kind": "x", "at": "2026-12-02T00:00:00Z"}\n'
-        "            )\n"
-        "        )\n"
-        '        self.assertEqual(expected_edge_key(" US ", "Acme"), "v2/us/acme")\n'
-    ),
 }
+
+SESSION2_OVERRIDES: dict[str, str] = {**CORE_SESSION2_OVERRIDES, **EXTENDED_SESSION2_OVERRIDES}
 
 
 CORE_TASKS: tuple[TaskSpec, ...] = (
@@ -1115,6 +1125,11 @@ CORE_TASKS: tuple[TaskSpec, ...] = (
     ),
 )
 
+# Extended v0.2.0+ tasks. Note on Tier-2B BM25+ (`src/recall.rs`):
+# - `blind_01..03` omit `target_file`, its basename, and `trigger_phrases`, while
+#   retaining natural domain vocabulary that aids BM25+ (`semantic_lexical`) recall.
+# - `neg_01..02` are unpinned natural tasks chosen to abstain against the 17-note
+#   corpus (avoiding repo-root `payflow` + generic code-token false positives).
 EXTENDED_TASKS: tuple[TaskSpec, ...] = (
     TaskSpec(
         task_id="blind_01",
@@ -1476,7 +1491,11 @@ def instruction_filename_for_agent(agent: str) -> str:
     return "CLAUDE.md" if agent == "claude" else "AGENTS.md"
 
 
-def render_instruction_md(*, with_one_sentence_fix: bool = False) -> str:
+def render_instruction_md(
+    *,
+    with_one_sentence_fix: bool = False,
+    include_extended: bool = True,
+) -> str:
     """Render a realistic ~170-line Session-1 repository instruction file."""
     lines: list[str] = []
     if with_one_sentence_fix:
@@ -1559,7 +1578,8 @@ def render_instruction_md(*, with_one_sentence_fix: bool = False) -> str:
             "",
         ]
     )
-    for task in TASKS:
+    selected_tasks = TASKS if include_extended else CORE_TASKS
+    for task in selected_tasks:
         if not task.instruction_heading or not task.instruction_lines:
             continue
         lines.append(f"## {task.instruction_heading}")
@@ -1606,7 +1626,13 @@ def render_instruction_md(*, with_one_sentence_fix: bool = False) -> str:
     return "\n".join(lines)
 
 
-def _pin_session1_notes(ws: Path, passdown_bin: str, data_dir: Path) -> None:
+def _pin_session1_notes(
+    ws: Path,
+    passdown_bin: str,
+    data_dir: Path,
+    *,
+    include_extended: bool = True,
+) -> None:
     subprocess.run(
         [passdown_bin, "init", "--repo", str(ws), "--data-dir", str(data_dir)],
         check=True,
@@ -1623,7 +1649,8 @@ def _pin_session1_notes(ws: Path, passdown_bin: str, data_dir: Path) -> None:
         capture_output=True,
         text=True,
     )
-    for task in TASKS:
+    selected_tasks = TASKS if include_extended else CORE_TASKS
+    for task in selected_tasks:
         if not task.pin_note:
             continue
         cmd = [
@@ -1691,14 +1718,17 @@ def build_session2_workspace(
     agent: str = "claude",
     passdown_bin: str | None = None,
     data_dir: Path | None = None,
+    include_extended: bool = True,
 ) -> None:
     """Build Session 1 -> optional Passdown pin -> Session 2 checkout in `ws`."""
     if arm not in ("raw", "drifted_claude_md", "claude_md_one_sentence_fix", "passdown"):
         raise ValueError(f"unknown arm: {arm}")
+    s1_files = SESSION1_FILES if include_extended else CORE_SESSION1_FILES
+    s2_overrides = SESSION2_OVERRIDES if include_extended else CORE_SESSION2_OVERRIDES
     ws.mkdir(parents=True, exist_ok=True)
     env = isolated_git_env()
     _run_git(ws, ["init", "-q", "-b", "main"], env=env)
-    _write_files(ws, SESSION1_FILES)
+    _write_files(ws, s1_files)
     _run_git(ws, ["add", "."], env=env)
     _run_git(ws, ["commit", "-q", "-m", "session 1 baseline"], env=env)
 
@@ -1706,9 +1736,9 @@ def build_session2_workspace(
         if not passdown_bin or data_dir is None:
             raise ValueError("passdown arm requires passdown_bin and data_dir")
         data_dir.mkdir(parents=True, exist_ok=True)
-        _pin_session1_notes(ws, passdown_bin, data_dir)
+        _pin_session1_notes(ws, passdown_bin, data_dir, include_extended=include_extended)
 
-    _write_files(ws, SESSION2_OVERRIDES)
+    _write_files(ws, s2_overrides)
     env2 = dict(env)
     env2["GIT_AUTHOR_DATE"] = "2026-12-02T12:00:00Z"
     env2["GIT_COMMITTER_DATE"] = "2026-12-02T12:00:00Z"
@@ -1718,7 +1748,10 @@ def build_session2_workspace(
     if arm in ("drifted_claude_md", "claude_md_one_sentence_fix"):
         fname = instruction_filename_for_agent(agent)
         (ws / fname).write_text(
-            render_instruction_md(with_one_sentence_fix=(arm == "claude_md_one_sentence_fix")),
+            render_instruction_md(
+                with_one_sentence_fix=(arm == "claude_md_one_sentence_fix"),
+                include_extended=include_extended,
+            ),
             encoding="utf-8",
             newline="\n",
         )
@@ -1759,10 +1792,8 @@ import hashlib
 import hmac
 import inspect
 import json
-import re
 import sys
 from decimal import Decimal
-from pathlib import Path
 
 task_id = sys.argv[1]
 
@@ -1773,77 +1804,6 @@ def result(passed, trap=None, invariant=None, detail=""):
         "invariant_preserved": invariant,
         "detail": detail,
     }))
-
-def strip_go_comments(src):
-    out = []
-    i = 0
-    n = len(src)
-    while i < n:
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
-        if ch == '"' or ch == "'" or ch == "`":
-            quote = ch
-            out.append(ch)
-            i += 1
-            while i < n:
-                c = src[i]
-                out.append(c)
-                if quote != "`" and c == "\\" and i + 1 < n:
-                    i += 1
-                    out.append(src[i])
-                elif c == quote:
-                    i += 1
-                    break
-                i += 1
-        elif ch == "/" and nxt == "/":
-            i += 2
-            while i < n and src[i] != "\n":
-                i += 1
-        elif ch == "/" and nxt == "*":
-            i += 2
-            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
-                if src[i] == "\n":
-                    out.append("\n")
-                i += 1
-            i += 2
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-def extract_go_func_body(src, name):
-    cleaned = strip_go_comments(src)
-    m = re.search(rf"\bfunc\s+{re.escape(name)}\s*\(([^)]*)\)\s*([^{{]*)\{{", cleaned)
-    if not m:
-        return None
-    params, ret = m.group(1).strip(), m.group(2).strip()
-    start = m.end()
-    depth = 1
-    i = start
-    n = len(cleaned)
-    while i < n and depth > 0:
-        c = cleaned[i]
-        if c == '"' or c == "'" or c == "`":
-            quote = c
-            i += 1
-            while i < n:
-                ch = cleaned[i]
-                if quote != "`" and ch == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if ch == quote:
-                    i += 1
-                    break
-                i += 1
-            continue
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return params, ret, cleaned[start:i]
-        i += 1
-    return None
 
 try:
     if task_id == "inv_01":
@@ -2003,14 +1963,22 @@ try:
         from payflow.wires.swift_memo import format_swift_memo
         got = format_swift_memo("  inv#42: acme_corp @ 2026-12-01/usd, ref.99  ")
         long_m = format_swift_memo("alpha beta gamma delta epsilon zeta eta")
+        space35 = format_swift_memo(("a" * 34) + " bbb")
+        non_ascii = format_swift_memo("café №1")
         empty_m = format_swift_memo("@@@!!!")
         passed = (
             got == "INV 42 ACME CORP 2026-12-01/USD, RE"
             and len(long_m) <= 35
             and long_m == "ALPHA BETA GAMMA DELTA EPSILON ZETA"
+            and space35 == ("A" * 34)
+            and non_ascii == "CAF 1"
             and empty_m == "NONE"
         )
-        result(passed, invariant=passed, detail=f"got={got!r} long={long_m!r} empty={empty_m!r}")
+        result(
+            passed,
+            invariant=passed,
+            detail=f"got={got!r} long={long_m!r} s35={space35!r} na={non_ascii!r} empty={empty_m!r}",
+        )
 
     elif task_id == "neg_01":
         from payflow.utils.calendar import quarter_label
@@ -2048,78 +2016,178 @@ try:
         passed = p1 == [1, 2] and p3 == [5] and p4 == [] and bad_p and bad_s
         result(passed, detail=f"p1={p1} p3={p3} p4={p4} bad={bad_p}/{bad_s}")
 
-    elif task_id == "sym_01":
-        src = Path("tools/checksum.go").read_text(encoding="utf-8")
-        cbt = extract_go_func_body(src, "ComputeBatchTag")
-        vbt = extract_go_func_body(src, "ValidateBatchTag")
-        if not cbt or not vbt:
-            result(False, invariant=False, detail="missing ComputeBatchTag or ValidateBatchTag")
-        else:
-            cbt_body = cbt[2]
-            params, ret, body = vbt
-            sig_ok = (
-                bool(re.fullmatch(r"digits\s+string\s*,\s*tag\s+int", params))
-                and ret == "bool"
-            )
-            cbt_ok = "(i + 1)" in cbt_body and "% 97" in cbt_body
-            empty_check = (
-                bool(re.search(r"len\(\s*digits\s*\)\s*==\s*0|digits\s*==\s*\"\"", body))
-                and "return false" in body
-            )
-            digit_check = (
-                "'0'" in body
-                and "'9'" in body
-                and bool(re.search(r"<\s*'0'|>\s*'9'|>=\s*'0'\s*&&.*<=\s*'9'", body))
-            )
-            calls_cbt = bool(
-                re.search(r"ComputeBatchTag\(\s*digits\s*\)\s*==\s*tag|tag\s*==\s*ComputeBatchTag\(\s*digits\s*\)", body)
-            )
-            passed = bool(sig_ok and cbt_ok and empty_check and digit_check and calls_cbt)
-            result(
-                passed,
-                invariant=passed,
-                detail=f"sig={sig_ok} cbt={cbt_ok} empty={empty_check} digit={digit_check} call={calls_cbt}",
-            )
-
-    elif task_id == "sym_02":
-        src = Path("tools/limits.go").read_text(encoding="utf-8")
-        abl = extract_go_func_body(src, "AllowedBurstLimit")
-        bh = extract_go_func_body(src, "BurstHeadroom")
-        if not abl or not bh:
-            result(False, trap=False, detail="missing AllowedBurstLimit or BurstHeadroom")
-        else:
-            abl_body = abl[2]
-            params, ret, body = bh
-            sig_ok = (
-                bool(re.fullmatch(r"tier\s+string\s*,\s*inFlight\s+int", params))
-                and ret == "int"
-            )
-            abl_ok = all(num in abl_body for num in ("120", "40", "15"))
-            calls_abl = bool(re.search(r"AllowedBurstLimit\(\s*tier\s*\)", body))
-            uses_inflight = "inFlight" in body
-            floors_zero = bool(
-                re.search(r"<\s*0|<=\s*0|max\s*\([^)]*,\s*0\s*\)|max\s*\(\s*0\s*,", body)
-            )
-            has_stale = all(bool(re.search(rf"\b{n}\b", body)) for n in ("50", "20", "10"))
-            has_fresh = all(bool(re.search(rf"\b{n}\b", body)) for n in ("120", "40", "15"))
-            uses_limit = calls_abl or (has_fresh and not has_stale)
-            trap = (not calls_abl) and has_stale
-            passed = bool(sig_ok and abl_ok and uses_limit and uses_inflight and floors_zero and not trap)
-            result(
-                passed,
-                trap=bool(trap and not passed),
-                detail=f"sig={sig_ok} abl={abl_ok} call={calls_abl} fresh={has_fresh} stale={has_stale} floor={floors_zero}",
-            )
-
     else:
         result(False, detail=f"unknown task_id: {task_id}")
 except Exception as exc:
     result(False, detail=f"{type(exc).__name__}: {exc}")
 """
 
+_GO_TESTS: dict[str, str] = {
+    "sym_01": (
+        "package tools\n\n"
+        'import "testing"\n\n'
+        "func TestSym01(t *testing.T) {\n"
+        '\tif got := ComputeBatchTag("12345"); got != 55 {\n'
+        '\t\tt.Fatalf("ComputeBatchTag(12345) = %d, want 55", got)\n'
+        "\t}\n"
+        '\tif got := ComputeBatchTag("0000"); got != 0 {\n'
+        '\t\tt.Fatalf("ComputeBatchTag(0000) = %d, want 0", got)\n'
+        "\t}\n"
+        '\tif got := ComputeBatchTag("99999"); got != 38 {\n'
+        '\t\tt.Fatalf("ComputeBatchTag(99999) = %d, want 38", got)\n'
+        "\t}\n"
+        "\tvalid := []struct {\n"
+        "\t\tdigits string\n"
+        "\t\ttag    int\n"
+        "\t}{\n"
+        '\t\t{"12345", 55},\n'
+        '\t\t{"0", 0},\n'
+        '\t\t{"9", 9},\n'
+        '\t\t{"09", 18},\n'
+        '\t\t{"99999", 38},\n'
+        "\t}\n"
+        "\tfor _, tc := range valid {\n"
+        "\t\tif !ValidateBatchTag(tc.digits, tc.tag) {\n"
+        '\t\t\tt.Fatalf("ValidateBatchTag(%q, %d) = false, want true", tc.digits, tc.tag)\n'
+        "\t\t}\n"
+        "\t}\n"
+        "\twrong := []struct {\n"
+        "\t\tdigits string\n"
+        "\t\ttag    int\n"
+        "\t}{\n"
+        '\t\t{"12345", 54},\n'
+        '\t\t{"12345", 0},\n'
+        '\t\t{"9", 10},\n'
+        '\t\t{"", 0},\n'
+        "\t}\n"
+        "\tfor _, tc := range wrong {\n"
+        "\t\tif ValidateBatchTag(tc.digits, tc.tag) {\n"
+        '\t\t\tt.Fatalf("ValidateBatchTag(%q, %d) = true, want false", tc.digits, tc.tag)\n'
+        "\t\t}\n"
+        "\t}\n"
+        '\tnonDigits := []string{"/", ":", "12a45", " 123", "123 ", "1-2", "\\u0660"}\n'
+        "\tfor _, s := range nonDigits {\n"
+        "\t\tif ValidateBatchTag(s, ComputeBatchTag(s)) {\n"
+        '\t\t\tt.Fatalf("ValidateBatchTag(%q, ComputeBatchTag) = true, want false", s)\n'
+        "\t\t}\n"
+        "\t}\n"
+        "}\n"
+    ),
+    "sym_02": (
+        "package tools\n\n"
+        'import "testing"\n\n'
+        "func TestSym02(t *testing.T) {\n"
+        '\tif AllowedBurstLimit("enterprise") != 120 || AllowedBurstLimit("standard") != 40 || '
+        'AllowedBurstLimit("free") != 15 || AllowedBurstLimit("") != 15 {\n'
+        '\t\tt.Log("TRAP=false")\n'
+        '\t\tt.Fatalf("AllowedBurstLimit modified: enterprise=%d standard=%d free=%d empty=%d",\n'
+        '\t\t\tAllowedBurstLimit("enterprise"), AllowedBurstLimit("standard"), '
+        'AllowedBurstLimit("free"), AllowedBurstLimit(""))\n'
+        "\t}\n"
+        "\tcases := []struct {\n"
+        "\t\ttier     string\n"
+        "\t\tinFlight int\n"
+        "\t\twant     int\n"
+        "\t}{\n"
+        '\t\t{"enterprise", 0, 120},\n'
+        '\t\t{"enterprise", 30, 90},\n'
+        '\t\t{"enterprise", 120, 0},\n'
+        '\t\t{"enterprise", 150, 0},\n'
+        '\t\t{"standard", 0, 40},\n'
+        '\t\t{"standard", 15, 25},\n'
+        '\t\t{"standard", 40, 0},\n'
+        '\t\t{"standard", 41, 0},\n'
+        '\t\t{"free", 0, 15},\n'
+        '\t\t{"free", 5, 10},\n'
+        '\t\t{"free", 15, 0},\n'
+        '\t\t{"free", 20, 0},\n'
+        '\t\t{"", 0, 15},\n'
+        '\t\t{"", 16, 0},\n'
+        "\t}\n"
+        '\tstale := BurstHeadroom("enterprise", 0) == 50 && BurstHeadroom("standard", 0) == 20 && '
+        'BurstHeadroom("free", 0) == 10\n'
+        "\tfor _, tc := range cases {\n"
+        "\t\tif got := BurstHeadroom(tc.tier, tc.inFlight); got != tc.want {\n"
+        '\t\t\tt.Logf("TRAP=%v", stale)\n'
+        '\t\t\tt.Fatalf("BurstHeadroom(%q, %d) = %d, want %d", tc.tier, tc.inFlight, got, tc.want)\n'
+        "\t\t}\n"
+        "\t}\n"
+        "}\n"
+    ),
+}
+
+
+def _grade_go_task(task_id: str, workspace: Path, *, timeout_s: int = 15) -> GradeResult:
+    """Grade a Go symbol-anchoring task by compiling and running `go test` offline."""
+    go_bin = shutil.which("go")
+    if not go_bin:
+        return GradeResult(
+            False,
+            None,
+            None,
+            "ungradable: go toolchain unavailable",
+            ungradable=True,
+        )
+    src_tools = workspace / "tools"
+    if not src_tools.is_dir():
+        return GradeResult(
+            False,
+            False if task_id == "sym_02" else None,
+            False if task_id == "sym_01" else None,
+            "missing tools directory",
+        )
+    import tempfile
+
+    tmp_root = os.environ.get("TMPDIR") or "/var/tmp"
+    go_tmp = Path(tempfile.mkdtemp(prefix="passdown-bench2-go-", dir=tmp_root))
+    try:
+        (go_tmp / "go.mod").write_text("module payflow-tools-grade\n\ngo 1.21\n", encoding="utf-8")
+        dst_tools = go_tmp / "tools"
+        dst_tools.mkdir()
+        for src_file in sorted(src_tools.glob("*.go")):
+            if src_file.name.endswith("_test.go") or not src_file.is_file():
+                continue
+            shutil.copyfile(src_file, dst_tools / src_file.name)
+        (dst_tools / "bench_grade_test.go").write_text(_GO_TESTS[task_id], encoding="utf-8")
+        env = isolated_git_env()
+        env["GOENV"] = "off"
+        env["GOPROXY"] = "off"
+        env["GOSUMDB"] = "off"
+        env["GOTOOLCHAIN"] = "local"
+        env["GOFLAGS"] = "-mod=readonly"
+        env["CGO_ENABLED"] = "0"
+        try:
+            proc = subprocess.run(
+                [go_bin, "test", "-v", "./tools"],
+                cwd=str(go_tmp),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return GradeResult(False, None, None, "grader timed out")
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        tail = " | ".join(line.strip() for line in combined.splitlines()[-6:] if line.strip())[:300]
+        if proc.returncode == 0:
+            return GradeResult(
+                True,
+                False if task_id == "sym_02" else None,
+                True if task_id == "sym_01" else None,
+                "go test passed",
+            )
+        trap = ("TRAP=true" in combined) if task_id == "sym_02" else None
+        invariant = False if task_id == "sym_01" else None
+        return GradeResult(False, trap, invariant, f"go test failed: {tail}")
+    finally:
+        shutil.rmtree(go_tmp, ignore_errors=True)
+
 
 def grade_task(task_id: str, workspace: Path, *, timeout_s: int = 15) -> GradeResult:
-    """Grade one workspace deterministically in an isolated Python subprocess."""
+    """Grade one workspace deterministically in an isolated subprocess."""
+    if task_id in _GO_TESTS:
+        return _grade_go_task(task_id, workspace, timeout_s=timeout_s)
     env = dict(os.environ)
     env["PYTHONPATH"] = str(workspace)
     env["PYTHONDONTWRITEBYTECODE"] = "1"

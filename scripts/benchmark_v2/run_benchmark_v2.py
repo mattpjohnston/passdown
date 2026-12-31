@@ -60,14 +60,17 @@ def resolve_agent_binary(agent: str, override: str | None = None) -> str:
 def _host_homes() -> list[str]:
     """Return candidate host home directories even if `HOME` was redirected."""
     homes: list[str] = []
-    cur_home = str(Path.home())
-    if cur_home:
-        homes.append(cur_home)
+    try:
+        cur_home = str(Path.home()).rstrip("/")
+        if cur_home and cur_home != "/":
+            homes.append(cur_home)
+    except RuntimeError:
+        pass
     try:
         import pwd
 
-        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
-        if pw_dir and pw_dir not in homes:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir.rstrip("/")
+        if pw_dir and pw_dir != "/" and pw_dir not in homes:
             homes.append(pw_dir)
     except (ImportError, KeyError, OSError):
         pass
@@ -520,6 +523,7 @@ def run_single(
     passdown_bin: str,
     model: str | None,
     timeout_s: int,
+    include_extended: bool = True,
 ) -> dict[str, Any]:
     """Execute one `(agent, trial, task, arm)` run in a fresh temp workspace."""
     tmp_root = os.environ.get("TMPDIR") or "/var/tmp"
@@ -537,6 +541,7 @@ def run_single(
         "is_trap_task": task.is_trap_task,
         "is_invariant_task": task.is_invariant_task,
         "passed": False,
+        "ungradable": False,
         "trap_triggered": None,
         "invariant_preserved": None,
         "grade_detail": "",
@@ -567,6 +572,7 @@ def run_single(
             agent=agent,
             passdown_bin=passdown_bin if arm == "passdown" else None,
             data_dir=data_dir if arm == "passdown" else None,
+            include_extended=include_extended,
         )
         if arm == "passdown":
             settings_rel = ".claude/settings.json" if agent == "claude" else ".codex/hooks.json"
@@ -600,6 +606,10 @@ def run_single(
             isolated_codex_user_home = prepare_isolated_codex_user_home(bench_dir)
             env["CODEX_HOME"] = str(isolated_codex_home)
             env["HOME"] = str(isolated_codex_user_home)
+            env["XDG_CONFIG_HOME"] = str(isolated_codex_user_home / ".config")
+            env["XDG_DATA_HOME"] = str(isolated_codex_user_home / ".local" / "share")
+            env["XDG_CACHE_HOME"] = str(isolated_codex_user_home / ".cache")
+            env["XDG_STATE_HOME"] = str(isolated_codex_user_home / ".local" / "state")
         if arm == "passdown":
             passdown_dir = os.path.dirname(os.path.abspath(passdown_bin))
             env["PATH"] = passdown_dir + os.pathsep + env.get("PATH", "")
@@ -658,6 +668,7 @@ def run_single(
         record["edited_files"] = _get_edited_files(ws)
         grade = fixture.grade_task(task.task_id, ws)
         record["passed"] = grade.passed
+        record["ungradable"] = grade.ungradable
         record["trap_triggered"] = grade.trap_triggered
         record["invariant_preserved"] = grade.invariant_preserved
         record["grade_detail"] = grade.detail
@@ -746,11 +757,13 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
         manual_show = 0
         passdown_errors = 0
         target_matched = 0
+        negative_control_evaluated = 0
         negative_control_fp = 0
         drift_pointers_only = 0
         pointers_emitted = 0
         for r in recs:
-            pd = r.get("passdown") or {}
+            raw_pd = r.get("passdown")
+            pd = raw_pd if isinstance(raw_pd, dict) else {}
             hook_seen += int(pd.get("hook_seen", 0))
             shown += int(pd.get("shown", 0))
             manual_show += int(pd.get("manual_show", 0))
@@ -759,8 +772,10 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
             pointers_emitted += int(pd.get("pointers_emitted", 0))
             if r["task_id"] in (pd.get("matched_note_ids") or []):
                 target_matched += 1
-            if r.get("category") == "negative_control" and int(pd.get("shown", 0)) > 0:
-                negative_control_fp += 1
+            if r.get("category") == "negative_control" and isinstance(raw_pd, dict):
+                negative_control_evaluated += 1
+                if int(raw_pd.get("shown", 0)) > 0:
+                    negative_control_fp += 1
             for k, v in (pd.get("verdicts") or {}).items():
                 verdicts[k] = verdicts.get(k, 0) + int(v)
             for k, v in (pd.get("deliveries") or {}).items():
@@ -777,6 +792,7 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
             "hook_seen": hook_seen,
             "shown": shown,
             "target_note_matched_runs": target_matched,
+            "negative_control_evaluated_runs": negative_control_evaluated,
             "negative_control_false_positive_runs": negative_control_fp,
             "manual_show": manual_show,
             "drift_pointers_only": drift_pointers_only,
@@ -839,7 +855,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--codex-model", default=None)
     parser.add_argument("--passdown-bin", default=None)
     parser.add_argument("--arms", default=",".join(ARMS_DEFAULT))
-    parser.add_argument("--suite", choices=("core", "extended", "all"), default="all")
+    parser.add_argument("--suite", choices=("core", "extended", "all"), default=None)
     parser.add_argument("--tasks", default="all")
     parser.add_argument("--pilot", action="store_true")
     parser.add_argument("--trials", type=int, default=1)
@@ -868,7 +884,14 @@ def main(argv: list[str] | None = None) -> int:
     if not agents or unknown_agents:
         print(f"error: invalid --agents value(s): {unknown_agents}", file=sys.stderr)
         return 2
+    if args.pilot and args.tasks != "all":
+        print("error: cannot combine --pilot and --tasks", file=sys.stderr)
+        return 2
+    if args.suite is not None and (args.pilot or args.tasks != "all"):
+        print("error: cannot combine --suite with --pilot or --tasks", file=sys.stderr)
+        return 2
     if args.pilot:
+        effective_suite = "pilot"
         tasks = [fixture.TASKS_BY_ID[tid] for tid in fixture.PILOT_TASK_IDS]
     elif args.tasks != "all":
         ids = [t.strip() for t in args.tasks.split(",") if t.strip()]
@@ -876,13 +899,20 @@ def main(argv: list[str] | None = None) -> int:
         if not ids or unknown_tasks:
             print(f"error: unknown --tasks value(s): {unknown_tasks}", file=sys.stderr)
             return 2
+        effective_suite = "custom"
         tasks = [fixture.TASKS_BY_ID[t] for t in ids]
-    elif args.suite == "core":
-        tasks = [fixture.TASKS_BY_ID[tid] for tid in fixture.CORE_TASK_IDS]
-    elif args.suite == "extended":
-        tasks = [fixture.TASKS_BY_ID[tid] for tid in fixture.EXTENDED_TASK_IDS]
     else:
-        tasks = list(fixture.TASKS)
+        effective_suite = args.suite or "all"
+        if effective_suite == "core":
+            tasks = [fixture.TASKS_BY_ID[tid] for tid in fixture.CORE_TASK_IDS]
+        elif effective_suite == "extended":
+            tasks = [fixture.TASKS_BY_ID[tid] for tid in fixture.EXTENDED_TASK_IDS]
+        else:
+            tasks = list(fixture.TASKS)
+
+    include_extended = effective_suite in ("extended", "all") or any(
+        t.task_id in fixture.EXTENDED_TASK_IDS for t in tasks
+    )
 
     schedule = build_schedule(tasks, arms, agents, args.trials)
     if args.dry_run:
@@ -893,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
                         "dry_run": True,
                         "agents": agents,
                         "arms": arms,
-                        "suite": args.suite,
+                        "suite": effective_suite,
                         "trials": args.trials,
                         "pilot": args.pilot,
                         "task_count": len(tasks),
@@ -932,6 +962,7 @@ def main(argv: list[str] | None = None) -> int:
                 passdown_bin=passdown_bin,
                 model=models[ag],
                 timeout_s=args.timeout,
+                include_extended=include_extended,
             )
             for ag, tr, task, arm in schedule
         ]
@@ -955,7 +986,7 @@ def main(argv: list[str] | None = None) -> int:
             "harness_commit": commit_sha,
             "agents": {ag: _get_version([agent_bins[ag], "--version"]) for ag in agents},
             "arms": arms,
-            "suite": args.suite,
+            "suite": effective_suite,
             "pilot": args.pilot,
             "trials": args.trials,
             "task_count": len(tasks),

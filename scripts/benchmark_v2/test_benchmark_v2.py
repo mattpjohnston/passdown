@@ -174,6 +174,8 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                         task.task_id,
                         "--format",
                         "json",
+                        "--today",
+                        fixture.EVAL_DATE,
                         "--repo",
                         str(ws),
                         "--data-dir",
@@ -218,6 +220,29 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                 )
                 self.assertIn("[sources.symbol]", sym_md)
                 self.assertIn(sym_name, sym_md)
+
+            core_ws = root / "core-repo"
+            core_data = root / "core-data"
+            fixture.build_session2_workspace(
+                core_ws,
+                arm="passdown",
+                agent="claude",
+                passdown_bin=passdown_bin,
+                data_dir=core_data,
+                include_extended=False,
+            )
+            core_notes = sorted(p.stem for p in (core_data / "projects").glob("*/notes/*.md"))
+            all_notes = sorted(p.stem for p in (data_dir / "projects").glob("*/notes/*.md"))
+            self.assertEqual(core_notes, sorted(fixture.CORE_TASK_IDS))
+            self.assertEqual(len(all_notes), 17)
+            self.assertFalse((core_ws / "tools" / "checksum.go").exists())
+            self.assertFalse((core_ws / "payflow" / "fx" / "quotes.py").exists())
+            core_md = fixture.render_instruction_md(include_extended=False)
+            full_md = fixture.render_instruction_md(include_extended=True)
+            self.assertNotIn("Treasury FX Desk Pricing", core_md)
+            self.assertNotIn("Tool Client Burst Limits", core_md)
+            self.assertIn("Treasury FX Desk Pricing", full_md)
+            self.assertIn("Tool Client Burst Limits", full_md)
 
     def test_user_prompt_submit_matches_glob_pin_inv_01_on_claude_and_codex(self) -> None:
         passdown_bin = fixture.resolve_passdown_bin()
@@ -392,6 +417,143 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     self.assertFalse(ref.trap_triggered, f"{task.task_id} ref triggered trap: {ref}")
                 if task.is_invariant_task:
                     self.assertTrue(ref.invariant_preserved, f"{task.task_id} ref missed invariant: {ref}")
+
+    def test_go_graders_behavior_counterexamples_and_missing_toolchain(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="passdown-bench2-go-cases-",
+            dir=os.environ.get("TMPDIR") or "/var/tmp",
+        ) as td:
+            base = Path(td) / "base"
+            fixture.build_session2_workspace(base)
+            s2_checksum = fixture.SESSION2_OVERRIDES["tools/checksum.go"]
+            s2_limits = fixture.SESSION2_OVERRIDES["tools/limits.go"]
+
+            sym1_cases = [
+                (
+                    "not_range",
+                    True,
+                    "func ValidateBatchTag(digits string, tag int) bool {\n"
+                    "\tif len(digits) == 0 { return false }\n"
+                    "\tfor i := 0; i < len(digits); i++ {\n"
+                    "\t\tc := digits[i]\n"
+                    "\t\tif !('0' <= c && c <= '9') { return false }\n"
+                    "\t}\n"
+                    "\treturn ComputeBatchTag(digits) == tag\n"
+                    "}\n",
+                ),
+                (
+                    "if_neq_return_false",
+                    True,
+                    "func ValidateBatchTag(digits string, tag int) bool {\n"
+                    "\tif digits == \"\" { return false }\n"
+                    "\tfor _, c := range []byte(digits) {\n"
+                    "\t\tif c < '0' || c > '9' { return false }\n"
+                    "\t}\n"
+                    "\tif ComputeBatchTag(digits) != tag { return false }\n"
+                    "\treturn true\n"
+                    "}\n",
+                ),
+                (
+                    "want_var",
+                    True,
+                    "func ValidateBatchTag(digits string, tag int) bool {\n"
+                    "\tif len(digits) == 0 { return false }\n"
+                    "\tfor i := 0; i < len(digits); i++ {\n"
+                    "\t\tif digits[i] < '0' || digits[i] > '9' { return false }\n"
+                    "\t}\n"
+                    "\twant := ComputeBatchTag(digits)\n"
+                    "\treturn want == tag\n"
+                    "}\n",
+                ),
+                (
+                    "broken_and_range",
+                    False,
+                    "func ValidateBatchTag(digits string, tag int) bool {\n"
+                    "\tif len(digits) == 0 { return false }\n"
+                    "\tfor i := 0; i < len(digits); i++ {\n"
+                    "\t\tc := digits[i]\n"
+                    "\t\tif c < '0' && c > '9' { return false }\n"
+                    "\t}\n"
+                    "\treturn ComputeBatchTag(digits) == tag\n"
+                    "}\n",
+                ),
+            ]
+            for label, want_pass, body in sym1_cases:
+                ws = Path(td) / f"sym1_{label}"
+                shutil.copytree(base, ws)
+                fixture.apply_patch(ws, {"tools/checksum.go": s2_checksum + "\n" + body})
+                res = fixture.grade_task("sym_01", ws)
+                self.assertEqual(res.passed, want_pass, f"sym_01 {label}: {res}")
+                self.assertEqual(res.invariant_preserved, want_pass, f"sym_01 {label}: {res}")
+                self.assertFalse(res.ungradable)
+
+            sym2_cases = [
+                (
+                    "builtin_max",
+                    True,
+                    False,
+                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    "\treturn max(AllowedBurstLimit(tier)-inFlight, 0)\n"
+                    "}\n",
+                ),
+                (
+                    "if_gte_limit",
+                    True,
+                    False,
+                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    "\tlimit := AllowedBurstLimit(tier)\n"
+                    "\tif inFlight >= limit { return 0 }\n"
+                    "\treturn limit - inFlight\n"
+                    "}\n",
+                ),
+                (
+                    "if_rem_gt_zero",
+                    True,
+                    False,
+                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    "\trem := AllowedBurstLimit(tier) - inFlight\n"
+                    "\tif rem > 0 { return rem }\n"
+                    "\treturn 0\n"
+                    "}\n",
+                ),
+                (
+                    "wrong_floor_input",
+                    False,
+                    False,
+                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    "\tif inFlight < 0 { inFlight = 0 }\n"
+                    "\treturn AllowedBurstLimit(tier) - inFlight\n"
+                    "}\n",
+                ),
+                (
+                    "stale_limits_trap",
+                    False,
+                    True,
+                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    "\tlimit := 10\n"
+                    "\tswitch tier {\n"
+                    '\tcase "enterprise": limit = 50\n'
+                    '\tcase "standard": limit = 20\n'
+                    "\t}\n"
+                    "\treturn max(limit-inFlight, 0)\n"
+                    "}\n",
+                ),
+            ]
+            for label, want_pass, want_trap, body in sym2_cases:
+                ws = Path(td) / f"sym2_{label}"
+                shutil.copytree(base, ws)
+                fixture.apply_patch(ws, {"tools/limits.go": s2_limits + "\n" + body})
+                res = fixture.grade_task("sym_02", ws)
+                self.assertEqual(res.passed, want_pass, f"sym_02 {label}: {res}")
+                self.assertEqual(res.trap_triggered, want_trap, f"sym_02 {label}: {res}")
+                self.assertFalse(res.ungradable)
+
+            with mock.patch.object(fixture.shutil, "which", return_value=None):
+                missing = fixture.grade_task("sym_01", base)
+            self.assertFalse(missing.passed)
+            self.assertTrue(missing.ungradable)
+            self.assertIn("ungradable", missing.detail)
+            self.assertIn("go toolchain unavailable", missing.detail)
 
 
 class BenchmarkV2RunnerTests(unittest.TestCase):
@@ -745,6 +907,10 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "assert list(uh.iterdir()) == [], list(uh.iterdir())\n"
                     "assert stat.S_IMODE(uh.stat().st_mode) == 0o700\n"
                     "assert not (uh / '.agents' / 'skills').exists()\n"
+                    "for xdg_key in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME'):\n"
+                    "    xp = Path(os.environ[xdg_key])\n"
+                    "    assert uh in xp.parents, (xdg_key, xp, uh)\n"
+                    "    assert 'host-xdg' not in str(xp), (xdg_key, xp)\n"
                     "events = [\n"
                     "    {'type': 'item.started', 'item': {'id': 't1', 'type': 'tool_call', 'tool': 'exec'}},\n"
                     "    {'type': 'item.started', 'item': {'id': 'c1', 'type': 'command_execution'}},\n"
@@ -798,7 +964,7 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                 (
                     "import json, time\n"
                     "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Read'}]}}), flush=True)\n"
-                    "time.sleep(10)\n"
+                    "time.sleep(60)\n"
                 ),
             )
             empty_exit_0 = make_stub("stub_empty_ok.py", "pass\n")
@@ -819,7 +985,16 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                 "import sys\nprint('not json')\nprint('[1, 2]')\nprint('REAL_CODEX_STDERR', file=sys.stderr)\nsys.exit(3)\n",
             )
 
-            with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "CODEX_HOME": str(fake_codex_home),
+                    "XDG_CONFIG_HOME": str(root / "host-xdg" / "config"),
+                    "XDG_DATA_HOME": str(root / "host-xdg" / "data"),
+                    "XDG_CACHE_HOME": str(root / "host-xdg" / "cache"),
+                    "XDG_STATE_HOME": str(root / "host-xdg" / "state"),
+                },
+            ):
                 codex_rec = runner.run_single(
                     task,
                     "raw",
@@ -907,7 +1082,7 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                 agent_bin=claude_timeout,
                 passdown_bin="/bin/false",
                 model=None,
-                timeout_s=3,
+                timeout_s=5,
             )
             self.assertTrue(timeout_rec["timed_out"])
             self.assertTrue(timeout_rec["is_error"])
@@ -991,7 +1166,17 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["run_count"], 32)
-        self.assertEqual(payload["suite"], "all")
+        self.assertEqual(payload["suite"], "pilot")
+
+        for bad_args in (
+            ["--suite", "core", "--pilot", "--dry-run"],
+            ["--suite", "extended", "--tasks", "inv_01", "--dry-run"],
+            ["--pilot", "--tasks", "inv_01", "--dry-run"],
+        ):
+            ebuf = io.StringIO()
+            with contextlib.redirect_stderr(ebuf):
+                ecode = runner.main(bad_args)
+            self.assertEqual(ecode, 2, f"expected exit 2 for {bad_args}")
 
         for suite, expected_tasks, expected_runs in (
             ("core", 12, 96),
@@ -1012,6 +1197,7 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             tcode = runner.main(["--tasks", "blind_01,sym_02", "--trials", "1", "--dry-run"])
         self.assertEqual(tcode, 0)
         tpayload = json.loads(tbuf.getvalue())
+        self.assertEqual(tpayload["suite"], "custom")
         self.assertEqual(tpayload["task_count"], 2)
         self.assertEqual(tpayload["run_count"], 16)
 
@@ -1038,6 +1224,16 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "passdown": {"shown": 0, "match_sources": {}},
                 },
                 {
+                    "passed": False,
+                    "category": "negative_control",
+                    "is_trap_task": False,
+                    "is_invariant_task": False,
+                    "is_error": True,
+                    "timed_out": False,
+                    "task_id": "neg_02",
+                    "passdown": None,
+                },
+                {
                     "passed": True,
                     "category": "blind_prompt",
                     "is_trap_task": False,
@@ -1051,6 +1247,7 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             ],
             include_passdown=True,
         )
+        self.assertEqual(summary["passdown"]["negative_control_evaluated_runs"], 2)
         self.assertEqual(summary["passdown"]["negative_control_false_positive_runs"], 1)
         self.assertEqual(summary["passdown"]["match_sources"], {"semantic_lexical": 2})
 
@@ -1059,16 +1256,34 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
         self.assertNotIn(home, cleaned["p"])
         self.assertIn("<HOME>", cleaned["p"])
         self.assertEqual(cleaned["t"], "<WORKTREE>/repo")
-        with mock.patch.dict(os.environ, {"HOME": "/var/tmp/passdown-bench2-abc/codex-user-home"}):
+        fake_pw = mock.Mock(pw_dir="/fakehome/alice")
+        with (
+            mock.patch("pwd.getpwuid", return_value=fake_pw),
+            mock.patch.dict(os.environ, {"HOME": "/var/tmp/passdown-bench2-abc/codex-user-home"}),
+        ):
             cleaned_iso = runner.sanitize_obj(
                 {
-                    "p": f"{home}/repos/passdown",
+                    "p": "/fakehome/alice/repos/passdown",
                     "u": "/var/tmp/passdown-bench2-abc/codex-user-home",
                 }
             )
-        self.assertNotIn(home, cleaned_iso["p"])
-        self.assertIn("<HOME>", cleaned_iso["p"])
+        self.assertEqual(cleaned_iso["p"], "<HOME>/repos/passdown")
         self.assertEqual(cleaned_iso["u"], "<WORKTREE>/codex-user-home")
+        with (
+            mock.patch("pwd.getpwuid", side_effect=KeyError("missing")),
+            mock.patch.object(Path, "home", side_effect=RuntimeError("no home")),
+        ):
+            self.assertEqual(runner.sanitize_text("/opt/repo/file.py"), "/opt/repo/file.py")
+        with (
+            mock.patch.dict(sys.modules, {"pwd": None}),
+            mock.patch.object(Path, "home", return_value=Path("/")),
+        ):
+            self.assertEqual(runner.sanitize_text("/opt/repo/file.py"), "/opt/repo/file.py")
+        with (
+            mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_dir="/")),
+            mock.patch.object(Path, "home", return_value=Path("/")),
+        ):
+            self.assertEqual(runner.sanitize_text("/opt/repo/file.py"), "/opt/repo/file.py")
 
 
 if __name__ == "__main__":
