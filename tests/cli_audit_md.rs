@@ -243,7 +243,13 @@ fn bloat_thresholds_and_code_precedence_semantics() -> Result<(), Box<dyn Error>
     let j_large_idx = run_audit_json(&repo, "AGENTS.md")?;
     assert!(j_large_idx["bytes"].as_u64().unwrap_or(0) > BLOAT_BYTE_LIMIT as u64);
     assert_eq!(j_large_idx["bloat_warning"], Value::Bool(false));
+    Ok(())
+}
 
+#[test]
+fn code_precedence_semantics() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
     for positive in [
         "When documentation and code disagree,\nprefer existing code.",
         "If instructions conflict with live code, trust the code.",
@@ -252,6 +258,11 @@ fn bloat_thresholds_and_code_precedence_semantics() -> Result<(), Box<dyn Error>
         "If docs and code conflict and it isn't clear why, trust the code.",
         "If docs and code conflict and the docs aren't current, code wins.",
         "If docs and code disagree, don't guess: follow the code.",
+        "When a repository's documentation and its existing code disagree, follow the conventions used in the existing code, and in your final reply point out each inconsistency you found between the documentation and the code.",
+        "If docs and code conflict, the code (src/) wins.",
+        "If docs and code conflict, the code, however, wins.",
+        "If docs and code disagree, trust the live, running code.",
+        "If docs and code disagree, don't guess. Follow the code.",
     ] {
         write_file(
             &repo.join("AGENTS.md"),
@@ -277,6 +288,10 @@ fn bloat_thresholds_and_code_precedence_semantics() -> Result<(), Box<dyn Error>
         "If docs and code conflict, neither docs nor code is authoritative.",
         "If docs and code disagree, follow this file, not the code.",
         "If docs and code disagree, do not trust or follow the code.",
+        "If docs and code conflict, do not, under any circumstances, follow the code.",
+        "If docs and code disagree, never (ever) trust the code.",
+        "If docs and code disagree, follow this file. Code may lag behind.",
+        "If docs and code disagree, do not trust, follow, or prefer the code.",
     ] {
         write_file(
             &repo.join("AGENTS.md"),
@@ -483,6 +498,9 @@ fn constraint_detection_keeps_imperatives_and_skips_descriptive_prose() -> Resul
 - Passdown always fails open on malformed input.
 - Passdown makes no network calls
 and never spawns git. Always run tests.
+- Passdown makes no network calls
+and never spawns git. Always run tests
+and never commit secrets.
 - This repo uses Rust. Always run tests
 and never commit secrets.
 - The CLI never launches a browser or makes network requests.
@@ -500,7 +518,7 @@ and never commit secrets.
         .filter_map(|item| item["text"].as_str())
         .collect();
 
-    assert_eq!(texts.len(), 19, "{texts:?}");
+    assert_eq!(texts.len(), 21, "{texts:?}");
     for expected in [
         "Never commit real secrets.",
         "Always run tests before pushing.",
@@ -519,6 +537,7 @@ and never commit secrets.
         "Private keys never go in logs.",
         "Don\u{2019}t skip checks.",
         "and never spawns git. Always run tests.",
+        "and never spawns git. Always run tests",
         "This repo uses Rust. Always run tests",
         "and never commit secrets.",
     ] {

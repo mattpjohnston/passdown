@@ -769,6 +769,11 @@ fn normalize_apostrophes_lower(text: &str) -> String {
     }
 }
 
+const HARD_BOUNDARY: &str = ";";
+const COMMA_BOUNDARY: &str = ",";
+const OPEN_PAREN: &str = "(";
+const CLOSE_PAREN: &str = ")";
+
 fn tokenize_precedence_words(lower: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = lower.as_bytes();
@@ -776,11 +781,26 @@ fn tokenize_precedence_words(lower: &str) -> Vec<&str> {
     let mut word_start: Option<usize> = None;
 
     while i < bytes.len() {
-        let ch_opt = lower[i..].chars().next();
-        let Some(ch) = ch_opt else {
+        let Some(ch) = lower[i..].chars().next() else {
             break;
         };
         if ch.is_ascii_alphanumeric() || ch == '\'' || ch == '.' {
+            // Treat sentence-ending `.` (followed by whitespace or EOF) as a hard boundary
+            // while keeping filenames like `AGENTS.md` or `src/foo.rs` intact.
+            let is_sentence_period = ch == '.'
+                && bytes.get(i + 1).is_none_or(u8::is_ascii_whitespace)
+                && word_start.is_some();
+            if is_sentence_period {
+                if let Some(start) = word_start.take() {
+                    let trimmed = lower[start..i].trim_matches('.');
+                    if !trimmed.is_empty() {
+                        out.push(trimmed);
+                    }
+                }
+                out.push(HARD_BOUNDARY);
+                i += 1;
+                continue;
+            }
             if word_start.is_none() {
                 word_start = Some(i);
             }
@@ -793,12 +813,17 @@ fn tokenize_precedence_words(lower: &str) -> Vec<&str> {
                 out.push(trimmed);
             }
         }
-        if matches!(ch, ',' | ';' | ':' | '(' | ')' | '\u{2014}') {
-            out.push(",");
-        } else if ch == '-' && bytes.get(i + 1) == Some(&b'-') {
-            out.push(",");
-            i += 2;
-            continue;
+        match ch {
+            ',' => out.push(COMMA_BOUNDARY),
+            ';' | ':' | '!' | '?' | '\u{2014}' => out.push(HARD_BOUNDARY),
+            '(' => out.push(OPEN_PAREN),
+            ')' => out.push(CLOSE_PAREN),
+            '-' if bytes.get(i + 1) == Some(&b'-') => {
+                out.push(HARD_BOUNDARY);
+                i += 2;
+                continue;
+            }
+            _ => {}
         }
         i += ch.len_utf8();
     }
@@ -924,40 +949,149 @@ fn is_precedence_verb(w: &str) -> bool {
     )
 }
 
-fn is_negated_before(words: &[&str], idx: usize, window: usize) -> bool {
-    let mut remaining = window;
-    let mut prev_was_coord = false;
-    for w in words[..idx].iter().rev() {
-        if *w == "," || is_doc_word(w) {
+fn is_negator(w: &str) -> bool {
+    matches!(
+        w,
+        "not"
+            | "never"
+            | "no"
+            | "don't"
+            | "dont"
+            | "won't"
+            | "doesn't"
+            | "shouldn't"
+            | "wouldn't"
+            | "couldn't"
+            | "wasn't"
+            | "weren't"
+            | "isn't"
+            | "aren't"
+            | "mustn't"
+            | "neither"
+            | "nor"
+            | "cannot"
+            | "can't"
+    )
+}
+
+fn skip_paren_backward(words: &[&str], pos: &mut usize) -> bool {
+    let mut depth = 0usize;
+    let mut scanned = 0usize;
+    loop {
+        if scanned >= 12 {
             return false;
         }
-        if matches!(
-            *w,
-            "not"
-                | "never"
-                | "no"
-                | "don't"
-                | "dont"
-                | "won't"
-                | "doesn't"
-                | "shouldn't"
-                | "wouldn't"
-                | "couldn't"
-                | "wasn't"
-                | "weren't"
-                | "isn't"
-                | "aren't"
-                | "mustn't"
-                | "neither"
-                | "nor"
-                | "cannot"
-                | "can't"
-        ) {
+        scanned += 1;
+        match words[*pos] {
+            CLOSE_PAREN => depth += 1,
+            OPEN_PAREN => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        if *pos == 0 {
+            return false;
+        }
+        *pos -= 1;
+    }
+}
+
+fn skip_paren_forward(words: &[&str], pos: &mut usize) -> bool {
+    let mut depth = 0usize;
+    let mut scanned = 0usize;
+    while *pos < words.len() {
+        if scanned >= 12 {
+            return false;
+        }
+        scanned += 1;
+        match words[*pos] {
+            OPEN_PAREN => depth += 1,
+            CLOSE_PAREN => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        *pos += 1;
+    }
+    false
+}
+
+fn skip_comma_aside_backward(words: &[&str], comma_idx: usize) -> Option<usize> {
+    if comma_idx == 0 {
+        return None;
+    }
+    let start_limit = comma_idx.saturating_sub(5);
+    let mut j = comma_idx - 1;
+    loop {
+        let w = words[j];
+        if matches!(w, HARD_BOUNDARY | OPEN_PAREN | CLOSE_PAREN)
+            || is_doc_word(w)
+            || is_precedence_verb(w)
+        {
+            return None;
+        }
+        if w == COMMA_BOUNDARY {
+            let inner = &words[j + 1..comma_idx];
+            if inner.is_empty()
+                || inner.first().is_some_and(|first| {
+                    matches!(*first, "and" | "or" | "but" | "if" | "when" | "while")
+                })
+            {
+                return None;
+            }
+            return Some(j);
+        }
+        if j == start_limit {
+            return None;
+        }
+        j -= 1;
+    }
+}
+
+fn is_negated_before(words: &[&str], idx: usize, window: usize) -> bool {
+    let mut remaining = window;
+    let mut steps_left = 12usize;
+    let mut prev_was_coord = false;
+    let mut prev_was_list_verb = false;
+    let mut pos = idx;
+    while pos > 0 && steps_left > 0 {
+        pos -= 1;
+        steps_left -= 1;
+        let w = words[pos];
+        if w == HARD_BOUNDARY || is_doc_word(w) {
+            return false;
+        }
+        if is_negator(w) {
             return true;
+        }
+        if w == CLOSE_PAREN {
+            if !skip_paren_backward(words, &mut pos) {
+                return false;
+            }
+            continue;
+        }
+        if w == COMMA_BOUNDARY {
+            if prev_was_coord || prev_was_list_verb {
+                prev_was_coord = true;
+                prev_was_list_verb = false;
+                continue;
+            }
+            if let Some(open_comma) = skip_comma_aside_backward(words, pos) {
+                pos = open_comma;
+                continue;
+            }
+            return false;
         }
         if is_precedence_verb(w) {
             if prev_was_coord {
                 prev_was_coord = false;
+                prev_was_list_verb = true;
                 continue;
             }
             return false;
@@ -966,17 +1100,56 @@ fn is_negated_before(words: &[&str], idx: usize, window: usize) -> bool {
             return false;
         }
         remaining -= 1;
-        prev_was_coord = matches!(*w, "or" | "and");
+        prev_was_coord = matches!(w, "or" | "and");
+        prev_was_list_verb = false;
     }
     false
 }
 
 fn first_object_is_code(after_verb: &[&str]) -> bool {
-    let end = after_verb.len().min(6);
-    for w in &after_verb[..end] {
+    let mut pos = 0usize;
+    let mut checked = 0usize;
+    while pos < after_verb.len() && checked < 12 {
+        let w = after_verb[pos];
+        if w == OPEN_PAREN {
+            if !skip_paren_forward(after_verb, &mut pos) {
+                return false;
+            }
+            pos += 1;
+            continue;
+        }
+        if w == COMMA_BOUNDARY {
+            let next = after_verb.get(pos + 1).copied();
+            if next.is_some_and(|n| {
+                matches!(
+                    n,
+                    HARD_BOUNDARY
+                        | "not"
+                        | "never"
+                        | "nor"
+                        | "neither"
+                        | "and"
+                        | "or"
+                        | "but"
+                        | "then"
+                        | "so"
+                        | "while"
+                        | "when"
+                        | "if"
+                        | "unless"
+                        | "rather"
+                        | "instead"
+                ) || is_precedence_verb(n)
+            }) {
+                return false;
+            }
+            pos += 1;
+            continue;
+        }
         if matches!(
-            *w,
-            "," | "over"
+            w,
+            HARD_BOUNDARY
+                | "over"
                 | "instead"
                 | "rather"
                 | "than"
@@ -987,22 +1160,40 @@ fn first_object_is_code(after_verb: &[&str]) -> bool {
                 | "never"
                 | "nor"
                 | "neither"
-        ) {
-            return false;
-        }
-        if is_doc_word(w) {
+        ) || is_doc_word(w)
+        {
             return false;
         }
         if is_code_noun(w) {
             return true;
         }
+        pos += 1;
+        checked += 1;
     }
     false
 }
 
 fn closest_subject_is_code(before_pred: &[&str]) -> bool {
-    for w in before_pred.iter().rev() {
-        if *w == "," || is_doc_word(w) {
+    let mut pos = before_pred.len();
+    let mut steps_left = 12usize;
+    while pos > 0 && steps_left > 0 {
+        pos -= 1;
+        steps_left -= 1;
+        let w = before_pred[pos];
+        if w == HARD_BOUNDARY || is_doc_word(w) {
+            return false;
+        }
+        if w == CLOSE_PAREN {
+            if !skip_paren_backward(before_pred, &mut pos) {
+                return false;
+            }
+            continue;
+        }
+        if w == COMMA_BOUNDARY {
+            if let Some(open_comma) = skip_comma_aside_backward(before_pred, pos) {
+                pos = open_comma;
+                continue;
+            }
             return false;
         }
         if is_code_noun(w) {
@@ -1702,12 +1893,13 @@ fn is_unterminated_descriptive_line(trimmed: &str, was_wrapped_desc: bool) -> bo
     if ends_sentence {
         return false;
     }
-    if was_wrapped_desc && is_continuation_line(trimmed) {
-        return true;
-    }
     let body = strip_bold_label(strip_list_marker(trimmed));
     let lower = normalize_apostrophes_lower(body);
-    let last_sentence = split_sentences(&lower).pop().unwrap_or(&lower);
+    let sentences = split_sentences(&lower);
+    if was_wrapped_desc && sentences.len() <= 1 && is_continuation_line(trimmed) {
+        return true;
+    }
+    let last_sentence = sentences.last().copied().unwrap_or(&lower);
     let raw_trimmed = last_sentence.trim_start();
     let cleaned = raw_trimmed.trim_start_matches(['"', '\'', '(', '`']);
     let words: Vec<&str> = cleaned
