@@ -7,6 +7,9 @@
 //! deadline (progress callback, 64 KiB chunk callback, and post-parse elapsed
 //! check — not an OS-preemptive timer). Trees containing `ERROR` or `MISSING`
 //! nodes fail closed.
+//!
+//! Note: anonymous `module.exports = class { ... }` is unsupported for method
+//! anchoring (use a named class, `exports.Name = class`, or `const Name = class`).
 
 use std::cell::Cell;
 use std::ops::ControlFlow;
@@ -19,7 +22,7 @@ use crate::section::sha256_normalized;
 use super::{
     check_depth, join_path_bounded, redact_candidate, redact_symbol, ByteSpan, LineIndex,
     ScanBudget, SymbolError, SymbolExtraction, SymbolLang, MAX_AMBIGUITY_CANDIDATES,
-    MAX_NESTING_DEPTH,
+    MAX_NESTING_DEPTH, MAX_SCAN_STEPS,
 };
 
 /// Cooperative wall-clock deadline enforced via progress callback, chunk reads,
@@ -89,7 +92,7 @@ fn ts_language(lang: SymbolLang) -> Language {
 fn parse_with_timeout(
     lang: SymbolLang,
     text: &str,
-    deadline: Instant,
+    budget: &mut ExtraBudget,
 ) -> Result<Tree, SymbolError> {
     let bytes = text.as_bytes();
     if bytes.len() > u32::MAX as usize {
@@ -97,6 +100,7 @@ fn parse_with_timeout(
             "source exceeds 32-bit parser byte offset limit".to_owned(),
         ));
     }
+    let deadline = budget.deadline;
     if Instant::now() >= deadline {
         return Err(SymbolError::ParseLimitExceeded(format!(
             "parse exceeded {} ms deadline",
@@ -108,9 +112,17 @@ fn parse_with_timeout(
     parser.set_language(&ts_lang).map_err(|err| {
         SymbolError::ParseLimitExceeded(format!("failed to configure parser: {err}"))
     })?;
+    let max_steps = budget.scan.remaining();
+    let steps = Cell::new(0usize);
+    let budget_exceeded = Cell::new(false);
     let timed_out = Cell::new(false);
     let mut progress_cb = |_state: &tree_sitter::ParseState| {
-        if Instant::now() >= deadline {
+        let next = steps.get().saturating_add(1);
+        steps.set(next);
+        if next > max_steps {
+            budget_exceeded.set(true);
+            ControlFlow::Break(())
+        } else if Instant::now() >= deadline {
             timed_out.set(true);
             ControlFlow::Break(())
         } else {
@@ -119,6 +131,12 @@ fn parse_with_timeout(
     };
     let options = ParseOptions::new().progress_callback(&mut progress_cb);
     let mut read_cb = |byte_offset: usize, _point: Point| -> &[u8] {
+        let next = steps.get().saturating_add(1);
+        steps.set(next);
+        if next > max_steps {
+            budget_exceeded.set(true);
+            return &[];
+        }
         if Instant::now() >= deadline {
             timed_out.set(true);
             return &[];
@@ -130,6 +148,14 @@ fn parse_with_timeout(
         rest.get(..end).unwrap_or(&[])
     };
     let parsed = parser.parse_with_options(&mut read_cb, None, Some(options));
+    let used_steps = steps.get();
+    budget.scan.charge(used_steps)?;
+    budget.ticks = budget.ticks.saturating_add(used_steps);
+    if budget_exceeded.get() {
+        return Err(SymbolError::ParseLimitExceeded(format!(
+            "scan exceeded {MAX_SCAN_STEPS} steps"
+        )));
+    }
     if timed_out.get() || Instant::now() >= deadline {
         return Err(SymbolError::ParseLimitExceeded(format!(
             "parse exceeded {} ms deadline",
@@ -137,10 +163,7 @@ fn parse_with_timeout(
         )));
     }
     parsed.ok_or_else(|| {
-        SymbolError::ParseLimitExceeded(format!(
-            "parse exceeded {} ms deadline",
-            PARSE_TIMEOUT.as_millis()
-        ))
+        SymbolError::ParseLimitExceeded("parser cancelled or failed before completion".to_owned())
     })
 }
 
@@ -172,8 +195,8 @@ fn validate_tree(tree: &Tree, budget: &mut ExtraBudget) -> Result<(), SymbolErro
 
 fn parse_and_validate(lang: SymbolLang, text: &str) -> Result<(Tree, ExtraBudget), SymbolError> {
     let deadline = Instant::now() + PARSE_TIMEOUT;
-    let tree = parse_with_timeout(lang, text, deadline)?;
     let mut budget = ExtraBudget::new(deadline);
+    let tree = parse_with_timeout(lang, text, &mut budget)?;
     validate_tree(&tree, &mut budget)?;
     Ok((tree, budget))
 }
@@ -847,6 +870,7 @@ impl JsWalkState<'_> {
                 }
             }
             "export_statement" => self.visit_export_statement(node, depth, budget)?,
+            "ambient_declaration" => self.visit_ambient_declaration(node, depth, budget)?,
             "lexical_declaration" | "variable_declaration" => {
                 self.visit_var_decl(node, depth, budget)?;
             }
@@ -870,7 +894,9 @@ impl JsWalkState<'_> {
             | "interface_declaration"
             | "type_alias_declaration"
             | "enum_declaration" => return Ok(self.visit_named_decl(node, kind, depth)),
-            "class" | "class_expression" if node.is_named() => self.visit_class_expr(node, depth),
+            "class" | "class_expression" if node.is_named() => {
+                return Ok(self.visit_class_expr(node, depth));
+            }
             "internal_module" => {
                 let span = consume_pending_span(&mut self.pending_span, depth, node);
                 if let Some(name_node) = node.child_by_field_name("name") {
@@ -879,13 +905,46 @@ impl JsWalkState<'_> {
                     push_child_scope(&mut self.scopes, depth, &name);
                 }
             }
-            "method_definition" => self.visit_method_def(node, depth),
+            "method_definition" => return Ok(self.visit_method_def(node, depth)),
             "variable_declarator" => self.visit_var_declarator(node, depth, budget)?,
             "assignment_expression" => self.visit_cjs_assignment(node, depth, budget)?,
             "comment" | "string" | "regex" | "jsx_text" if node.is_named() => return Ok(false),
             _ => {}
         }
         Ok(true)
+    }
+
+    fn wrap_decl_or_vars(
+        &mut self,
+        owner_depth: usize,
+        outer_start: usize,
+        outer_end: usize,
+        decl: Node<'_>,
+        budget: &mut ExtraBudget,
+    ) -> Result<(), SymbolError> {
+        let dk = decl.kind();
+        if is_js_decl_kind(dk) || dk == "ambient_declaration" {
+            self.pending_span = Some(PendingSpan {
+                owner_depth,
+                target_depth: owner_depth + 1,
+                node_id: decl.id(),
+                start_byte: outer_start,
+                end_byte: outer_end,
+            });
+        } else if matches!(dk, "lexical_declaration" | "variable_declaration") {
+            if count_named_kind(decl, "variable_declarator", budget)? == 1 {
+                self.pending_span = Some(PendingSpan {
+                    owner_depth,
+                    target_depth: owner_depth + 1,
+                    node_id: decl.id(),
+                    start_byte: outer_start,
+                    end_byte: outer_end,
+                });
+            } else {
+                self.export_prefix_starts.push((owner_depth, outer_start));
+            }
+        }
+        Ok(())
     }
 
     fn visit_export_statement(
@@ -895,30 +954,9 @@ impl JsWalkState<'_> {
         budget: &mut ExtraBudget,
     ) -> Result<(), SymbolError> {
         if let Some(decl) = node.child_by_field_name("declaration") {
-            let dk = decl.kind();
-            if is_js_decl_kind(dk) {
-                self.pending_span = Some(PendingSpan {
-                    owner_depth: depth,
-                    target_depth: depth + 1,
-                    node_id: decl.id(),
-                    start_byte: node.start_byte(),
-                    end_byte: node.end_byte(),
-                });
-            } else if matches!(dk, "lexical_declaration" | "variable_declaration") {
-                if count_named_kind(decl, "variable_declarator", budget)? == 1 {
-                    self.pending_span = Some(PendingSpan {
-                        owner_depth: depth,
-                        target_depth: depth + 1,
-                        node_id: decl.id(),
-                        start_byte: node.start_byte(),
-                        end_byte: node.end_byte(),
-                    });
-                } else {
-                    self.export_prefix_starts.push((depth, node.start_byte()));
-                }
-            }
+            self.wrap_decl_or_vars(depth, node.start_byte(), node.end_byte(), decl, budget)?;
         } else if let Some(val) = node.child_by_field_name("value") {
-            if is_js_decl_kind(val.kind()) {
+            if is_js_decl_kind(val.kind()) || val.kind() == "ambient_declaration" {
                 self.pending_span = Some(PendingSpan {
                     owner_depth: depth,
                     target_depth: depth + 1,
@@ -927,6 +965,19 @@ impl JsWalkState<'_> {
                     end_byte: node.end_byte(),
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn visit_ambient_declaration(
+        &mut self,
+        node: Node<'_>,
+        depth: usize,
+        budget: &mut ExtraBudget,
+    ) -> Result<(), SymbolError> {
+        let (outer_start, outer_end) = consume_pending_span(&mut self.pending_span, depth, node);
+        if let Some(inner) = first_non_comment_named_child(node, budget)? {
+            self.wrap_decl_or_vars(depth, outer_start, outer_end, inner, budget)?;
         }
         Ok(())
     }
@@ -1000,38 +1051,38 @@ impl JsWalkState<'_> {
         }
     }
 
-    fn visit_class_expr(&mut self, node: Node<'_>, depth: usize) {
+    fn visit_class_expr(&mut self, node: Node<'_>, depth: usize) -> bool {
         let matched_owner = self
             .pending_class_owner
             .as_ref()
             .is_some_and(|p| p.target_node_id == node.id());
         if matched_owner {
             self.pending_class_owner = None;
-        }
-        if matched_owner {
             self.class_frames.push(ClassFrame {
                 depth: None,
                 has_owner_name: true,
                 pending_decorator_start: None,
             });
-        } else if let Some(name_node) = node.child_by_field_name("name") {
-            let name = node_text(name_node, self.text);
-            push_child_scope(&mut self.scopes, depth, name);
-            self.class_frames.push(ClassFrame {
-                depth: None,
-                has_owner_name: !name.is_empty(),
-                pending_decorator_start: None,
-            });
-        } else {
-            self.class_frames.push(ClassFrame {
-                depth: None,
-                has_owner_name: false,
-                pending_decorator_start: None,
-            });
+            return true;
         }
+        if let Some(name_node) = node.child_by_field_name("name") {
+            let name = node_text(name_node, self.text);
+            if !name.is_empty() {
+                push_child_scope(&mut self.scopes, depth, name);
+                self.class_frames.push(ClassFrame {
+                    depth: None,
+                    has_owner_name: true,
+                    pending_decorator_start: None,
+                });
+                return true;
+            }
+        }
+        // Skip anonymous unassigned class subtrees so static blocks, field
+        // functions, or methods cannot leak into the enclosing scope.
+        false
     }
 
-    fn visit_method_def(&mut self, node: Node<'_>, depth: usize) {
+    fn visit_method_def(&mut self, node: Node<'_>, depth: usize) -> bool {
         let (has_owner, dec_start) = match self.class_frames.last_mut() {
             Some(frame) if frame.depth.is_some_and(|d| depth == d + 1) => {
                 (frame.has_owner_name, frame.pending_decorator_start.take())
@@ -1039,26 +1090,29 @@ impl JsWalkState<'_> {
             _ => (false, None),
         };
         if !has_owner {
-            return;
+            return false;
         }
-        if let Some(name_node) = node.child_by_field_name("name") {
-            if matches!(
-                name_node.kind(),
-                "property_identifier" | "private_property_identifier"
-            ) {
-                let name = node_text(name_node, self.text);
-                let start_byte = dec_start.unwrap_or_else(|| node.start_byte());
-                push_extra_symbol(
-                    self.lines,
-                    &self.scopes,
-                    name,
-                    None,
-                    (start_byte, node.end_byte()),
-                    &mut self.out,
-                );
-                push_child_scope(&mut self.scopes, depth, name);
-            }
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return false;
+        };
+        if !matches!(
+            name_node.kind(),
+            "property_identifier" | "private_property_identifier"
+        ) {
+            return false;
         }
+        let name = node_text(name_node, self.text);
+        let start_byte = dec_start.unwrap_or_else(|| node.start_byte());
+        push_extra_symbol(
+            self.lines,
+            &self.scopes,
+            name,
+            None,
+            (start_byte, node.end_byte()),
+            &mut self.out,
+        );
+        push_child_scope(&mut self.scopes, depth, name);
+        true
     }
 
     fn visit_var_declarator(
@@ -1456,6 +1510,13 @@ fn is_comment_only_jsx_expression(
     Ok(saw_comment)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsxTextState {
+    None,
+    AfterText,
+    NeedsSep,
+}
+
 struct JsNormState<'a> {
     text: &'a str,
     out: String,
@@ -1463,6 +1524,7 @@ struct JsNormState<'a> {
     prev_end_byte: Option<usize>,
     pending_newline: bool,
     prev_was_jsx_open_brace: bool,
+    jsx_text: JsxTextState,
     jsx_expr_depths: Vec<usize>,
     raw_state: Option<RawSliceState>,
 }
@@ -1487,7 +1549,7 @@ impl JsNormState<'_> {
                 self.out.push('\n');
             }
             self.pending_newline = false;
-        } else if !self.out.is_empty() && !self.out.ends_with('\n') && !suppress_space {
+        } else if !self.out.is_empty() && !self.out.ends_with([' ', '\n']) && !suppress_space {
             self.out.push(' ');
         }
     }
@@ -1513,6 +1575,9 @@ impl JsNormState<'_> {
             return Ok(false);
         }
         if kind == "jsx_expression" && is_comment_only_jsx_expression(node, budget)? {
+            if self.jsx_text == JsxTextState::AfterText {
+                self.jsx_text = JsxTextState::NeedsSep;
+            }
             return Ok(false);
         }
         if kind == "template_string" {
@@ -1523,6 +1588,7 @@ impl JsNormState<'_> {
                 false,
             );
             self.prev_was_jsx_open_brace = false;
+            self.jsx_text = JsxTextState::None;
             self.raw_state = Some(RawSliceState {
                 depth,
                 emit_pos: node.start_byte(),
@@ -1533,13 +1599,19 @@ impl JsNormState<'_> {
             return Ok(true);
         }
         if matches!(kind, "string" | "regex" | "jsx_text") {
-            if kind != "jsx_text" {
+            if kind == "jsx_text" {
+                if self.jsx_text == JsxTextState::NeedsSep {
+                    self.out.push('\x1f');
+                }
+                self.jsx_text = JsxTextState::AfterText;
+            } else {
                 self.emit_separator(
                     node.start_position().row,
                     node.start_byte(),
                     self.prev_was_jsx_open_brace,
                     false,
                 );
+                self.jsx_text = JsxTextState::None;
             }
             self.out.push_str(node_text(node, self.text));
             self.prev_was_jsx_open_brace = false;
@@ -1561,6 +1633,7 @@ impl JsNormState<'_> {
                 self.emit_separator(node.start_position().row, node.start_byte(), tight, tight);
                 self.out.push_str(slice);
                 self.prev_was_jsx_open_brace = is_jsx_open;
+                self.jsx_text = JsxTextState::None;
                 self.prev_end_row = Some(node.end_position().row);
                 self.prev_end_byte = Some(node.end_byte());
             }
@@ -1583,6 +1656,7 @@ fn normalize_js_like_spans(
         prev_end_byte: None,
         pending_newline: false,
         prev_was_jsx_open_brace: false,
+        jsx_text: JsxTextState::None,
         jsx_expr_depths: Vec::new(),
         raw_state: None,
     };
@@ -1594,9 +1668,6 @@ fn normalize_js_like_spans(
             state.prev_end_row = None;
             state.prev_end_byte = None;
             state.pending_newline = false;
-            if !state.out.is_empty() && !state.out.ends_with([' ', '\n']) {
-                state.out.push(' ');
-            }
         }
         let mut cursor = tree.walk();
         let root_depth = descend_to_covering_node(&mut cursor, (span_s, span_e), budget)?;

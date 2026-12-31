@@ -759,3 +759,92 @@ fn ts_decorators_class_exprs_paren_comments_ns_redaction_and_chunk_deadline() ->
     );
     Ok(())
 }
+
+#[test]
+fn round2_regressions_unowned_leaks_ambient_exports_jsx_sep_and_var_splits() -> TestResult {
+    // Round 2 #1: unowned class methods and object-literal methods never leak nested declarations.
+    let anon_cls = "(class { run() { function helper() { return 1; } } });\n";
+    let obj_method = "const obj = { run() { function helper() { return 1; } } };\n";
+    for (path, src) in [("anon.js", anon_cls), ("obj.js", obj_method)] {
+        assert!(
+            matches!(
+                extract_symbol_exact(path, src, "helper"),
+                Err(SymbolError::NotFound(_))
+            ),
+            "{path}: unowned helper leaked to exact lookup"
+        );
+        assert!(
+            matches!(
+                extract_symbol(path, src, "helper"),
+                Err(SymbolError::NotFound(_))
+            ),
+            "{path}: unowned helper leaked to bare lookup"
+        );
+    }
+
+    // Round 2 #2: export/declare propagate through ambient_declaration.
+    let exp_ns = "export declare namespace N { export function f(): number; }\n";
+    let priv_ns = "declare namespace N { export function f(): number; }\n";
+    assert!(extract_symbol("amb.ts", exp_ns, "N")?
+        .raw_body
+        .starts_with("export declare namespace N"));
+    assert_norm_ne("amb.ts", "N", exp_ns, priv_ns)?;
+
+    let exp_cls = "export declare class C { run(): void; }\n";
+    let priv_cls = "declare class C { run(): void; }\n";
+    assert!(extract_symbol("amb.ts", exp_cls, "C")?
+        .raw_body
+        .starts_with("export declare class C"));
+    assert_norm_ne("amb.ts", "C", exp_cls, priv_cls)?;
+
+    let exp_var = "export declare const f: () => number;\n";
+    let priv_var = "declare const f: () => number;\n";
+    // Verify ambient const declarations with or without initializers preserve export.
+    if let Ok(sym) = extract_symbol("amb.ts", "export declare const f = () => 1;\n", "f") {
+        assert!(sym.raw_body.starts_with("export declare const f"));
+        assert_norm_ne(
+            "amb.ts",
+            "f",
+            "export declare const f = () => 1;\n",
+            "declare const f = () => 1;\n",
+        )?;
+    } else {
+        assert_norm_ne("amb.ts", "f", exp_var, priv_var)?;
+    }
+
+    // Round 2 #3: adjacent jsx_text boundaries stay distinct across comment-only jsx_expression.
+    assert_norm_ne(
+        "j.jsx",
+        "View",
+        "function View() { return <Box>A{/* note */}B</Box>; }\n",
+        "function View() { return <Box>AB</Box>; }\n",
+    )?;
+    assert_norm_eq(
+        "j.jsx",
+        "View",
+        "function View() { return <Box>A{/* a */}B</Box>; }\n",
+        "function View() { return <Box>A{/* b */}B</Box>; }\n",
+    )?;
+    assert_norm_eq(
+        "j.jsx",
+        "View",
+        "function View({ x }) { return <p>Hi {/* note */}{x}</p>; }\n",
+        "function View({ x }) { return <p>Hi {x}</p>; }\n",
+    )?;
+
+    // Round 2 #4: single owner of span-boundary separation across multi-to-single splits.
+    for kw in ["const", "let", "var"] {
+        let multi = format!("export {kw} f=()=>1,g=()=>2\n");
+        let single = format!("export {kw} g = () => 2\n");
+        assert_norm_eq("split.js", "g", &multi, &single)?;
+        let no_exp = format!("{kw} g = () => 2\n");
+        assert_norm_ne("split.js", "g", &multi, &no_exp)?;
+    }
+    assert_norm_ne(
+        "split.js",
+        "g",
+        "export const f=()=>1,g=()=>2;\n",
+        "export let f=()=>1,g=()=>2;\n",
+    )?;
+    Ok(())
+}

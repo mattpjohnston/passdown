@@ -741,13 +741,23 @@ impl ScanBudget {
     }
 
     fn step(&mut self) -> Result<(), SymbolError> {
-        if self.remaining == 0 {
+        self.charge(1)
+    }
+
+    fn charge(&mut self, steps: usize) -> Result<(), SymbolError> {
+        if steps > self.remaining {
+            self.remaining = 0;
             return Err(SymbolError::ParseLimitExceeded(format!(
                 "scan exceeded {MAX_SCAN_STEPS} steps"
             )));
         }
-        self.remaining -= 1;
+        self.remaining -= steps;
         Ok(())
+    }
+
+    #[cfg(feature = "extra-langs")]
+    fn remaining(&self) -> usize {
+        self.remaining
     }
 }
 

@@ -25,7 +25,7 @@ Passdown is a standalone, offline Rust CLI that passes what one coding agent lea
 
 ## Checks and tooling
 
-Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, and Python 3 (stdlib only, for `scripts/check-arch`, `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, `packaging/homebrew/render-tap.py`, and `integrations/dreamer/`).
+Requires Rust >= 1.89 (`rustfmt`, `clippy`), `cargo-deny`, a local C toolchain (required when compiling `--all-features` / `--features extra-langs`, including `./scripts/check`), and Python 3 (stdlib only, for `scripts/check-arch`, `scripts/check_pr_blast_radius.py`, `scripts/hook-probes/`, `scripts/benchmark/`, `scripts/benchmark_v2/`, `packaging/homebrew/render-tap.py`, and `integrations/dreamer/`).
 
 ### Verification tiers
 
