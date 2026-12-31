@@ -12,7 +12,9 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 SYNC_DIR = Path(__file__).resolve().parent
 SYNC_SCRIPT = SYNC_DIR / "passdown_sync.py"
@@ -1191,10 +1193,10 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
 
         orig_run = passdown_sync.run_subprocess_bounded
 
-        def timeout_on_push(cmd: list[str], **kwargs: object) -> tuple[int, bytes, bytes]:
+        def timeout_on_push(cmd: Sequence[str], **kwargs: Any) -> tuple[int, bytes, bytes]:
             if cmd and cmd[0] == "git" and "push" in cmd:
                 raise passdown_sync.SubprocessTimeoutError("git timed out")
-            return orig_run(cmd, **kwargs)  # type: ignore[arg-type]
+            return orig_run(cmd, **kwargs)
 
         with mock.patch.object(passdown_sync, "run_subprocess_bounded", timeout_on_push):
             rc_to = passdown_sync.main(
@@ -1458,7 +1460,7 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
     def test_round3_recovery_manifest_scan_unborn_rollback_and_privacy(self) -> None:
         from unittest import mock
 
-        # 1. Recovered vault-only note survives a rejected non-ff rollback intact.
+        # 1. Recovered vault-only note (absent locally) survives a rejected non-ff rollback intact.
         proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
         proj_b = write_project(self.data_b, self.pid, remote_url="github.com/org/repo")
         self._init_vault(self.vault_a, self.data_a)
@@ -1467,10 +1469,9 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 0)
         self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
 
-        rec_bytes = make_note("n-seed", body="recovered-modified")
-        v_seed = self.vault_a / "projects" / self.pid / "notes" / "n-seed.md"
-        v_seed.write_bytes(rec_bytes)
-        (proj_a / "notes" / "n-seed.md").write_bytes(rec_bytes)
+        rec_bytes = make_note("n-vault-only", body="recovered-vault-only")
+        v_rec = self.vault_a / "projects" / self.pid / "notes" / "n-vault-only.md"
+        v_rec.write_bytes(rec_bytes)
         (proj_b / "notes" / "n-from-b.md").write_bytes(make_note("n-from-b", body="B"))
         real_git = __import__("shutil").which("git")
         assert real_git is not None
@@ -1501,7 +1502,8 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
             "--passdown-bin", str(self.stub), "--allow-local-remote", env=env,
         )
         self.assertEqual(res_rec.returncode, 0, msg=res_rec.stderr)
-        self.assertEqual(v_seed.read_bytes(), rec_bytes)
+        self.assertEqual(v_rec.read_bytes(), rec_bytes)
+        self.assertEqual((proj_a / "notes" / "n-vault-only.md").read_bytes(), rec_bytes)
 
         # 2. Two-phase base hash persistence: push A -> B, fail during incoming apply of n-in,
         #    remote reverts B -> A, next sync fast-forwards local to A instead of overwriting revert.
@@ -1566,23 +1568,29 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         self.assertEqual(res_u.returncode, 1)
         self.assertEqual((vault_u / "manifest.toml").read_bytes(), m_u_before)
 
-        # 5. Failed `update-ref -d` on unborn rollback must NOT unlink `.git/index`.
-        subprocess.run(["git", "-C", str(vault_u), "commit", "-m", "root"], check=True, capture_output=True)
+        # 5. Failed `update-ref -d` on unborn rollback must NOT unlink `.git/index` (and pass check=True + exact SHA).
+        subprocess.run(
+            ["git", "-C", str(vault_u), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "root"],
+            check=True, capture_output=True,
+        )
         root_sha = subprocess.run(
             ["git", "-C", str(vault_u), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
         ).stdout.strip()
         index_u = vault_u / ".git" / "index"
         self.assertTrue(index_u.exists())
         orig_git = passdown_sync._git
+        seen_update_ref: list[tuple[list[str], bool]] = []
 
-        def fail_update_ref(args: list[str], **kwargs: object) -> tuple[int, bytes, str]:
+        def fail_update_ref(args: Sequence[str], **kwargs: Any) -> tuple[int, bytes, str]:
             if args and args[0] == "update-ref":
+                seen_update_ref.append((list(args), bool(kwargs.get("check", True))))
                 raise passdown_sync.SyncError("git update-ref failed")
-            return orig_git(args, **kwargs)  # type: ignore[arg-type]
+            return orig_git(args, **kwargs)
 
         with mock.patch.object(passdown_sync, "_git", fail_update_ref):
             with self.assertRaises(passdown_sync.SyncError):
                 passdown_sync._rollback_sync_commit(vault_u, "main", root_sha, None, {})
+        self.assertEqual(seen_update_ref, [(["update-ref", "-d", "refs/heads/main", root_sha], True)])
         self.assertTrue(index_u.exists())
 
         # 6. Malformed note with token-shaped filename leaks zero token/filename in stderr.
@@ -1609,6 +1617,138 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
         self.assertEqual(res_io.returncode, 1)
         self.assertIn("insecure remote transport", res_io.stderr)
         self.assertFalse((self.root / "vault-insteadof").exists())
+
+    def test_round4_scope_partial_apply_prepush_scan_stderr_and_privacy(self) -> None:
+        from unittest import mock
+
+        proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
+        proj_b = write_project(self.data_b, self.pid, remote_url="github.com/org/repo")
+        self._init_vault(self.vault_a, self.data_a)
+        self._init_vault(self.vault_b, self.data_b)
+
+        # --dry-run reports planned manifest.toml push on unborn vault.
+        res_dry = self._sync(self.vault_a, self.data_a, "--dry-run", "--format", "json")
+        self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
+        self.assertIn("push manifest.toml", json.loads(res_dry.stdout)["push"])
+
+        # Seed project and draft on vault A.
+        (proj_a / "notes" / "n-1.md").write_bytes(make_note("n-1", body="vA-1"))
+        (proj_a / "notes" / "n-2.md").write_bytes(make_note("n-2", body="vA-2"))
+        draft_id = "draft-222222222222"
+        (proj_a / "state" / "drafts" / f"{draft_id}.json").write_bytes(make_draft(draft_id))
+        self.assertEqual(self._sync(self.vault_a, self.data_a, "--include-drafts").returncode, 0)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        # 1. Dirty tracked draft while --include-drafts is off MUST be refused without wiping it.
+        v_draft = self.vault_a / "projects" / self.pid / "drafts" / f"{draft_id}.json"
+        dirty_draft = make_draft(draft_id, body="dirty-draft-edit")
+        v_draft.write_bytes(dirty_draft)
+        self.assertEqual(self._sync(self.vault_a, self.data_a).returncode, 1)
+        self.assertEqual(v_draft.read_bytes(), dirty_draft)
+        subprocess.run(["git", "-C", str(self.vault_a), "checkout", "--", f"projects/{self.pid}/drafts/{draft_id}.json"], check=True)
+
+        # Dirty tracked note in excluded project MUST be refused.
+        other_pid = project_id_for("https://github.com/Org/Other2.git")
+        v_other = self.vault_a / "projects" / other_pid / "notes" / "n-o.md"
+        v_other.parent.mkdir(parents=True, exist_ok=True)
+        v_other.write_bytes(make_note("n-o"))
+        res_scope = self._sync(self.vault_a, self.data_a, "--project", self.pid)
+        self.assertEqual(res_scope.returncode, 1)
+        self.assertIn("outside selected project scope", res_scope.stderr)
+        __import__("shutil").rmtree(self.vault_a / "projects" / other_pid)
+
+        # 2. Partial incoming apply: n-1 applies, n-2 fails; remote reverts n-1 B -> A; next sync fast-forwards A.
+        n1_a, n1_b = make_note("n-1", body="vA-1"), make_note("n-1", body="vB-1")
+        n2_b = make_note("n-2", body="vB-2")
+        (proj_b / "notes" / "n-1.md").write_bytes(n1_b)
+        (proj_b / "notes" / "n-2.md").write_bytes(n2_b)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+
+        orig_write = passdown_sync.write_atomic_private
+
+        def fail_on_n2(path: Path, content: bytes, label: str) -> None:
+            if label == "local note" and path.name == "n-2.md":
+                raise passdown_sync.SyncError("simulated n-2 failure")
+            orig_write(path, content, label)
+
+        with mock.patch.object(passdown_sync, "write_atomic_private", fail_on_n2):
+            rc_part = passdown_sync.main(
+                ["sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+                 "--passdown-bin", str(self.stub), "--allow-local-remote"]
+            )
+        self.assertEqual(rc_part, 1)
+        self.assertEqual((proj_a / "notes" / "n-1.md").read_bytes(), n1_b)
+        # Remote reverts n-1 back from B to A; next sync on A must fast-forward B -> A.
+        (proj_b / "notes" / "n-1.md").write_bytes(n1_a)
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+        res_ff = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_ff.returncode, 0, msg=res_ff.stderr)
+        self.assertEqual((proj_a / "notes" / "n-1.md").read_bytes(), n1_a)
+
+        # 3. Clean vault 1 commit ahead with secret blob blocks push via pre-push commit scan.
+        secret_tok = "ghp_" + ("1234567890abcdef" * 2)
+        m_path = self.vault_a / "manifest.toml"
+        orig_m = m_path.read_text(encoding="utf-8")
+        m_path.write_text(f"# {secret_tok}\n" + orig_m, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.vault_a), "add", "manifest.toml"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "bad-manifest"],
+            check=True, capture_output=True,
+        )
+        res_pre = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_pre.returncode, 1)
+        self.assertNotIn(secret_tok, res_pre.stderr)
+        subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+
+        # 4. Empty porcelain stdout with hook/lock + "connection refused" in stderr exits 1 (NOT 75).
+        real_git = __import__("shutil").which("git")
+        assert real_git is not None
+        (proj_a / "notes" / "n-new.md").write_bytes(make_note("n-new"))
+        for label, stderr_text in (
+            ("empty_porcelain_hook", "remote: pre-receive hook declined: connection refused\n"),
+            ("empty_porcelain_lock", "error: cannot lock ref 'refs/heads/main': connection refused\n"),
+        ):
+            bdir = self.root / f"fake-{label}"
+            bdir.mkdir()
+            make_py_wrapper(
+                bdir, "git",
+                f"""
+import subprocess, sys
+args = sys.argv[1:]
+if "push" in args and "--porcelain" in args:
+    sys.stderr.write({stderr_text!r})
+    sys.exit(1)
+sys.exit(subprocess.call([{real_git!r}, *args]))
+""",
+            )
+            env = dict(os.environ, PATH=f"{bdir}{os.pathsep}{os.environ.get('PATH', '')}")
+            res_ep = run_sync(
+                "sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+                "--passdown-bin", str(self.stub), "--allow-local-remote", env=env,
+            )
+            self.assertEqual(res_ep.returncode, 1, msg=label + ": " + res_ep.stderr)
+            subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+
+        # 5. Zero raw key/scheme/filename leakage in SyncError messages.
+        with self.assertRaises(passdown_sync.SyncError) as ctx_toml:
+            passdown_sync.dump_simple_toml({"secret_key_name": object()})
+        self.assertNotIn("secret_key_name", str(ctx_toml.exception))
+        with self.assertRaises(passdown_sync.SyncError) as ctx_scheme:
+            passdown_sync.validate_remote_transport("weirds+cheme://host/repo.git", allow_local_remote=False)
+        self.assertNotIn("weirds+cheme", str(ctx_scheme.exception))
+        scope_key = passdown_sync._vault_scope_key(self.vault_a, [str(self.origin)], "main")
+        bad_state = passdown_sync._sync_state_path(self.data_a, scope_key, self.pid)
+        bad_state.write_text("{bad", encoding="utf-8")
+        with self.assertRaises(passdown_sync.SyncError) as ctx_state:
+            passdown_sync._load_note_base_hashes(self.data_a, scope_key, "main", self.pid)
+        self.assertNotIn(scope_key, str(ctx_state.exception))
+        self.assertNotIn(f"{self.pid}.json", str(ctx_state.exception))
+
+        # file:// userinfo stripped even for non-localhost host.
+        self.assertEqual(
+            passdown_sync._canonical_vault_scope_url(self.vault_a, "file://alice:pw@fileserver/srv/vault.git"),
+            passdown_sync._canonical_vault_scope_url(self.vault_a, "file://fileserver/srv/vault.git"),
+        )
 
     def test_init_project_on_existing_vault_allows_immediate_sync(self) -> None:
         write_project(self.data_a, self.pid, remote_url="github.com/org/repo")

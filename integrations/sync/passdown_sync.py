@@ -107,6 +107,10 @@ _OFFLINE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 _NON_OFFLINE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pat, re.IGNORECASE)
     for pat in (
+        r"pre-receive hook",
+        r"hook declined",
+        r"cannot lock ref",
+        r"remote rejected",
         r"permission denied",
         r"authentication failed",
         r"invalid username or password",
@@ -234,7 +238,7 @@ def _describe_remote(raw: str) -> str:
         if path:
             return f"{scheme_l}://{_safe_token(host_port, 64)}/{_safe_token(path, 80)}"
         return f"{scheme_l}://{_safe_token(host_port, 64)}"
-    if _SCP_REMOTE_RE.match(trimmed):
+    if _SCP_REMOTE_RE.fullmatch(trimmed):
         after_at = _strip_query_and_fragment(trimmed.split("@", 1)[1])
         return _safe_token(after_at, 120)
     return "<local-remote>"
@@ -953,7 +957,7 @@ def dump_simple_toml(mapping: dict[str, Any]) -> str:
         elif isinstance(val, list):
             encoded = "[" + ", ".join(_toml_escape_string(str(item)) for item in val) + "]"
         else:
-            raise SyncError(f"unsupported TOML value type for {key}")
+            raise SyncError("unsupported TOML value type")
         lines.append(f"{key} = {encoded}")
     rendered = "\n".join(lines) + "\n"
     tomllib.loads(rendered)
@@ -1063,14 +1067,14 @@ def validate_remote_transport(raw_remote: str, *, allow_local_remote: bool) -> s
     if scheme_pair is not None:
         scheme = _ascii_lower(scheme_pair[0])
         if scheme in ("http", "git"):
-            raise SyncError(f"insecure remote transport '{scheme}://' refused")
+            raise SyncError("insecure remote transport refused")
         if scheme in ("https", "ssh"):
             return remote
         if scheme == "file":
             if not allow_local_remote:
                 raise SyncError("local file:// remote refused without --allow-local-remote")
             return remote
-        raise SyncError(f"unsupported remote transport '{_safe_token(scheme, 24)}://' refused")
+        raise SyncError("unsupported remote transport scheme refused")
 
     prefix_before_slash = remote.split("/", 1)[0]
     if "::" in prefix_before_slash and not prefix_before_slash.startswith("[") and "@" not in prefix_before_slash:
@@ -1749,12 +1753,12 @@ def _canonical_vault_scope_url(vault_dir: Path, raw_url: str) -> str:
                 path_part = rest_clean
             else:
                 authority, slash, tail = rest_clean.partition("/")
-                # Strip optional userinfo on `file://user@localhost/path`.
+                # Strip optional userinfo on all `file://user@host/path` URLs.
                 host = authority.rsplit("@", 1)[-1]
                 if not host or _ascii_lower(host) == "localhost":
                     path_part = (slash + tail) if slash else "/"
                 else:
-                    path_part = rest_clean
+                    path_part = f"{host}{slash}{tail}"
             resolved = os.path.realpath(path_part if os.path.isabs(path_part) else os.path.join(str(vault_dir), path_part))
             return f"file://{resolved}"
         rest_clean = _strip_query_and_fragment(rest)
@@ -1785,7 +1789,7 @@ def _load_note_base_hashes(data_dir: Path, scope_key: str, branch: str, project_
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise SyncError(f"corrupt sync-state for {project_id}; delete sync-state/{scope_key}/{project_id}.json to fall back to conflict quarantine") from exc
+        raise SyncError(f"corrupt sync-state for {project_id}; remove project sync-state file to fall back to conflict quarantine") from exc
     if not isinstance(data, dict):
         raise SyncError(f"invalid sync-state object for {project_id}")
     sv = data.get("schema_version")
@@ -2005,12 +2009,91 @@ def _commit_cmd_with_identity(vault: Path, message: str, paths: Sequence[str]) -
     return cmd
 
 
+def _outgoing_blob_spec(rel: str) -> tuple[str, int]:
+    if rel == "manifest.toml":
+        return "text", MAX_MANIFEST_BYTES
+    if rel.endswith("/meta.toml"):
+        return "text", MAX_META_BYTES
+    if "/notes/" in rel:
+        return "note", MAX_NOTE_BYTES
+    if "/guards/" in rel:
+        return "text", MAX_GUARD_BYTES
+    if "/drafts/" in rel:
+        return "draft", MAX_DRAFT_BYTES
+    raise SyncError("refusing to push unexpected vault path")
+
+
+def _list_outgoing_blobs(vault: Path, remote_ref: str) -> list[tuple[str, str]]:
+    """Return `(mode, rel_path)` for all added/modified entries to be pushed to `origin`."""
+    out: list[tuple[str, str]] = []
+    if _ref_exists(vault, remote_ref):
+        _, raw_b, _ = _git(["diff-tree", "-r", "-z", "--no-renames", "--diff-filter=AMR", remote_ref, "HEAD"], vault=vault)
+        tokens = [t for t in raw_b.split(b"\x00") if t]
+        if len(tokens) % 2 != 0:
+            raise SyncError("unexpected git diff-tree output")
+        for idx in range(0, len(tokens), 2):
+            meta = tokens[idx].decode("ascii", errors="replace")
+            rel = tokens[idx + 1].decode("utf-8", errors="replace")
+            parts = meta.split()
+            if len(parts) < 5:
+                raise SyncError("unexpected git diff-tree metadata")
+            out.append((parts[1], rel))
+    else:
+        _, raw_b, _ = _git(["ls-tree", "-r", "-z", "HEAD"], vault=vault)
+        for rec in raw_b.split(b"\x00"):
+            if not rec:
+                continue
+            head_b, sep, path_b = rec.partition(b"\t")
+            if not sep:
+                raise SyncError("unexpected git ls-tree output")
+            parts = head_b.decode("ascii", errors="replace").split()
+            if len(parts) < 3 or parts[1] != "blob":
+                raise SyncError("refusing non-blob object in outgoing vault commit")
+            out.append((parts[0], path_b.decode("utf-8", errors="replace")))
+    return out
+
+
+def _scan_outgoing_commits_before_push(
+    vault: Path,
+    remote_ref: str,
+    *,
+    passdown_bin: str,
+    allow_personal: bool,
+) -> None:
+    """Scan every outgoing blob in HEAD (including prior unpushed commits) before pushing."""
+    for mode, rel in _list_outgoing_blobs(vault, remote_ref):
+        if mode not in ("100644", "100755"):
+            raise SyncError("refusing symlink or non-regular file in outgoing vault commit")
+        if not _STAGED_PATH_RE.fullmatch(rel) or rel.startswith(".conflicts/"):
+            raise SyncError("refusing unexpected or disallowed path in outgoing vault commit")
+        scan_kind, max_bytes = _outgoing_blob_spec(rel)
+        _, size_b, _ = _git(["cat-file", "-s", f"HEAD:{rel}"], vault=vault)
+        try:
+            blob_size = int(size_b.decode("ascii").strip())
+        except ValueError as exc:
+            raise SyncError("invalid outgoing blob size metadata") from exc
+        if blob_size > max_bytes:
+            raise SyncError("outgoing vault object exceeds maximum size")
+        _, blob_bytes, _ = _git(["show", f"HEAD:{rel}"], vault=vault)
+        if len(blob_bytes) > max_bytes:
+            raise SyncError("outgoing vault object exceeds maximum size")
+        scan_payload_fail_closed(
+            passdown_bin,
+            blob_bytes,
+            scan_kind=scan_kind,
+            allow_personal=allow_personal,
+            label=f"outgoing {scan_kind}",
+        )
+
+
 def _commit_and_push(
     vault: Path,
     branch: str,
     staged_files: Sequence[str],
     pre_vault_bytes: dict[str, bytes | None],
     *,
+    passdown_bin: str,
+    allow_personal: bool,
     allow_offline: bool,
 ) -> tuple[str, bool, str | None, str | None]:
     """Return `(push_status, committed_this_run, created_commit_sha, pre_commit_head)`."""
@@ -2033,6 +2116,11 @@ def _commit_and_push(
         needs_push = int(ahead_b.decode("utf-8").strip() or "0") > 0
     if not needs_push:
         return "noop", committed, created_sha, pre_head
+
+    # Scan every outgoing blob in HEAD (including prior unpushed commits or init --project commits).
+    _scan_outgoing_commits_before_push(
+        vault, remote_ref, passdown_bin=passdown_bin, allow_personal=allow_personal
+    )
 
     try:
         rc, stdout_b, stderr_s = _git(
@@ -2301,6 +2389,17 @@ def _run_sync_attempt(
         if refused_projects:
             raise SyncError("; ".join(refused_projects))
 
+        # Refuse any dirty worktree entry outside this run's project/draft scope so rollback never wipes it.
+        eligible_set = set(eligible_ids)
+        for rel in sorted(allowlisted_dirty):
+            if rel == "manifest.toml":
+                continue
+            parts = rel.split("/")
+            if len(parts) < 3 or parts[0] != "projects" or parts[1] not in eligible_set:
+                raise SyncError("vault working tree has uncommitted changes outside selected project scope")
+            if parts[2] == "drafts" and not args.include_drafts:
+                raise SyncError("vault working tree has uncommitted draft changes while --include-drafts is disabled")
+
         actions: list[FileAction] = []
         pushed_base_by_pid: dict[str, dict[str, str]] = {}
         final_base_by_pid: dict[str, dict[str, str]] = {}
@@ -2351,16 +2450,19 @@ def _run_sync_attempt(
         conflict_actions = [a for a in actions if a.direction == "conflict"]
 
         if args.dry_run:
+            push_summaries = (["push manifest.toml"] if stage_manifest else []) + [a.summary for a in push_actions]
             exit_code = EXIT_CONFLICT if conflict_actions else 0
             payload = {
                 "status": "dry_run",
                 "projects": eligible_ids,
-                "push": [a.summary for a in push_actions],
+                "push": push_summaries,
                 "apply": [a.summary for a in apply_actions],
                 "conflicts": [a.summary for a in conflict_actions],
                 "exit_code": exit_code,
             }
-            lines = [f"Dry run across {len(eligible_ids)} project(s): {len(push_actions)} push, {len(apply_actions)} apply, {len(conflict_actions)} conflict(s)."]
+            lines = [f"Dry run across {len(eligible_ids)} project(s): {len(push_summaries)} push, {len(apply_actions)} apply, {len(conflict_actions)} conflict(s)."]
+            if stage_manifest:
+                lines.append("  - push manifest.toml")
             lines.extend(f"  - {a.summary}" for a in actions)
             return payload, lines, exit_code
 
@@ -2372,15 +2474,22 @@ def _run_sync_attempt(
             assert act.rel_vault is not None
             staged_rel_paths.append(act.rel_vault)
         staged_rel_paths = sorted(set(staged_rel_paths))
-        # Snapshot EVERY planned staged path (including recovered write_vault=False files and manifest.toml).
-        pre_vault_bytes = _snapshot_vault_files(vault_res, staged_rel_paths)
+        # Snapshot EVERY planned staged path AND every remaining recoverable dirty file.
+        snapshot_paths = sorted(set(staged_rel_paths) | allowlisted_dirty)
+        pre_vault_bytes = _snapshot_vault_files(vault_res, snapshot_paths)
         for act in push_actions:
             assert act.vault_path is not None and act.rel_vault is not None
             if act.write_vault:
                 write_atomic_private(act.vault_path, act.content, f"vault {act.kind}")
 
         push_status, committed, _created_sha, _pre_head = _commit_and_push(
-            vault_res, branch, staged_rel_paths, pre_vault_bytes, allow_offline=True
+            vault_res,
+            branch,
+            staged_rel_paths,
+            pre_vault_bytes,
+            passdown_bin=args.passdown_bin,
+            allow_personal=args.allow_personal,
+            allow_offline=True,
         )
         if push_status == "pending":
             payload = {
@@ -2404,7 +2513,8 @@ def _run_sync_attempt(
             return payload, lines, EX_TEMPFAIL
 
         # Step 1: persist pushed base hashes immediately after push succeeds (before local apply).
-        for pid, p_hashes in pushed_base_by_pid.items():
+        live_base_by_pid = {pid: dict(p_hashes) for pid, p_hashes in pushed_base_by_pid.items()}
+        for pid, p_hashes in live_base_by_pid.items():
             _save_note_base_hashes(data_res, scope_key, branch, pid, p_hashes)
 
         # Push succeeded (or noop): now acquire locks for vault-only restores and apply locally.
@@ -2421,6 +2531,10 @@ def _run_sync_attempt(
         for act in apply_actions:
             assert act.local_path is not None
             write_atomic_private(act.local_path, act.content, f"local {act.kind}")
+            # Step 2: persist each incoming note's base hash immediately after its write succeeds.
+            if act.kind == "note":
+                live_base_by_pid[act.project_id][act.item_id] = _sha256_hex(act.content)
+                _save_note_base_hashes(data_res, scope_key, branch, act.project_id, live_base_by_pid[act.project_id])
 
         _ensure_conflicts_excluded(vault_res)
         for act in conflict_actions:
@@ -2428,7 +2542,7 @@ def _run_sync_attempt(
                 assert act.conflict_path is not None
                 write_atomic_private(vault_res / act.conflict_path, act.content, f"conflict {act.kind}")
 
-        # Step 2: persist applied base hashes after all local writes succeed.
+        # Finalize any remaining note hash entries (e.g. conflict baselines) after all writes succeed.
         for pid, f_hashes in final_base_by_pid.items():
             _save_note_base_hashes(data_res, scope_key, branch, pid, f_hashes)
 
@@ -2592,7 +2706,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--passdown-bin", default="passdown", help="Path to passdown binary.")
     p_sync.add_argument("--project", action="append", help="Sync only specified project_id (repeatable).")
     p_sync.add_argument("--include-drafts", action="store_true", help="Opt in to syncing state/drafts/*.json.")
-    p_sync.add_argument("--allow-personal", action="store_true", help="Allow personal details on notes/guards/meta (never drafts).")
+    p_sync.add_argument("--allow-personal", action="store_true", help="Allow personal details on notes/guards/meta/manifest.toml (never drafts).")
     p_sync.add_argument("--allow-local-remote", action="store_true", help="Allow local bare repository or file:// remotes.")
     p_sync.add_argument("--require-online", action="store_true", help="Exit 75 instead of 0 when remote is unreachable during fetch.")
     p_sync.add_argument("--dry-run", action="store_true", help="Plan and scan without creating or modifying local files or vault.")
