@@ -30,3 +30,5 @@ python3 -m py_compile packaging/homebrew/render-tap.py packaging/homebrew/test_r
 python3 -m unittest discover -s packaging/homebrew -p 'test_*.py'
 python3 -m py_compile integrations/dreamer/*.py
 python3 -m unittest discover -s integrations/dreamer -p 'test_*.py'
+python3 -m py_compile integrations/sync/*.py
+python3 -m unittest discover -s integrations/sync -p 'test_*.py'
