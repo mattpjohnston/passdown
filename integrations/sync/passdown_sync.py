@@ -2197,11 +2197,13 @@ def _commit_and_push(
         committed = True
         created_sha = _get_head_oid(vault)
 
-    tip_oid = _get_head_oid(vault)
+    tip_oid = created_sha if committed else _get_head_oid(vault)
+    remote_ref = f"refs/remotes/origin/{branch}"
     if tip_oid is None:
+        if committed or pre_head is not None or not _ref_exists(vault, remote_ref):
+            raise SyncError("cannot resolve vault HEAD commit before push")
         return "noop", committed, created_sha, pre_head
 
-    remote_ref = f"refs/remotes/origin/{branch}"
     needs_push = committed or not _ref_exists(vault, remote_ref)
     if not needs_push:
         _, ahead_b, _ = _git(["rev-list", "--count", f"{remote_ref}..{tip_oid}"], vault=vault)

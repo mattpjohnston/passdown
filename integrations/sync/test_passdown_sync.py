@@ -1001,16 +1001,16 @@ class TestPassdownSync(unittest.TestCase):
 
         write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
         self._init_vault(self.vault_a, self.data_a)
-        events: list[str] = []
+        events: list[tuple[str, str]] = []
         orig_enter = passdown_sync.AdvisoryLock.__enter__
         orig_load = passdown_sync._load_local_project_config
 
         def track_enter(self_lock: passdown_sync.AdvisoryLock) -> passdown_sync.AdvisoryLock:
-            events.append("lock")
+            events.append(("lock", str(self_lock.path)))
             return orig_enter(self_lock)
 
         def track_load(pdir: Path, pid: str) -> dict[str, object] | None:
-            events.append("read_project_toml")
+            events.append(("read_project_toml", str(pdir / "project.toml")))
             return orig_load(pdir, pid)
 
         with mock.patch.object(passdown_sync.AdvisoryLock, "__enter__", track_enter), mock.patch.object(
@@ -1029,7 +1029,12 @@ class TestPassdownSync(unittest.TestCase):
                 ]
             )
         self.assertEqual(rc, 0)
-        self.assertLess(events.index("lock"), events.index("read_project_toml"))
+        expected_project_lock = str(self.data_a / "projects" / self.pid / "state" / ".passdown.lock")
+        lock_indices = [i for i, (ev, p) in enumerate(events) if ev == "lock" and p == expected_project_lock]
+        read_indices = [i for i, (ev, _) in enumerate(events) if ev == "read_project_toml"]
+        self.assertTrue(lock_indices, msg=f"project lock not acquired: {events}")
+        self.assertTrue(read_indices)
+        self.assertLess(lock_indices[0], read_indices[0])
 
     def test_interrupted_untracked_vault_write_recovered(self) -> None:
         proj_a = write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
@@ -1841,12 +1846,18 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
             ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "gitlink-entry"],
             check=True, capture_output=True,
         )
-        res_gl = self._sync(self.vault_a, self.data_a)
-        self.assertEqual(res_gl.returncode, 1)
-        self.assertIn("symlink or non-regular", res_gl.stderr)
-        subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
+        # Remove the gitlink in a follow-up commit so the worktree is clean and only the history scanner catches it.
+        subprocess.run(["git", "-C", str(self.vault_a), "rm", "--cached", gl_rel], check=True, capture_output=True)
         if (self.vault_a / gl_rel).is_dir():
             (self.vault_a / gl_rel).rmdir()
+        subprocess.run(
+            ["git", "-C", str(self.vault_a), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "remove-gitlink"],
+            check=True, capture_output=True,
+        )
+        res_gl = self._sync(self.vault_a, self.data_a)
+        self.assertEqual(res_gl.returncode, 1)
+        self.assertIn("outgoing vault commit", res_gl.stderr)
+        subprocess.run(["git", "-C", str(self.vault_a), "reset", "--hard", "origin/main"], check=True, capture_output=True)
 
         # 3. Pending unpushed commit touching excluded project or drafts/ (without --include-drafts) MUST block.
         other_pid = project_id_for("https://github.com/Org/OtherR5.git")
@@ -2040,18 +2051,22 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
             pending_incoming={"n-r6": passdown_sync._sha256_hex(note_b)},
         )
         orig_read = passdown_sync.read_bounded_bytes
+        failed_once = False
 
-        def fail_pending_read(path: Path, max_bytes: int, label: str) -> bytes:
-            if label == "local note" and path.name == "n-r6.md":
+        def fail_pending_read_once(path: Path, max_bytes: int, label: str) -> bytes:
+            nonlocal failed_once
+            if not failed_once and label == "local note" and path.name == "n-r6.md":
+                failed_once = True
                 raise passdown_sync.SyncError("simulated pending local read error")
             return orig_read(path, max_bytes, label)
 
-        with mock.patch.object(passdown_sync, "read_bounded_bytes", fail_pending_read):
+        with mock.patch.object(passdown_sync, "read_bounded_bytes", fail_pending_read_once):
             rc_read = passdown_sync.main(
                 ["sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
                  "--passdown-bin", str(self.stub), "--allow-local-remote"]
             )
         self.assertEqual(rc_read, 1)
+        self.assertTrue(failed_once)
         self.assertEqual((self.vault_a / "projects" / self.pid / "notes" / "n-r6.md").read_bytes(), note_a)
 
         # 4. Exact tip OID is passed to `git push --porcelain` AND vault advisory lock serializes concurrent runs.
@@ -2092,6 +2107,36 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
                     self.assertIn("lock", res_vl.stderr.lower())
                 finally:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+        # 5. Post-commit HEAD resolution returning None fails closed (never reports noop or applies incoming notes).
+        (proj_b / "notes" / "n-incoming-r7.md").write_bytes(make_note("n-incoming-r7"))
+        self.assertEqual(self._sync(self.vault_b, self.data_b).returncode, 0)
+        (proj_a / "notes" / "n-out-r7.md").write_bytes(make_note("n-out-r7"))
+        orig_get_head = passdown_sync._get_head_oid
+        commit_done = False
+        orig_git_r7 = passdown_sync._git
+
+        def track_commit_git(args: Sequence[str], **kwargs: Any) -> tuple[int, bytes, str]:
+            nonlocal commit_done
+            res = orig_git_r7(args, **kwargs)
+            if args and "commit" in args and res[0] == 0:
+                commit_done = True
+            return res
+
+        def fail_head_after_commit(vault: Path) -> str | None:
+            if commit_done:
+                return None
+            return orig_get_head(vault)
+
+        with mock.patch.object(passdown_sync, "_git", track_commit_git), mock.patch.object(
+            passdown_sync, "_get_head_oid", fail_head_after_commit
+        ):
+            rc_r7 = passdown_sync.main(
+                ["sync", "--vault", str(self.vault_a), "--data-dir", str(self.data_a),
+                 "--passdown-bin", str(self.stub), "--allow-local-remote"]
+            )
+        self.assertEqual(rc_r7, 1)
+        self.assertFalse((proj_a / "notes" / "n-incoming-r7.md").exists())
 
     def test_init_project_on_existing_vault_allows_immediate_sync(self) -> None:
         write_project(self.data_a, self.pid, remote_url="github.com/org/repo")
