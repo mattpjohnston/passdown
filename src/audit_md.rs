@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -14,7 +14,7 @@ use crate::handover::{INDEX_END_MARKER, INDEX_START_MARKER};
 use crate::hook_input::{read_bounded, HookInputError};
 use crate::note::is_safe_repo_relative_path;
 use crate::sanitize::sanitize_single_line_capped;
-use crate::secrets::{is_sensitive_diagnostic, redact_if_sensitive, scan_text};
+use crate::secrets::{is_sensitive_diagnostic, redact_if_sensitive};
 use crate::section::{
     is_closing_fence, normalize_line_endings, parse_atx_heading, parse_opening_fence,
 };
@@ -55,6 +55,50 @@ const RECOGNIZED_EXTENSIONS: &[&str] = &[
     "nix", "proto", "graphql", "gql", "csv", "tsv", "wasm", "diff", "patch",
 ];
 
+/// Maximum bracket nesting depth tracked when parsing inline Markdown links.
+const MAX_LINK_DEPTH: usize = 64;
+
+const KNOWN_PRODUCT_JS_NAMES: &[&str] = &[
+    "node.js",
+    "next.js",
+    "nuxt.js",
+    "vue.js",
+    "react.js",
+    "express.js",
+    "three.js",
+    "chart.js",
+    "d3.js",
+    "p5.js",
+    "bun.js",
+    "deno.js",
+    "alpine.js",
+    "astro.js",
+    "svelte.js",
+    "solid.js",
+    "ember.js",
+    "backbone.js",
+    "angular.js",
+    "jquery.js",
+    "highlight.js",
+    "prism.js",
+    "decimal.js",
+    "day.js",
+    "moment.js",
+    "lodash.js",
+    "zone.js",
+    "rx.js",
+    "pdf.js",
+    "reveal.js",
+    "mermaid.js",
+    "rollup.js",
+    "esbuild.js",
+    "vite.js",
+    "webpack.js",
+    "babel.js",
+    "eslint.js",
+    "prettier.js",
+];
+
 const KNOWN_EXTENSIONLESS_FILENAMES: &[&str] = &[
     "Makefile",
     "Dockerfile",
@@ -62,7 +106,6 @@ const KNOWN_EXTENSIONLESS_FILENAMES: &[&str] = &[
     "LICENSE",
     "README",
     "CHANGELOG",
-    "Cargo",
     "Justfile",
     "Gemfile",
     "Rakefile",
@@ -87,7 +130,6 @@ const DESCRIPTIVE_SUBJECT_HEADS: &[&str] = &[
     "expired",
     "wrong",
     "withdrawn",
-    "private",
     "shared",
 ];
 
@@ -272,14 +314,14 @@ pub fn render_audit_md_plain(report: &AuditMdReport) -> String {
     );
     let _ = writeln!(
         out,
-        "bloat_warning: {} (limits: >{} effective lines or >{} bytes)",
+        "bloat_warning: {} (limits: >{} effective lines or >{} effective bytes)",
         yes_no(report.bloat_warning),
         BLOAT_LINE_LIMIT,
         BLOAT_BYTE_LIMIT
     );
     let _ = writeln!(
         out,
-        "code_precedence_rule: {} (Xu & Wu conflict rule: instruct the agent to follow live/existing code when prose conflicts with code)",
+        "code_precedence_rule: {} (instruct the agent to follow live/existing code when prose conflicts with code)",
         if report.has_code_precedence_rule {
             "present"
         } else {
@@ -467,14 +509,6 @@ fn is_instruction_file(normalized_rel: &str) -> bool {
     })
 }
 
-fn redact_field(field: &str, raw: &str, max_chars: usize) -> String {
-    if !scan_text(field, raw).is_empty() || is_sensitive_diagnostic(field, raw) {
-        "[redacted]".to_owned()
-    } else {
-        sanitize_single_line_capped(raw, max_chars)
-    }
-}
-
 #[derive(Default)]
 struct CappedFindings {
     total: usize,
@@ -507,12 +541,20 @@ fn audit_markdown_content(
         .iter()
         .map(|range| range.end().saturating_sub(*range.start()).saturating_add(1))
         .sum();
+    let managed_index_bytes = compute_managed_index_bytes(text, &normalized_text, &managed_ranges);
     let effective_lines = total_lines.saturating_sub(managed_index_lines);
-    let bloat_warning = effective_lines > BLOAT_LINE_LIMIT || byte_len > BLOAT_BYTE_LIMIT;
+    let effective_bytes = byte_len.saturating_sub(managed_index_bytes);
+    let bloat_warning = effective_lines > BLOAT_LINE_LIMIT || effective_bytes > BLOAT_BYTE_LIMIT;
+
+    let file_dir = match Path::new(normalized_rel).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => canon_root.join(parent),
+        _ => canon_root.to_path_buf(),
+    };
 
     let mut fence: Option<(u8, usize)> = None;
     let mut current_heading: Option<String> = None;
     let mut current_paragraph: Vec<&str> = Vec::new();
+    let mut prev_descriptive_continuation = false;
     let mut has_code_precedence_rule = false;
     let mut stale = CappedFindings::default();
     let mut bare = CappedFindings::default();
@@ -526,35 +568,41 @@ fn audit_markdown_content(
                 fence = None;
             }
             flush_paragraph(&mut current_paragraph, &mut has_code_precedence_rule);
+            prev_descriptive_continuation = false;
             continue;
         }
         if let Some(open) = parse_opening_fence(line) {
             fence = Some(open);
             flush_paragraph(&mut current_paragraph, &mut has_code_precedence_rule);
+            prev_descriptive_continuation = false;
             continue;
         }
         if in_ranges(&managed_ranges, line_no) {
             flush_paragraph(&mut current_paragraph, &mut has_code_precedence_rule);
+            prev_descriptive_continuation = false;
             continue;
         }
         if let Some(heading) = parse_atx_heading(line) {
             flush_paragraph(&mut current_paragraph, &mut has_code_precedence_rule);
-            current_heading = Some(redact_field("heading", heading, 120));
+            current_heading = Some(redact_if_sensitive("heading", heading, 120));
+            prev_descriptive_continuation = false;
             continue;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() || is_comment_or_separator_line(trimmed) {
             flush_paragraph(&mut current_paragraph, &mut has_code_precedence_rule);
+            prev_descriptive_continuation = false;
             continue;
         }
         if !has_code_precedence_rule {
             current_paragraph.push(trimmed);
         }
-        collect_line_path_findings(line, line_no, canon_root, &mut stale, &mut bare);
-        if is_constraint_candidate_line(trimmed) {
+        collect_line_path_findings(line, line_no, canon_root, &file_dir, &mut stale, &mut bare);
+        let is_wrapped_desc = prev_descriptive_continuation && is_continuation_line(trimmed);
+        if is_constraint_candidate_line(trimmed, is_wrapped_desc) {
             constraint_candidate_count += 1;
             if constraint_candidates.len() < MAX_REPORT_ITEMS {
-                let text = redact_field("constraint", strip_list_marker(trimmed), 240);
+                let text = redact_if_sensitive("constraint", strip_list_marker(trimmed), 240);
                 constraint_candidates.push(ConstraintCandidate {
                     line: line_no,
                     heading: current_heading.clone(),
@@ -562,11 +610,12 @@ fn audit_markdown_content(
                 });
             }
         }
+        prev_descriptive_continuation = is_unterminated_descriptive_line(trimmed, is_wrapped_desc);
     }
     flush_paragraph(&mut current_paragraph, &mut has_code_precedence_rule);
 
     AuditMdReport {
-        path: redact_field("path", normalized_rel, 512),
+        path: redact_if_sensitive("path", normalized_rel, 512),
         instruction_file: is_instruction_file(normalized_rel),
         lines: total_lines,
         managed_index_lines,
@@ -584,15 +633,40 @@ fn audit_markdown_content(
     }
 }
 
+fn compute_managed_index_bytes(
+    raw_text: &str,
+    normalized_text: &str,
+    ranges: &[RangeInclusive<usize>],
+) -> usize {
+    if ranges.is_empty() {
+        return 0;
+    }
+    let source = if raw_text.contains('\r') && !raw_text.contains("\r\n") {
+        normalized_text
+    } else {
+        raw_text
+    };
+    let mut total = 0usize;
+    for (idx, chunk) in source.split_inclusive('\n').enumerate() {
+        let line_no = idx + 1;
+        if in_ranges(ranges, line_no) {
+            total = total.saturating_add(chunk.len());
+        }
+    }
+    total.min(raw_text.len())
+}
+
 fn collect_line_path_findings(
     line: &str,
     line_no: usize,
     canon_root: &Path,
+    file_dir: &Path,
     stale: &mut CappedFindings,
     bare: &mut CappedFindings,
 ) {
     for token in extract_line_path_tokens(line) {
-        if let Some((bucket, dedup_key, finding)) = classify_path_token(token, line_no, canon_root)
+        for (bucket, dedup_key, finding) in
+            classify_path_token(token, line_no, canon_root, file_dir)
         {
             match bucket {
                 RefBucket::Stale => stale.record(dedup_key, finding),
@@ -620,7 +694,7 @@ fn find_managed_index_ranges(lines: &[&str]) -> Vec<RangeInclusive<usize>> {
             continue;
         }
         let trimmed = line.trim();
-        if trimmed == INDEX_START_MARKER && pending_start.is_none() {
+        if trimmed == INDEX_START_MARKER {
             pending_start = Some(line_no);
         } else if trimmed == INDEX_END_MARKER {
             if let Some(start) = pending_start.take() {
@@ -667,38 +741,25 @@ fn is_comment_or_separator_line(trimmed: &str) -> bool {
             .all(|b| matches!(b, b'-' | b'*' | b'_' | b' '))
 }
 
+fn normalize_apostrophes_lower(text: &str) -> String {
+    let lowered = text.to_ascii_lowercase();
+    if lowered.contains('\u{2019}') {
+        lowered.replace('\u{2019}', "'")
+    } else {
+        lowered
+    }
+}
+
 fn paragraph_has_code_precedence_rule(paragraph: &str) -> bool {
-    let lower = paragraph.to_ascii_lowercase();
+    let lower = normalize_apostrophes_lower(paragraph);
     let words: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '.')
+        .map(|w| w.trim_matches('.'))
         .filter(|w| !w.is_empty())
         .collect();
 
-    let mentions_doc = words.iter().any(|w| {
-        matches!(
-            *w,
-            "doc"
-                | "docs"
-                | "documentation"
-                | "instruction"
-                | "instructions"
-                | "prose"
-                | "guideline"
-                | "guidelines"
-        )
-    }) || lower.contains("agents.md")
-        || lower.contains("claude.md");
-    if !mentions_doc {
-        return false;
-    }
-
-    let mentions_code = words
-        .iter()
-        .any(|w| matches!(*w, "code" | "codebase" | "implementation"));
-    if !mentions_code {
-        return false;
-    }
-
+    let mentions_doc = words.iter().any(|w| is_doc_word(w));
+    let mentions_code = words.iter().any(|w| is_code_noun(w));
     let mentions_conflict = words.iter().any(|w| {
         matches!(
             *w,
@@ -722,54 +783,140 @@ fn paragraph_has_code_precedence_rule(paragraph: &str) -> bool {
                 | "inconsistent"
         )
     }) || lower.contains("out of date");
-    if !mentions_conflict {
+    if !mentions_doc || !mentions_code || !mentions_conflict {
         return false;
     }
 
-    let is_code_word = |w: &str| {
-        matches!(
-            w,
-            "code" | "codebase" | "implementation" | "existing" | "live"
-        )
-    };
-
     for (idx, word) in words.iter().enumerate() {
-        if matches!(
-            *word,
-            "follow"
-                | "follows"
-                | "trust"
-                | "trusts"
-                | "prefer"
-                | "prefers"
-                | "defer"
-                | "defers"
-                | "prioritize"
-                | "prioritizes"
-                | "prioritise"
-                | "prioritises"
-                | "favor"
-                | "favors"
-                | "favour"
-                | "favours"
-                | "obey"
-        ) {
-            let end = (idx + 7).min(words.len());
-            if words[idx + 1..end].iter().any(|w| is_code_word(w)) {
+        if is_precedence_verb(word) {
+            if is_negated_before(&words, idx, 3) {
+                continue;
+            }
+            if first_object_is_code(&words[idx + 1..]) {
                 return true;
             }
         }
-        if matches!(*word, "wins" | "prevails" | "authoritative")
-            || (*word == "precedence" && idx > 0 && matches!(words[idx - 1], "takes" | "take"))
-            || (*word == "truth"
-                && idx >= 2
-                && words[idx - 2] == "source"
-                && words[idx - 1] == "of")
+        let pred_start = if matches!(
+            *word,
+            "win" | "wins" | "prevail" | "prevails" | "authoritative"
+        ) {
+            Some(idx)
+        } else if *word == "precedence" && idx > 0 && matches!(words[idx - 1], "take" | "takes") {
+            Some(idx - 1)
+        } else if *word == "truth"
+            && idx >= 2
+            && words[idx - 2] == "source"
+            && words[idx - 1] == "of"
         {
-            let start = idx.saturating_sub(5);
-            if words[start..idx].iter().any(|w| is_code_word(w)) {
+            Some(idx - 2)
+        } else {
+            None
+        };
+        if let Some(start) = pred_start {
+            if is_negated_before(&words, start, 4) {
+                continue;
+            }
+            if closest_subject_is_code(&words[start.saturating_sub(6)..start]) {
                 return true;
             }
+        }
+    }
+    false
+}
+
+fn is_doc_word(w: &str) -> bool {
+    matches!(
+        w,
+        "doc"
+            | "docs"
+            | "documentation"
+            | "instruction"
+            | "instructions"
+            | "prose"
+            | "guideline"
+            | "guidelines"
+            | "agents.md"
+            | "claude.md"
+    )
+}
+
+fn is_code_noun(w: &str) -> bool {
+    matches!(w, "code" | "codebase" | "implementation")
+}
+
+fn is_precedence_verb(w: &str) -> bool {
+    matches!(
+        w,
+        "follow"
+            | "follows"
+            | "trust"
+            | "trusts"
+            | "prefer"
+            | "prefers"
+            | "defer"
+            | "defers"
+            | "prioritize"
+            | "prioritizes"
+            | "prioritise"
+            | "prioritises"
+            | "favor"
+            | "favors"
+            | "favour"
+            | "favours"
+            | "obey"
+    )
+}
+
+fn is_negated_before(words: &[&str], idx: usize, window: usize) -> bool {
+    for w in words[idx.saturating_sub(window)..idx].iter().rev() {
+        if is_doc_word(w) || is_precedence_verb(w) {
+            return false;
+        }
+        if matches!(
+            *w,
+            "not"
+                | "never"
+                | "no"
+                | "don't"
+                | "dont"
+                | "won't"
+                | "doesn't"
+                | "shouldn't"
+                | "cannot"
+                | "can't"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn first_object_is_code(after_verb: &[&str]) -> bool {
+    let end = after_verb.len().min(6);
+    for w in &after_verb[..end] {
+        if matches!(
+            *w,
+            "over" | "instead" | "rather" | "than" | "but" | "when" | "if"
+        ) {
+            return false;
+        }
+        if is_doc_word(w) {
+            return false;
+        }
+        if is_code_noun(w) {
+            return true;
+        }
+    }
+    false
+}
+
+fn closest_subject_is_code(before_pred: &[&str]) -> bool {
+    for w in before_pred.iter().rev() {
+        if is_doc_word(w) {
+            return false;
+        }
+        if is_code_noun(w) {
+            return true;
         }
     }
     false
@@ -781,152 +928,192 @@ enum RefBucket {
     BareOrRuntime,
 }
 
-fn extract_line_path_tokens(line: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenOrigin {
+    LinkTarget,
+    PlainOrCode,
+}
+
+#[derive(Clone, Copy)]
+struct ExtractedToken<'a> {
+    text: &'a str,
+    origin: TokenOrigin,
+}
+
+fn extract_line_path_tokens(line: &str) -> Vec<ExtractedToken<'_>> {
     let bytes = line.as_bytes();
+    let tick_matches = compute_backtick_matches(bytes);
+    let mut tokens = Vec::new();
     let mut i = 0usize;
     let mut plain_start = 0usize;
+    let mut open_brackets = 0usize;
+    let mut target_start: Option<usize> = None;
+    let mut paren_depth = 0usize;
 
     while i < bytes.len() {
-        if bytes[i] == b'`' {
-            push_whitespace_tokens(&mut tokens, &line[plain_start..i]);
-            let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            let content_start = i + tick_count;
-            if let Some(rel_end) = find_closing_backticks(&line[content_start..], tick_count) {
-                let code = &line[content_start..content_start + rel_end];
-                push_whitespace_tokens(&mut tokens, code);
-                i = content_start + rel_end + tick_count;
-                plain_start = i;
-                continue;
-            }
-            i = content_start;
-            plain_start = i;
-            continue;
-        }
-        if bytes[i] == b'[' {
-            if let Some((label, target, consumed)) = parse_markdown_link(&line[i..]) {
-                push_whitespace_tokens(&mut tokens, &line[plain_start..i]);
-                tokens.extend(extract_line_path_tokens(label));
-                if let Some(dest) = target.split_whitespace().next() {
-                    if !dest.is_empty() {
-                        tokens.push(dest);
+        if let Some(dest_start) = target_start {
+            match bytes[i] {
+                b'(' => paren_depth = paren_depth.saturating_add(1),
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if paren_depth == 0 {
+                        if let Some(dest) = line[dest_start..i].split_whitespace().next() {
+                            if !dest.is_empty() {
+                                tokens.push(ExtractedToken {
+                                    text: dest,
+                                    origin: TokenOrigin::LinkTarget,
+                                });
+                            }
+                        }
+                        target_start = None;
+                        plain_start = i + 1;
                     }
                 }
-                i += consumed;
-                plain_start = i;
-                continue;
+                _ => {}
             }
+            i += 1;
+            continue;
         }
-        i += 1;
+
+        match bytes[i] {
+            b'`' => {
+                push_whitespace_tokens(
+                    &mut tokens,
+                    &line[plain_start..i],
+                    TokenOrigin::PlainOrCode,
+                );
+                let run_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if let Some(&close_pos) = tick_matches.get(&i) {
+                    push_whitespace_tokens(
+                        &mut tokens,
+                        &line[i + run_len..close_pos],
+                        TokenOrigin::PlainOrCode,
+                    );
+                    i = close_pos + run_len;
+                } else {
+                    i += run_len;
+                }
+                plain_start = i;
+            }
+            b'[' => {
+                push_whitespace_tokens(
+                    &mut tokens,
+                    &line[plain_start..i],
+                    TokenOrigin::PlainOrCode,
+                );
+                open_brackets = open_brackets.saturating_add(1).min(MAX_LINK_DEPTH);
+                i += 1;
+                plain_start = i;
+            }
+            b']' => {
+                push_whitespace_tokens(
+                    &mut tokens,
+                    &line[plain_start..i],
+                    TokenOrigin::PlainOrCode,
+                );
+                if open_brackets > 0 && bytes.get(i + 1) == Some(&b'(') {
+                    open_brackets -= 1;
+                    target_start = Some(i + 2);
+                    paren_depth = 1;
+                    i += 2;
+                } else {
+                    open_brackets = open_brackets.saturating_sub(1);
+                    i += 1;
+                }
+                plain_start = i;
+            }
+            _ => i += 1,
+        }
     }
-    push_whitespace_tokens(&mut tokens, &line[plain_start..]);
+
+    if let Some(dest_start) = target_start {
+        push_whitespace_tokens(&mut tokens, &line[dest_start..], TokenOrigin::PlainOrCode);
+    } else {
+        push_whitespace_tokens(&mut tokens, &line[plain_start..], TokenOrigin::PlainOrCode);
+    }
     tokens
 }
 
-fn find_closing_backticks(s: &str, tick_count: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
+fn compute_backtick_matches(bytes: &[u8]) -> HashMap<usize, usize> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            if run == tick_count {
-                return Some(i);
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
             }
-            i += run;
+            runs.push((start, i - start));
         } else {
             i += 1;
         }
     }
-    None
+    let mut matches = HashMap::new();
+    let mut next_by_len: HashMap<usize, usize> = HashMap::new();
+    for &(start, len) in runs.iter().rev() {
+        if let Some(&close_pos) = next_by_len.get(&len) {
+            matches.insert(start, close_pos);
+        }
+        next_by_len.insert(len, start);
+    }
+    matches
 }
 
-fn parse_markdown_link(s: &str) -> Option<(&str, &str, usize)> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'[') {
-        return None;
-    }
-    let mut depth = 1usize;
-    let mut i = 1usize;
-    let mut close_bracket = None;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    close_bracket = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let close_b = close_bracket?;
-    if bytes.get(close_b + 1) != Some(&b'(') {
-        return None;
-    }
-    let mut p_depth = 1usize;
-    let mut j = close_b + 2;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'(' => p_depth += 1,
-            b')' => {
-                p_depth -= 1;
-                if p_depth == 0 {
-                    return Some((&s[1..close_b], &s[close_b + 2..j], j + 1));
-                }
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-    None
-}
-
-fn push_whitespace_tokens<'a>(out: &mut Vec<&'a str>, segment: &'a str) {
+fn push_whitespace_tokens<'a>(
+    out: &mut Vec<ExtractedToken<'a>>,
+    segment: &'a str,
+    origin: TokenOrigin,
+) {
     for tok in segment.split_whitespace() {
-        out.push(tok);
+        out.push(ExtractedToken { text: tok, origin });
     }
 }
 
 fn classify_path_token(
-    raw_token: &str,
+    token: ExtractedToken<'_>,
     line_no: usize,
     canon_root: &Path,
-) -> Option<(RefBucket, String, PathFinding)> {
-    if contains_placeholder_or_glob(raw_token) {
-        return None;
-    }
-    let trimmed = trim_token_punctuation(raw_token);
-    if should_skip_raw_token(trimmed) {
-        return None;
+    file_dir: &Path,
+) -> Vec<(RefBucket, String, PathFinding)> {
+    let trimmed = trim_token_punctuation(token.text);
+    if contains_placeholder_or_glob(trimmed) || should_skip_raw_token(trimmed) {
+        return Vec::new();
     }
 
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
     let without_line = strip_line_suffix(without_fragment);
     if without_line.is_empty() || without_line.contains(':') {
-        return None;
+        return Vec::new();
     }
+    let had_dot_slash = without_line.starts_with("./");
     let candidate = strip_leading_dot_slashes(without_line);
     if candidate.is_empty() || candidate == "." || candidate.contains('=') {
-        return None;
+        return Vec::new();
     }
 
     let no_trailing = candidate.strip_suffix('/').unwrap_or(candidate);
     if no_trailing.is_empty() || no_trailing.contains("//") {
-        return None;
+        return Vec::new();
     }
 
     let has_internal_slash = no_trailing.contains('/');
     if !has_internal_slash && candidate.ends_with('/') {
-        return None;
+        return Vec::new();
     }
 
     if has_internal_slash {
-        classify_slash_path(no_trailing, line_no, canon_root)
+        classify_slash_path(no_trailing, line_no, canon_root, file_dir, token.origin)
     } else {
-        classify_bare_filename(no_trailing, line_no, canon_root)
+        classify_bare_filename(
+            no_trailing,
+            line_no,
+            canon_root,
+            file_dir,
+            token.origin,
+            had_dot_slash,
+        )
+        .into_iter()
+        .collect()
     }
 }
 
@@ -934,10 +1121,14 @@ fn classify_slash_path(
     no_trailing: &str,
     line_no: usize,
     canon_root: &Path,
-) -> Option<(RefBucket, String, PathFinding)> {
-    let (first, _) = no_trailing.split_once('/')?;
+    file_dir: &Path,
+    origin: TokenOrigin,
+) -> Vec<(RefBucket, String, PathFinding)> {
+    let Some((first, _)) = no_trailing.split_once('/') else {
+        return Vec::new();
+    };
     if first.is_empty() || first == ".git" {
-        return None;
+        return Vec::new();
     }
     let is_runtime = RUNTIME_DOTDIRS.contains(&first);
     let bucket = if is_runtime {
@@ -947,7 +1138,7 @@ fn classify_slash_path(
     };
 
     if is_sensitive_diagnostic("path", no_trailing) {
-        return Some((
+        return vec![(
             bucket,
             format!("redacted:{no_trailing}"),
             PathFinding {
@@ -955,28 +1146,47 @@ fn classify_slash_path(
                 path: "[redacted]".to_owned(),
                 reason: "sensitive_path_not_probed".to_owned(),
             },
-        ));
+        )];
     }
 
     if no_trailing.contains('@') {
-        return None;
+        return Vec::new();
     }
+
     let is_traversal = first == ".." || no_trailing.split('/').any(|s| s == "..");
+    let first_is_dir = !is_runtime
+        && !is_traversal
+        && !IGNORED_BUILD_ROOT_DIRS.contains(&first)
+        && (dir_or_link_exists(canon_root, first)
+            || (file_dir != canon_root && dir_or_link_exists(file_dir, first)));
+
+    // Split prose file pairs like `AGENTS.md/CLAUDE.md` when the first segment is not a directory.
+    if origin == TokenOrigin::PlainOrCode
+        && !is_runtime
+        && !is_traversal
+        && !first_is_dir
+        && is_prose_file_pair(no_trailing)
+    {
+        return no_trailing
+            .split('/')
+            .filter_map(|seg| {
+                classify_bare_filename(seg, line_no, canon_root, file_dir, origin, false)
+            })
+            .collect();
+    }
+
     let last_seg = no_trailing.rsplit('/').next().unwrap_or(no_trailing);
     let has_file_shape =
         has_recognized_extension(last_seg) || KNOWN_EXTENSIONLESS_FILENAMES.contains(&last_seg);
-    let first_is_root_dir = !is_runtime
-        && !is_traversal
-        && !IGNORED_BUILD_ROOT_DIRS.contains(&first)
-        && fs::symlink_metadata(canon_root.join(first))
-            .is_ok_and(|meta| meta.file_type().is_dir() || meta.file_type().is_symlink());
 
-    if !is_runtime && !is_traversal && !has_file_shape && !first_is_root_dir {
-        return None;
+    if !is_runtime && !is_traversal && !has_file_shape && !first_is_dir {
+        return Vec::new();
     }
 
-    let reason = check_path_against_repo(canon_root, no_trailing)?;
-    Some((
+    let Some(reason) = resolve_path_reason(canon_root, file_dir, no_trailing, origin) else {
+        return Vec::new();
+    };
+    vec![(
         bucket,
         no_trailing.to_owned(),
         PathFinding {
@@ -984,13 +1194,32 @@ fn classify_slash_path(
             path: sanitize_single_line_capped(no_trailing, 240),
             reason: reason.to_owned(),
         },
-    ))
+    )]
+}
+
+fn dir_or_link_exists(base: &Path, name: &str) -> bool {
+    fs::symlink_metadata(base.join(name))
+        .is_ok_and(|meta| meta.file_type().is_dir() || meta.file_type().is_symlink())
+}
+
+fn is_prose_file_pair(path: &str) -> bool {
+    let mut count = 0usize;
+    for seg in path.split('/') {
+        if !has_recognized_extension(seg) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
 }
 
 fn classify_bare_filename(
     name: &str,
     line_no: usize,
     canon_root: &Path,
+    file_dir: &Path,
+    origin: TokenOrigin,
+    had_dot_slash: bool,
 ) -> Option<(RefBucket, String, PathFinding)> {
     if !has_recognized_extension(name) {
         return None;
@@ -1009,7 +1238,13 @@ fn classify_bare_filename(
     if name.contains('@') {
         return None;
     }
-    let reason = check_path_against_repo(canon_root, name)?;
+    if origin == TokenOrigin::PlainOrCode
+        && !had_dot_slash
+        && KNOWN_PRODUCT_JS_NAMES.contains(&name.to_ascii_lowercase().as_str())
+    {
+        return None;
+    }
+    let reason = resolve_path_reason(canon_root, file_dir, name, origin)?;
     Some((
         RefBucket::BareOrRuntime,
         name.to_owned(),
@@ -1021,14 +1256,56 @@ fn classify_bare_filename(
     ))
 }
 
+fn resolve_path_reason(
+    canon_root: &Path,
+    file_dir: &Path,
+    candidate: &str,
+    origin: TokenOrigin,
+) -> Option<&'static str> {
+    if origin == TokenOrigin::LinkTarget {
+        return check_path_against_repo_from(canon_root, file_dir, candidate);
+    }
+    let root_res = check_path_against_repo_from(canon_root, canon_root, candidate);
+    if root_res.is_none() || file_dir == canon_root {
+        return root_res;
+    }
+    let rel_res = check_path_against_repo_from(canon_root, file_dir, candidate);
+    rel_res?;
+    if matches!(rel_res, Some("escapes_repo_root" | "dangling_symlink")) {
+        return rel_res;
+    }
+    root_res
+        .filter(|reason| *reason != "escapes_repo_root")
+        .or(rel_res)
+}
+
 fn contains_placeholder_or_glob(tok: &str) -> bool {
     tok.bytes()
         .any(|b| matches!(b, b'<' | b'>' | b'{' | b'}' | b'$' | b'*' | b'?' | b'|'))
 }
 
 fn trim_token_punctuation(tok: &str) -> &str {
-    let trimmed_start = tok.trim_start_matches(['(', '[', '"', '\'']);
-    trimmed_start.trim_end_matches([')', ']', '"', '\'', ',', ';', '.', ':', '!'])
+    let outer = tok
+        .trim_start_matches(['(', '[', '"', '\''])
+        .trim_end_matches([')', ']', '"', '\'', ',', ';', '.', ':', '!']);
+    // Unwrap symmetric Markdown emphasis (`**path**`, `*path*`) without stripping glob `*`.
+    let unemphasized =
+        if let Some(inner) = outer.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+            inner
+        } else if let Some(inner) = outer.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
+            inner
+        } else {
+            outer
+        };
+    // Strip trailing sentence `?` after a recognized file extension (e.g. `src/old.rs?`),
+    // while keeping glob tokens like `docs/foo?.md` or `docs/foo?` intact.
+    if let Some(without_q) = unemphasized.strip_suffix('?') {
+        let base = without_q.rsplit('/').next().unwrap_or(without_q);
+        if !without_q.contains('?') && has_recognized_extension(base) {
+            return without_q;
+        }
+    }
+    unemphasized
 }
 
 fn should_skip_raw_token(tok: &str) -> bool {
@@ -1037,8 +1314,6 @@ fn should_skip_raw_token(tok: &str) -> bool {
         || tok.starts_with('~')
         || tok.starts_with('/')
         || tok.starts_with('\\')
-        || tok.starts_with("/*")
-        || tok.starts_with("*/")
         || tok.contains('\0')
         || tok.contains('\\')
         || tok.contains('%')
@@ -1101,22 +1376,33 @@ fn has_recognized_extension(name: &str) -> bool {
     RECOGNIZED_EXTENSIONS.contains(&lower.as_str())
 }
 
-fn check_path_against_repo(canon_root: &Path, candidate: &str) -> Option<&'static str> {
-    let mut depth = 0isize;
+fn check_path_against_repo_from(
+    canon_root: &Path,
+    start_dir: &Path,
+    candidate: &str,
+) -> Option<&'static str> {
+    let Ok(rel_start) = start_dir.strip_prefix(canon_root) else {
+        return Some("escapes_repo_root");
+    };
+    let base_depth = rel_start
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    let mut depth = isize::try_from(base_depth).unwrap_or(isize::MAX);
     for seg in candidate.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth < 0 {
                     return Some("escapes_repo_root");
                 }
             }
-            _ => depth += 1,
+            _ => depth = depth.saturating_add(1),
         }
     }
 
-    let mut cur = canon_root.to_path_buf();
+    let mut cur = start_dir.to_path_buf();
     for seg in candidate.split('/') {
         match seg {
             "" | "." => {}
@@ -1233,18 +1519,46 @@ fn strip_bold_label(text: &str) -> &str {
     text
 }
 
-fn is_constraint_candidate_line(trimmed: &str) -> bool {
+fn is_constraint_candidate_line(trimmed: &str, is_wrapped_desc: bool) -> bool {
     let body = strip_bold_label(strip_list_marker(trimmed));
     if body.is_empty() {
         return false;
     }
-    let lower = body.to_ascii_lowercase();
+    let lower = normalize_apostrophes_lower(body);
     for sentence in split_sentences(&lower) {
-        if sentence_is_normative_constraint(sentence) {
+        if sentence_is_normative_constraint(sentence, is_wrapped_desc) {
             return true;
         }
     }
     false
+}
+
+fn is_continuation_line(trimmed: &str) -> bool {
+    if strip_list_marker(trimmed) != trimmed {
+        return false;
+    }
+    let lower = normalize_apostrophes_lower(trimmed);
+    ["and ", "or ", "nor ", "but ", "so ", "yet "]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_unterminated_descriptive_line(trimmed: &str, was_wrapped_desc: bool) -> bool {
+    let ends_sentence = trimmed.ends_with(['.', '!', '?', ';', ':']);
+    if ends_sentence {
+        return false;
+    }
+    if was_wrapped_desc && is_continuation_line(trimmed) {
+        return true;
+    }
+    let body = strip_bold_label(strip_list_marker(trimmed));
+    let raw_trimmed = normalize_apostrophes_lower(body);
+    let cleaned = raw_trimmed.trim_start_matches(['"', '\'', '(', '`']);
+    let words: Vec<&str> = cleaned
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    !words.is_empty() && is_descriptive_product_subject(&raw_trimmed, &words)
 }
 
 fn split_sentences(text: &str) -> Vec<&str> {
@@ -1271,7 +1585,7 @@ fn split_sentences(text: &str) -> Vec<&str> {
     out
 }
 
-fn sentence_is_normative_constraint(sentence: &str) -> bool {
+fn sentence_is_normative_constraint(sentence: &str, is_wrapped_desc: bool) -> bool {
     let raw_trimmed = sentence.trim_start();
     let cleaned = raw_trimmed.trim_start_matches(['"', '\'', '(', '`']);
     let words: Vec<&str> = cleaned
@@ -1291,6 +1605,10 @@ fn sentence_is_normative_constraint(sentence: &str) -> bool {
         || has_keep_out_of(&words);
     if has_strong_modal {
         return true;
+    }
+
+    if is_wrapped_desc {
+        return false;
     }
 
     let starts_with_avoid = words.first() == Some(&"avoid")
@@ -1395,7 +1713,14 @@ fn is_descriptive_adverb_use(raw_sentence: &str, words: &[&str], pos: usize) -> 
     // Check if the verb immediately following `never`/`always` is third-person singular or passive.
     words
         .get(pos + 1)
-        .is_some_and(|next| next.ends_with('s') || next.ends_with("ed"))
+        .is_some_and(|next| is_third_person_verb(next) || next.ends_with("ed"))
         || raw_sentence.contains("` always ")
         || raw_sentence.contains("` never ")
+}
+
+fn is_third_person_verb(word: &str) -> bool {
+    if !word.ends_with('s') {
+        return false;
+    }
+    !(word.ends_with("ss") || word.ends_with("us") || word.ends_with("is"))
 }

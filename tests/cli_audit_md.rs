@@ -90,8 +90,13 @@ fn plain_and_json_parity_and_instruction_file_classification() -> Result<(), Box
     assert_eq!(json["instruction_file"], Value::Bool(false));
     assert!(plain.contains("instruction_file: no\n"), "{plain}");
     assert!(plain.contains("scope: non-instruction"), "{plain}");
-    assert!(plain.contains("Xu & Wu"), "{plain}");
-    assert!(!plain.contains('%'), "{plain}");
+    assert!(
+        plain.contains(
+            "instruct the agent to follow live/existing code when prose conflicts with code"
+        ),
+        "{plain}"
+    );
+    assert!(!plain.contains("Xu & Wu"), "{plain}");
 
     let help_top = run_cli(&["help", "audit-md"])?;
     assert_eq!(help_top.status.code(), Some(0));
@@ -157,6 +162,27 @@ fn managed_index_excluded_from_effective_lines_and_candidates() -> Result<(), Bo
         constraints[0]["text"],
         Value::String("Never skip tests.".to_owned())
     );
+
+    let reset_content = format!(
+        "{INDEX_START_MARKER}\n\
+         Never skip lint.\n\
+         {INDEX_START_MARKER}\n\
+         - Never run src/inner-index-only.rs\n\
+         {INDEX_END_MARKER}\n"
+    );
+    write_file(&repo.join("reset.md"), &reset_content)?;
+    let reset_json = run_audit_json(&repo, "reset.md")?;
+    assert_eq!(reset_json["managed_index_lines"], Value::from(3));
+    assert_eq!(reset_json["effective_lines"], Value::from(2));
+    assert_eq!(reset_json["stale_path_count"], Value::from(0));
+    let reset_constraints = reset_json["constraint_candidates"]
+        .as_array()
+        .ok_or("constraint_candidates not array")?;
+    assert_eq!(reset_constraints.len(), 1, "{reset_json}");
+    assert_eq!(
+        reset_constraints[0]["text"],
+        Value::String("Never skip lint.".to_owned())
+    );
     Ok(())
 }
 
@@ -209,30 +235,53 @@ fn bloat_thresholds_and_code_precedence_semantics() -> Result<(), Box<dyn Error>
     let jb_over = run_audit_json(&repo, "AGENTS.md")?;
     assert_eq!(jb_over["bloat_warning"], Value::Bool(true));
 
-    write_file(
-        &repo.join("AGENTS.md"),
-        "# Conflict\n\nWhen documentation and code disagree,\nprefer existing code.\n",
-    )?;
-    let pos = run_audit_json(&repo, "AGENTS.md")?;
-    assert_eq!(pos["has_code_precedence_rule"], Value::Bool(true));
-    assert!(run_audit_plain(&repo, "AGENTS.md")?.contains("code_precedence_rule: present"));
-
-    write_file(
-        &repo.join("AGENTS.md"),
-        "# Conflict\n\nIf instructions conflict with live code, trust the code.\n",
-    )?;
-    assert_eq!(
-        run_audit_json(&repo, "AGENTS.md")?["has_code_precedence_rule"],
-        Value::Bool(true)
+    let large_index = format!(
+        "{INDEX_START_MARKER}\n{}\n{INDEX_END_MARKER}\nShort rule.\n",
+        "x".repeat(BLOAT_BYTE_LIMIT + 500)
     );
+    write_file(&repo.join("AGENTS.md"), &large_index)?;
+    let j_large_idx = run_audit_json(&repo, "AGENTS.md")?;
+    assert!(j_large_idx["bytes"].as_u64().unwrap_or(0) > BLOAT_BYTE_LIMIT as u64);
+    assert_eq!(j_large_idx["bloat_warning"], Value::Bool(false));
 
-    write_file(
-        &repo.join("AGENTS.md"),
-        "# Conflict\n\nIf docs and code disagree, follow the docs.\n",
-    )?;
-    let neg = run_audit_json(&repo, "AGENTS.md")?;
-    assert_eq!(neg["has_code_precedence_rule"], Value::Bool(false));
-    assert!(run_audit_plain(&repo, "AGENTS.md")?.contains("code_precedence_rule: missing"));
+    for positive in [
+        "When documentation and code disagree,\nprefer existing code.",
+        "If instructions conflict with live code, trust the code.",
+        "If docs and code conflict, existing code wins.",
+        "When documentation and code disagree, code is the source of truth.",
+    ] {
+        write_file(
+            &repo.join("AGENTS.md"),
+            &format!("# Conflict\n\n{positive}\n"),
+        )?;
+        let pos = run_audit_json(&repo, "AGENTS.md")?;
+        assert_eq!(
+            pos["has_code_precedence_rule"],
+            Value::Bool(true),
+            "{positive}"
+        );
+        assert!(run_audit_plain(&repo, "AGENTS.md")?.contains("code_precedence_rule: present"));
+    }
+
+    for negative in [
+        "If docs and code disagree, follow the docs.",
+        "If docs and code disagree, trust the docs over the code.",
+        "If docs and code conflict, documentation wins.",
+        "If docs and code disagree, do not trust the code.",
+        "If docs and code conflict, code does not win.",
+    ] {
+        write_file(
+            &repo.join("AGENTS.md"),
+            &format!("# Conflict\n\n{negative}\n"),
+        )?;
+        let neg = run_audit_json(&repo, "AGENTS.md")?;
+        assert_eq!(
+            neg["has_code_precedence_rule"],
+            Value::Bool(false),
+            "{negative}"
+        );
+        assert!(run_audit_plain(&repo, "AGENTS.md")?.contains("code_precedence_rule: missing"));
+    }
     Ok(())
 }
 
@@ -281,9 +330,11 @@ fn stale_paths_vs_bare_or_runtime_refs_and_noise_filters_and_caps() -> Result<()
     assert!(!stale_paths.contains(&".passdown/notes/a.md"));
     assert!(plain.contains("... 9 more omitted"), "{plain}");
 
+    assert_eq!(json["bare_or_runtime_ref_count"], Value::from(7));
     let bare = json["bare_or_runtime_refs"]
         .as_array()
         .ok_or("bare_or_runtime_refs not array")?;
+    assert_eq!(bare.len(), 7);
     let bare_paths: Vec<&str> = bare
         .iter()
         .filter_map(|item| item["path"].as_str())
@@ -303,6 +354,71 @@ fn stale_paths_vs_bare_or_runtime_refs_and_noise_filters_and_caps() -> Result<()
         );
     }
     assert!(!bare_paths.contains(&"project-fence.toml"));
+    assert!(plain.contains("stale_paths: 34\n"), "{plain}");
+    assert!(plain.contains("bare_or_runtime_refs: 7\n"), "{plain}");
+    assert_plain_path_findings(&plain, stale)?;
+    assert_plain_path_findings(&plain, bare)?;
+    Ok(())
+}
+
+fn assert_plain_path_findings(plain: &str, items: &[Value]) -> Result<(), Box<dyn Error>> {
+    for item in items {
+        let line = item["line"].as_u64().ok_or("missing line")?;
+        let path = item["path"].as_str().ok_or("missing path")?;
+        let reason = item["reason"].as_str().ok_or("missing reason")?;
+        assert!(
+            plain.contains(&format!("  - L{line}: {path} ({reason})\n")),
+            "plain missing item {item}: {plain}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bare_ref_and_constraint_caps_and_plain_parity() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let mut caps_doc = String::from("# Caps\n\n");
+    for i in 0..30 {
+        let _ = writeln!(caps_doc, "Missing bare_{i:02}.toml");
+        let _ = writeln!(caps_doc, "- Never skip rule {i:02}.");
+    }
+    write_file(&repo.join("caps.md"), &caps_doc)?;
+    let caps_json = run_audit_json(&repo, "caps.md")?;
+    let caps_plain = run_audit_plain(&repo, "caps.md")?;
+    assert_eq!(caps_json["bare_or_runtime_ref_count"], Value::from(30));
+    let caps_bare = caps_json["bare_or_runtime_refs"]
+        .as_array()
+        .ok_or("bare array")?;
+    assert_eq!(caps_bare.len(), MAX_REPORT_ITEMS);
+    assert_plain_path_findings(&caps_plain, caps_bare)?;
+    assert_eq!(caps_json["constraint_candidate_count"], Value::from(30));
+    let caps_constraints = caps_json["constraint_candidates"]
+        .as_array()
+        .ok_or("constraints array")?;
+    assert_eq!(caps_constraints.len(), MAX_REPORT_ITEMS);
+    assert!(
+        caps_plain.contains("bare_or_runtime_refs: 30\n"),
+        "{caps_plain}"
+    );
+    assert!(
+        caps_plain.contains("constraint_candidates: 30\n"),
+        "{caps_plain}"
+    );
+    assert_eq!(
+        caps_plain.matches("... 5 more omitted").count(),
+        2,
+        "{caps_plain}"
+    );
+    for item in caps_constraints {
+        let line = item["line"].as_u64().ok_or("missing line")?;
+        let heading = item["heading"].as_str().ok_or("missing heading")?;
+        let text = item["text"].as_str().ok_or("missing text")?;
+        assert!(
+            caps_plain.contains(&format!("  - L{line} [{heading}]: {text}\n")),
+            "plain missing constraint {item}: {caps_plain}"
+        );
+    }
     Ok(())
 }
 
@@ -348,10 +464,15 @@ fn constraint_detection_keeps_imperatives_and_skips_descriptive_prose() -> Resul
 - Require regression tests for bug fixes.
 - Keep secrets out of logs and fixtures.
 - When editing notes, never leave stale hashes.
+- Services never bypass auth.
+- Private keys never go in logs.
+- Don\u{2019}t skip checks.
 
 # Product overview
 
 - Passdown always fails open on malformed input.
+- Passdown makes no network calls
+and never spawns git.
 - The CLI never launches a browser or makes network requests.
 - It never writes directly to notes/.
 - `passdown hook` always exits `0` on corrupt state.
@@ -367,7 +488,7 @@ fn constraint_detection_keeps_imperatives_and_skips_descriptive_prose() -> Resul
         .filter_map(|item| item["text"].as_str())
         .collect();
 
-    assert_eq!(texts.len(), 11, "{texts:?}");
+    assert_eq!(texts.len(), 14, "{texts:?}");
     for expected in [
         "Never commit real secrets.",
         "Always run tests before pushing.",
@@ -380,6 +501,9 @@ fn constraint_detection_keeps_imperatives_and_skips_descriptive_prose() -> Resul
         "Require regression tests for bug fixes.",
         "Keep secrets out of logs and fixtures.",
         "When editing notes, never leave stale hashes.",
+        "Services never bypass auth.",
+        "Private keys never go in logs.",
+        "Don\u{2019}t skip checks.",
     ] {
         assert!(
             texts.contains(&expected),
@@ -470,62 +594,7 @@ fn rejects_symlinks_fifo_oversized_non_utf8_and_stays_read_only() -> Result<(), 
     fs::write(repo.join("too-big.md"), vec![b'a'; MAX_AUDIT_MD_BYTES + 1])?;
 
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        symlink(repo.join("real.md"), repo.join("intra-link.md"))?;
-        symlink(outside.join("secret.md"), repo.join("escape-link.md"))?;
-        symlink(&outside, repo.join("escape-dir"))?;
-        symlink(repo.join("docs"), repo.join("dir-link"))?;
-        symlink(outside.join("missing.md"), repo.join("dangling-escape.md"))?;
-        symlink(
-            Path::new("../../outside/missing.md"),
-            repo.join("docs/rel-dangling-escape.md"),
-        )?;
-
-        write_file(
-            &repo.join("refs-links.md"),
-            "Refs: `escape-dir/x.md`, `dir-link/target.md`, `dangling-escape.md`, `docs/rel-dangling-escape.md`.\n",
-        )?;
-        let ref_json = run_audit_json(&repo, "refs-links.md")?;
-        let stale = ref_json["stale_paths"]
-            .as_array()
-            .ok_or("stale_paths not array")?;
-        assert!(
-            stale
-                .iter()
-                .any(|f| f["path"] == "escape-dir/x.md" && f["reason"] == "escapes_repo_root"),
-            "{ref_json}"
-        );
-        assert!(
-            stale
-                .iter()
-                .any(|f| f["path"] == "docs/rel-dangling-escape.md"
-                    && f["reason"] == "escapes_repo_root"),
-            "{ref_json}"
-        );
-        assert!(
-            !stale.iter().any(|f| f["path"] == "dir-link/target.md"),
-            "{ref_json}"
-        );
-        let bare = ref_json["bare_or_runtime_refs"]
-            .as_array()
-            .ok_or("bare_or_runtime_refs not array")?;
-        assert!(
-            bare.iter()
-                .any(|f| f["path"] == "dangling-escape.md" && f["reason"] == "escapes_repo_root"),
-            "{ref_json}"
-        );
-
-        for bad in [
-            "intra-link.md",
-            "escape-link.md",
-            "escape-dir/secret.md",
-            "dir-link/target.md",
-        ] {
-            let out = run_cli(&["audit-md", "--repo", path_str(&repo)?, bad])?;
-            assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad}");
-        }
-    }
+    check_symlink_rejections_and_refs(&repo, &outside)?;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -559,5 +628,156 @@ fn rejects_symlinks_fifo_oversized_non_utf8_and_stays_read_only() -> Result<(), 
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(before_repo, snapshot_tree(&repo)?);
     assert_eq!(before_data, snapshot_tree(&data)?);
+
+    // Passing a regular file as --repo triggers an OS ENOTDIR I/O error (exit 1).
+    let io_out = run_cli(&[
+        "audit-md",
+        "--repo",
+        path_str(&repo.join("real.md"))?,
+        "x.md",
+    ])?;
+    assert_eq!(io_out.status.code(), Some(1));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_symlink_rejections_and_refs(repo: &Path, outside: &Path) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+    symlink(repo.join("real.md"), repo.join("intra-link.md"))?;
+    symlink(outside.join("secret.md"), repo.join("escape-link.md"))?;
+    symlink(outside, repo.join("escape-dir"))?;
+    symlink(repo.join("docs"), repo.join("dir-link"))?;
+    symlink(outside.join("missing.md"), repo.join("dangling-escape.md"))?;
+    symlink(
+        Path::new("../../outside/missing.md"),
+        repo.join("docs/rel-dangling-escape.md"),
+    )?;
+
+    write_file(
+        &repo.join("refs-links.md"),
+        "Refs: `escape-dir/x.md`, `dir-link/target.md`, `dangling-escape.md`, `docs/rel-dangling-escape.md`.\n",
+    )?;
+    let ref_json = run_audit_json(repo, "refs-links.md")?;
+    let stale = ref_json["stale_paths"]
+        .as_array()
+        .ok_or("stale_paths not array")?;
+    assert!(
+        stale
+            .iter()
+            .any(|f| f["path"] == "escape-dir/x.md" && f["reason"] == "escapes_repo_root"),
+        "{ref_json}"
+    );
+    assert!(
+        stale
+            .iter()
+            .any(|f| f["path"] == "docs/rel-dangling-escape.md"
+                && f["reason"] == "escapes_repo_root"),
+        "{ref_json}"
+    );
+    assert!(
+        !stale.iter().any(|f| f["path"] == "dir-link/target.md"),
+        "{ref_json}"
+    );
+    let bare = ref_json["bare_or_runtime_refs"]
+        .as_array()
+        .ok_or("bare_or_runtime_refs not array")?;
+    assert!(
+        bare.iter()
+            .any(|f| f["path"] == "dangling-escape.md" && f["reason"] == "escapes_repo_root"),
+        "{ref_json}"
+    );
+    for bad in [
+        "intra-link.md",
+        "escape-link.md",
+        "escape-dir/secret.md",
+        "dir-link/target.md",
+    ] {
+        let out = run_cli(&["audit-md", "--repo", path_str(repo)?, bad])?;
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad}");
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_links_file_pairs_product_names_emphasis_and_adversarial_links(
+) -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    write_file(&repo.join("README.md"), "# Root\n")?;
+    write_file(&repo.join("AGENTS.md"), "# Root Agents\n")?;
+    write_file(&repo.join("docs/guide.md"), "# Sibling Guide\n")?;
+    write_file(
+        &repo.join("docs/AGENTS.md"),
+        "Links: [readme](../README.md), [guide](guide.md), [out](../../outside.md), [miss](../missing.md), [sib](missing-sib.md).\n\
+         Prose: `../README.md`, `../missing-prose.md`, AGENTS.md/CLAUDE.md, Node.js, Next.js, app.js, ./node.js.\n\
+         Wrapped: **docs/old.md**, src/old.rs?, src/*.rs, docs/foo?.md, docs/sub/*.\n",
+    )?;
+
+    let json = run_audit_json(&repo, "docs/AGENTS.md")?;
+    let stale_items = json["stale_paths"]
+        .as_array()
+        .ok_or("stale_paths not array")?;
+    let stale: Vec<&str> = stale_items
+        .iter()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert!(
+        stale_items
+            .iter()
+            .any(|item| item["path"] == "../../outside.md" && item["reason"] == "escapes_repo_root"),
+        "{json}"
+    );
+    for expected in [
+        "../missing.md",
+        "../missing-prose.md",
+        "docs/old.md",
+        "src/old.rs",
+    ] {
+        assert!(stale.contains(&expected), "missing {expected} in {stale:?}");
+    }
+    for unexpected in [
+        "../README.md",
+        "guide.md",
+        "AGENTS.md/CLAUDE.md",
+        "src/*.rs",
+        "docs/foo?.md",
+        "docs/sub/*",
+    ] {
+        assert!(
+            !stale.contains(&unexpected),
+            "unexpected {unexpected} in {stale:?}"
+        );
+    }
+
+    let bare: Vec<&str> = json["bare_or_runtime_refs"]
+        .as_array()
+        .ok_or("bare_or_runtime_refs not array")?
+        .iter()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    for expected in ["missing-sib.md", "CLAUDE.md", "app.js", "node.js"] {
+        assert!(bare.contains(&expected), "missing {expected} in {bare:?}");
+    }
+    for unexpected in ["guide.md", "Node.js", "Next.js", "AGENTS.md"] {
+        assert!(
+            !bare.contains(&unexpected),
+            "unexpected {unexpected} in {bare:?}"
+        );
+    }
+
+    // Adversarial deeply nested brackets and unclosed 1 MiB bracket/link lines must complete fast without overflow or O(N^2) hang.
+    let nested = "[".repeat(200_000) + "a" + &"](x)".repeat(200_000);
+    assert!(nested.len() < MAX_AUDIT_MD_BYTES);
+    write_file(&repo.join("nested.md"), &nested)?;
+    let _ = run_audit_json(&repo, "nested.md")?;
+
+    let unclosed_brackets = "[".repeat(MAX_AUDIT_MD_BYTES);
+    write_file(&repo.join("brackets.md"), &unclosed_brackets)?;
+    let _ = run_audit_json(&repo, "brackets.md")?;
+
+    let unclosed_links = "[a](".repeat(MAX_AUDIT_MD_BYTES / 4);
+    write_file(&repo.join("unclosed-links.md"), &unclosed_links)?;
+    let _ = run_audit_json(&repo, "unclosed-links.md")?;
+
     Ok(())
 }
