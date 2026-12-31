@@ -720,18 +720,20 @@ fn ts_decorators_class_exprs_paren_comments_ns_redaction_and_chunk_deadline() ->
     assert_eq!(extract_symbol("p.js", paren_cmt, "f")?.name, "f");
 
     // Finding 10: huge single valid string literal respects cooperative 50 ms chunk deadline.
-    let huge_str = format!("const s = \"{}\";\n", "a".repeat(16 * 1024 * 1024));
-    let start = Instant::now();
-    let huge_res = list_symbols("huge_str.js", &huge_str);
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "16 MiB string literal took {elapsed:?} (cooperative deadline did not fire promptly)"
-    );
-    assert!(
-        matches!(huge_res, Ok(_) | Err(SymbolError::ParseLimitExceeded(_))),
-        "unexpected result for huge string literal: {huge_res:?}"
-    );
+    for (label, terminator) in [("LF", "\n"), ("CRLF", "\r\n")] {
+        let huge_str = format!("const s = \"{}\";{terminator}", "a".repeat(16 * 1024 * 1024));
+        let start = Instant::now();
+        let huge_res = list_symbols("huge_str.js", &huge_str);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "16 MiB {label} string literal took {elapsed:?} (cooperative deadline did not fire promptly)"
+        );
+        assert!(
+            matches!(huge_res, Ok(_) | Err(SymbolError::ParseLimitExceeded(_))),
+            "unexpected result for huge {label} string literal: {huge_res:?}"
+        );
+    }
 
     // Finding 12: deep TS type annotation nesting fails closed (> 128).
     let deep_ts = format!(

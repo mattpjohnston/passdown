@@ -219,14 +219,23 @@ enum GoDirectiveMode {
 ///   `comment` subtrees inside substitutions) verbatim, omits extra spaces
 ///   around `{`/`}` inside `jsx_expression` nodes, and falls back to the
 ///   line-normalized input if parsing hits a safety limit.
+fn normalize_line_endings_cow(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(normalize_line_endings(text))
+    }
+}
+
 #[must_use]
 pub fn normalize_symbol_body(lang: SymbolLang, raw: &str) -> String {
-    let normalized = normalize_line_endings(raw);
+    let normalized = normalize_line_endings_cow(raw);
     match lang {
         SymbolLang::Rust => normalize_rust(&normalized),
         SymbolLang::Go => normalize_go_for_symbol(&normalized, None, GoDirectiveMode::Current),
         #[cfg(feature = "extra-langs")]
-        other => extra::normalize_extra_checked(other, &normalized).unwrap_or(normalized),
+        other => extra::normalize_extra_checked(other, &normalized)
+            .unwrap_or_else(|_| normalized.into_owned()),
     }
 }
 
@@ -352,7 +361,7 @@ pub fn list_symbols(
     source_text: &str,
 ) -> Result<Vec<SymbolExtraction>, SymbolError> {
     let lang = detect_language(path_or_ext)?;
-    let normalized = normalize_line_endings(source_text);
+    let normalized = normalize_line_endings_cow(source_text);
     #[cfg(feature = "extra-langs")]
     if !matches!(lang, SymbolLang::Rust | SymbolLang::Go) {
         return extra::extract_extra_symbols_finalized(lang, &normalized, MAX_LIST_BODY_BYTES);
@@ -477,7 +486,7 @@ fn extract_symbol_impl(
 ) -> Result<SymbolExtraction, SymbolError> {
     validate_symbol_name(query)?;
     let lang = detect_language(path_or_ext)?;
-    let normalized = normalize_line_endings(source_text);
+    let normalized = normalize_line_endings_cow(source_text);
     #[cfg(feature = "extra-langs")]
     if !matches!(lang, SymbolLang::Rust | SymbolLang::Go) {
         return extra::extract_extra_symbol_finalized(
@@ -706,10 +715,8 @@ struct LineIndex {
 impl LineIndex {
     fn new(text: &str) -> Self {
         let mut starts = vec![0usize];
-        for (idx, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                starts.push(idx + 1);
-            }
+        for (idx, _) in text.match_indices('\n') {
+            starts.push(idx + 1);
         }
         Self { starts }
     }
