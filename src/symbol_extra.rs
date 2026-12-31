@@ -459,7 +459,8 @@ fn push_extra_symbol(
         return;
     };
     let (start_byte, end_byte) = span;
-    let (start_line, end_line) = lines.span_lines(start_byte, end_byte);
+    let report_start = prefix_span.map_or(start_byte, |(ps, _)| ps.min(start_byte));
+    let (start_line, end_line) = lines.span_lines(report_start, end_byte);
     out.push(ExtraSymbolRecord {
         name: name.to_owned(),
         qualified_name,
@@ -1623,38 +1624,44 @@ impl JsNormState<'_> {
             self.jsx_expr_depths.push(depth);
         }
         if node.child_count() == 0 {
-            let slice = node_text(node, self.text);
-            if !slice.is_empty() {
-                let in_jsx_expr_brace =
-                    self.jsx_expr_depths.last() == Some(&depth.saturating_sub(1));
-                let is_jsx_open = in_jsx_expr_brace && slice == "{";
-                let is_jsx_close = in_jsx_expr_brace && slice == "}";
-                let in_jsx_tag = node.parent().is_some_and(|p| {
-                    matches!(
-                        p.kind(),
-                        "jsx_opening_element"
-                            | "jsx_closing_element"
-                            | "jsx_self_closing_element"
-                            | "jsx_fragment"
-                    )
-                });
-                let is_jsx_boundary = self.jsx_child != JsxChildState::None
-                    && (is_jsx_open || (in_jsx_tag && matches!(slice, "<" | "</")));
-                let tight = self.prev_was_jsx_open_brace || is_jsx_close || is_jsx_boundary;
-                self.emit_separator(node.start_position().row, node.start_byte(), tight, tight);
-                self.out.push_str(slice);
-                self.prev_was_jsx_open_brace = is_jsx_open;
-                self.jsx_child = if is_jsx_close || (in_jsx_tag && slice == ">") {
-                    JsxChildState::AfterChild
-                } else {
-                    JsxChildState::None
-                };
-                self.prev_end_row = Some(node.end_position().row);
-                self.prev_end_byte = Some(node.end_byte());
-            }
+            self.visit_leaf(node, depth);
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn visit_leaf(&mut self, node: Node<'_>, depth: usize) {
+        let slice = node_text(node, self.text);
+        if slice.is_empty() {
+            return;
+        }
+        let in_jsx_expr_brace = self.jsx_expr_depths.last() == Some(&depth.saturating_sub(1));
+        let is_jsx_open = in_jsx_expr_brace && slice == "{";
+        let is_jsx_close = in_jsx_expr_brace && slice == "}";
+        let is_jsx_tag_tok = matches!(slice, "<" | "</" | ">" | "/>");
+        let in_jsx_tag = is_jsx_tag_tok
+            && node.parent().is_some_and(|p| {
+                matches!(
+                    p.kind(),
+                    "jsx_opening_element"
+                        | "jsx_closing_element"
+                        | "jsx_self_closing_element"
+                        | "jsx_fragment"
+                )
+            });
+        let is_jsx_boundary = self.jsx_child != JsxChildState::None
+            && (is_jsx_open || (in_jsx_tag && matches!(slice, "<" | "</")));
+        let tight = self.prev_was_jsx_open_brace || is_jsx_close || is_jsx_boundary;
+        self.emit_separator(node.start_position().row, node.start_byte(), tight, tight);
+        self.out.push_str(slice);
+        self.prev_was_jsx_open_brace = is_jsx_open;
+        self.jsx_child = if is_jsx_close || (in_jsx_tag && matches!(slice, ">" | "/>")) {
+            JsxChildState::AfterChild
+        } else {
+            JsxChildState::None
+        };
+        self.prev_end_row = Some(node.end_position().row);
+        self.prev_end_byte = Some(node.end_byte());
     }
 }
 

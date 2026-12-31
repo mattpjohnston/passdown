@@ -947,3 +947,89 @@ fn round3_regressions_modules_jsx_refs_multiline_cmt_and_unowned_fns() -> TestRe
     );
     Ok(())
 }
+
+#[test]
+fn round4_regressions_self_closing_jsx_and_multiline_prefix_lines() -> TestResult {
+    // Round 4 #1: self-closing JSX elements preserve spacing in both JSX and TSX.
+    for path in ["sc.jsx", "sc.tsx"] {
+        assert_norm_ne(
+            path,
+            "View",
+            "function View() { return <p><A/> <B/></p>; }\n",
+            "function View() { return <p><A/><B/></p>; }\n",
+        )?;
+        assert_norm_ne(
+            path,
+            "View",
+            "function View({ x }) { return <p><A/> {x}</p>; }\n",
+            "function View({ x }) { return <p><A/>{x}</p>; }\n",
+        )?;
+    }
+
+    // Round 4 #2: multiline prefix_span sets start_line to line 1 for reverify snippet selection.
+    let ml_before = "export const\n  g = () => 2;\n";
+    let ml_after = "export let\n  g = () => 2;\n";
+    let sym_before = extract_symbol("ml.js", ml_before, "g")?;
+    let sym_after = extract_symbol("ml.js", ml_after, "g")?;
+    assert_eq!(sym_before.start_line, 1);
+    assert_eq!(sym_before.end_line, 2);
+    assert_eq!(sym_after.start_line, 1);
+    assert_eq!(sym_after.end_line, 2);
+    assert_ne!(sym_before.normalized_sha256, sym_after.normalized_sha256);
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&repo)?;
+    std::fs::create_dir_all(&data)?;
+    let init_status = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&repo)
+        .status()?;
+    assert!(init_status.success());
+    let file_path = repo.join("ml.js");
+    std::fs::write(&file_path, ml_before)?;
+    let bin = env!("CARGO_BIN_EXE_passdown");
+    let run = |args: &[&str]| -> Result<std::process::Output, Box<dyn Error>> {
+        Ok(std::process::Command::new(bin)
+            .args(args)
+            .current_dir(&repo)
+            .env("PASSDOWN_DATA_DIR", &data)
+            .env("TZ", "UTC")
+            .output()?)
+    };
+    assert!(run(&["init"])?.status.success());
+    let kept = run(&[
+        "keep",
+        "--id",
+        "ml-mod-1",
+        "--label",
+        "why",
+        "--source",
+        "code:ml.js",
+        "--symbol",
+        "g",
+        "--body",
+        "Exported callback.",
+        "--today",
+        "2026-12-30",
+    ])?;
+    assert!(
+        kept.status.success(),
+        "keep failed: {}",
+        String::from_utf8_lossy(&kept.stderr)
+    );
+    std::fs::write(&file_path, ml_after)?;
+    let rev = run(&["reverify", "--today", "2026-12-30", "ml-mod-1"])?;
+    assert!(
+        rev.status.success(),
+        "reverify failed: {}",
+        String::from_utf8_lossy(&rev.stderr)
+    );
+    let rev_out = String::from_utf8(rev.stdout)?;
+    assert!(
+        rev_out.contains("export let"),
+        "expected reverify snippet to include line 1 'export let', got:\n{rev_out}"
+    );
+    Ok(())
+}
