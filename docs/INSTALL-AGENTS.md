@@ -10,10 +10,10 @@ Install via Homebrew (macOS and Linux, arm64 and x86-64):
 brew install mattpjohnston/tap/passdown
 ```
 
-Or use the release binary installers for `v0.2.0` (verified via HTTPS and SHA-256):
+Or use the release binary installers for `v0.3.0` (verified via HTTPS and SHA-256):
 
-- Linux and macOS: `packaging/install.sh` (downloads from `https://github.com/mattpjohnston/passdown/releases/download/v0.2.0/`).
-- Windows: `packaging/install.ps1` (`v0.2.0` Windows binaries are unsigned; Authenticode signing is tracked in Issue #13).
+- Linux and macOS: `packaging/install.sh` (downloads from `https://github.com/mattpjohnston/passdown/releases/download/v0.3.0/`).
+- Windows: `packaging/install.ps1` (`v0.3.0` Windows binaries are unsigned; Authenticode signing is tracked in Issue #13).
 
 Or build from a trusted source checkout (Rust >= 1.89):
 

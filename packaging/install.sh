@@ -3,7 +3,7 @@
 # Downloads the release archive and .sha256 checksum over HTTPS and verifies SHA-256 before installing.
 set -eu
 
-VERSION="${PASSDOWN_VERSION:-0.2.0}"
+VERSION="${PASSDOWN_VERSION:-0.3.0}"
 BASE_URL="${PASSDOWN_RELEASE_BASE_URL:-https://github.com/mattpjohnston/passdown/releases/download}"
 INSTALL_DIR="${PASSDOWN_INSTALL_DIR:-${HOME}/.local/bin}"
 DRY_RUN=0
@@ -17,7 +17,7 @@ Downloads the release archive and its .sha256 checksum over HTTPS, verifies the
 SHA-256 digest before extracting, and installs the `passdown` binary.
 
 Environment overrides:
-  PASSDOWN_VERSION          Release version without leading 'v' (default: 0.2.0)
+  PASSDOWN_VERSION          Release version without leading 'v' (default: 0.3.0)
   PASSDOWN_RELEASE_BASE_URL Base releases URL (default: GitHub Releases for mattpjohnston/passdown)
   PASSDOWN_INSTALL_DIR      Destination directory (default: $HOME/.local/bin)
 EOF
