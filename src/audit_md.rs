@@ -264,6 +264,8 @@ pub fn audit_markdown_file(
             )));
         }
     }
+    #[cfg(not(unix))]
+    let _ = &pre_meta;
 
     let bytes = read_bounded(file, MAX_AUDIT_MD_BYTES).map_err(|err| match err {
         HookInputError::PayloadTooLarge { max_bytes } => AuditMdError::Usage(format!(
