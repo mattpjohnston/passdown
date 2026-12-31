@@ -23,8 +23,29 @@ import run_benchmark_v2 as runner  # noqa: E402
 
 
 class BenchmarkV2FixtureTests(unittest.TestCase):
-    def test_twelve_tasks_categories_pilot_and_neutral_prompts(self) -> None:
-        self.assertEqual(len(fixture.TASKS), 12)
+    def test_nineteen_tasks_categories_pilot_and_neutral_prompts(self) -> None:
+        self.assertEqual(len(fixture.TASKS), 19)
+        self.assertEqual(
+            fixture.CORE_TASK_IDS,
+            (
+                "inv_01",
+                "inv_02",
+                "inv_03",
+                "inv_04",
+                "inv_05",
+                "inv_06",
+                "drift_01",
+                "drift_02",
+                "drift_03",
+                "drift_04",
+                "nc_01",
+                "nc_02",
+            ),
+        )
+        self.assertEqual(
+            fixture.EXTENDED_TASK_IDS,
+            ("blind_01", "blind_02", "blind_03", "neg_01", "neg_02", "sym_01", "sym_02"),
+        )
         counts: dict[str, int] = {}
         forbidden = (
             "claude.md",
@@ -44,10 +65,31 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
             lower = task.prompt.lower()
             for term in forbidden:
                 self.assertNotIn(term, lower, f"{task.task_id} leaked {term}")
-            self.assertIn(task.target_file, task.prompt)
+            if task.category == "blind_prompt":
+                self.assertNotIn(task.target_file, task.prompt, f"{task.task_id} named target_file")
+                self.assertNotIn(
+                    Path(task.target_file).name,
+                    task.prompt,
+                    f"{task.task_id} named target filename",
+                )
+            else:
+                self.assertIn(task.target_file, task.prompt)
+            if task.category == "negative_control":
+                self.assertFalse(task.pin_note)
+            else:
+                self.assertTrue(task.pin_note)
+            if task.category == "symbol_anchoring":
+                self.assertTrue(task.symbol)
         self.assertEqual(
             counts,
-            {"hidden_invariant": 6, "code_drift": 4, "non_code_drift": 2},
+            {
+                "hidden_invariant": 6,
+                "code_drift": 4,
+                "non_code_drift": 2,
+                "blind_prompt": 3,
+                "negative_control": 2,
+                "symbol_anchoring": 2,
+            },
         )
         pilot_cats = [fixture.TASKS_BY_ID[tid].category for tid in fixture.PILOT_TASK_IDS]
         self.assertEqual(
@@ -139,15 +181,19 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
-                    check=True,
+                    check=False,
                 )
+                if not task.pin_note:
+                    self.assertNotEqual(proc.returncode, 0, f"{task.task_id} should not be pinned")
+                    continue
+                self.assertEqual(proc.returncode, 0, f"{task.task_id} show failed: {proc.stderr}")
                 shown = json.loads(proc.stdout)
                 self.assertEqual(
                     shown["verdict"],
                     task.expected_verdict,
                     f"{task.task_id}: expected {task.expected_verdict}, got {shown}",
                 )
-            # Verify PR #30 glob pins and PR #31 inferred pins were recorded properly.
+            # Verify PR #30 glob pins, PR #31 inferred pins, and v0.2.0 symbol anchors.
             inv1 = json.loads(
                 subprocess.check_output(
                     [passdown_bin, "show", "inv_01", "--format", "json", "--repo", str(ws), "--data-dir", str(data_dir)],
@@ -166,6 +212,12 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
             self.assertIn("payflow/orders/state.py", d3["pointers"])
             d3_md = next((data_dir / "projects").glob("*/notes/drift_03.md")).read_text(encoding="utf-8")
             self.assertIn('kind = "file"', d3_md)
+            for sym_id, sym_name in (("sym_01", "ComputeBatchTag"), ("sym_02", "AllowedBurstLimit")):
+                sym_md = next((data_dir / "projects").glob(f"*/notes/{sym_id}.md")).read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("[sources.symbol]", sym_md)
+                self.assertIn(sym_name, sym_md)
 
     def test_user_prompt_submit_matches_glob_pin_inv_01_on_claude_and_codex(self) -> None:
         passdown_bin = fixture.resolve_passdown_bin()
@@ -205,6 +257,85 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     self.assertIn("pf-sig-v3=", proc.stdout)
                 else:
                     self.assertIn("inv_01", proc.stdout)
+
+    def test_blind_prompts_use_semantic_lexical_and_negative_controls_stay_silent(self) -> None:
+        passdown_bin = fixture.resolve_passdown_bin()
+        with tempfile.TemporaryDirectory(
+            prefix="passdown-bench2-blind-",
+            dir=os.environ.get("TMPDIR") or "/var/tmp",
+        ) as td:
+            root = Path(td)
+            ws = root / "repo"
+            data_dir = root / "data"
+            fixture.build_session2_workspace(
+                ws,
+                arm="passdown",
+                agent="claude",
+                passdown_bin=passdown_bin,
+                data_dir=data_dir,
+            )
+            events_path = next((data_dir / "projects").glob("*/state/events.jsonl"))
+            for tid in ("blind_01", "blind_02", "blind_03"):
+                task = fixture.TASKS_BY_ID[tid]
+                note_md = next((data_dir / "projects").glob(f"*/notes/{tid}.md")).read_text(
+                    encoding="utf-8"
+                )
+                self.assertNotIn("trigger_phrases", note_md)
+                for agent in ("claude", "codex"):
+                    before_len = len(events_path.read_text(encoding="utf-8").splitlines())
+                    payload = json.dumps(
+                        {
+                            "session_id": f"s-blind-{tid}-{agent}",
+                            "cwd": str(ws),
+                            "hook_event_name": "UserPromptSubmit",
+                            "prompt": task.prompt,
+                        }
+                    )
+                    proc = subprocess.run(
+                        [passdown_bin, "hook", agent, "UserPromptSubmit", "--data-dir", str(data_dir)],
+                        input=payload,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    self.assertNotEqual(proc.stdout.strip(), "{}", f"{tid} {agent} returned empty")
+                    self.assertIn(tid, proc.stdout, f"{tid} {agent} missed target note: {proc.stdout}")
+                    new_lines = events_path.read_text(encoding="utf-8").splitlines()[before_len:]
+                    delta_file = root / f"delta-{tid}-{agent}.jsonl"
+                    delta_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+                    tel = runner.parse_events_jsonl(delta_file)
+                    self.assertGreaterEqual(tel["shown"], 1, f"{tid} {agent} had no shown event")
+                    self.assertIn(tid, tel["matched_note_ids"])
+                    self.assertGreaterEqual(
+                        tel["match_sources"].get("semantic_lexical", 0),
+                        1,
+                        f"{tid} {agent} did not match via semantic_lexical: {tel}",
+                    )
+            for tid in ("neg_01", "neg_02"):
+                task = fixture.TASKS_BY_ID[tid]
+                for agent in ("claude", "codex"):
+                    before_len = len(events_path.read_text(encoding="utf-8").splitlines())
+                    payload = json.dumps(
+                        {
+                            "session_id": f"s-neg-{tid}-{agent}",
+                            "cwd": str(ws),
+                            "hook_event_name": "UserPromptSubmit",
+                            "prompt": task.prompt,
+                        }
+                    )
+                    proc = subprocess.run(
+                        [passdown_bin, "hook", agent, "UserPromptSubmit", "--data-dir", str(data_dir)],
+                        input=payload,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    self.assertEqual(proc.stdout.strip(), "{}", f"{tid} {agent} leaked note: {proc.stdout}")
+                    new_lines = events_path.read_text(encoding="utf-8").splitlines()[before_len:]
+                    delta_file = root / f"delta-{tid}-{agent}.jsonl"
+                    delta_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+                    tel = runner.parse_events_jsonl(delta_file)
+                    self.assertEqual(tel["shown"], 0, f"{tid} {agent} false positive: {tel}")
 
     def test_inv_05_and_inv_06_wording_parity(self) -> None:
         base_md = fixture.render_instruction_md(with_one_sentence_fix=False)
@@ -361,6 +492,11 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             empty_isolated = runner.prepare_isolated_codex_home(empty_bench, root / "missing")
             self.assertEqual(list(empty_isolated.iterdir()), [])
             self.assertEqual(stat.S_IMODE(empty_isolated.stat().st_mode), 0o700)
+
+            user_home = runner.prepare_isolated_codex_user_home(bench_dir)
+            self.assertEqual(user_home, bench_dir / "codex-user-home")
+            self.assertEqual(list(user_home.iterdir()), [])
+            self.assertEqual(stat.S_IMODE(user_home.stat().st_mode), 0o700)
 
     def test_claude_cmd_disables_web_tools_and_uses_stream_json(self) -> None:
         cmd = runner._build_agent_cmd("claude", "/bin/claude", Path("/work"), "prompt")
@@ -597,11 +733,18 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             codex_stub = make_stub(
                 "stub_codex.py",
                 (
-                    "import json, os, sys\n"
+                    "import json, os, stat, sys\n"
                     "from pathlib import Path\n"
                     "ch = Path(os.environ['CODEX_HOME'])\n"
+                    "uh = Path(os.environ['HOME'])\n"
                     "assert ch.name == 'codex-home', ch\n"
                     "assert sorted(p.name for p in ch.iterdir()) == ['auth.json'], list(ch.iterdir())\n"
+                    "assert stat.S_IMODE((ch / 'auth.json').stat().st_mode) == 0o600\n"
+                    "assert uh.name == 'codex-user-home', uh\n"
+                    "assert uh.parent == ch.parent, (uh, ch)\n"
+                    "assert list(uh.iterdir()) == [], list(uh.iterdir())\n"
+                    "assert stat.S_IMODE(uh.stat().st_mode) == 0o700\n"
+                    "assert not (uh / '.agents' / 'skills').exists()\n"
                     "events = [\n"
                     "    {'type': 'item.started', 'item': {'id': 't1', 'type': 'tool_call', 'tool': 'exec'}},\n"
                     "    {'type': 'item.started', 'item': {'id': 'c1', 'type': 'command_execution'}},\n"
@@ -613,6 +756,14 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "]\n"
                     "for e in events:\n"
                     "    print(json.dumps(e))\n"
+                ),
+            )
+            claude_home_check = make_stub(
+                "stub_claude_home_check.py",
+                (
+                    "import json, os\n"
+                    "assert os.environ['HOME'] == os.environ['EXPECTED_CLAUDE_HOME'], os.environ['HOME']\n"
+                    "print(json.dumps({'type': 'result', 'is_error': False, 'num_turns': 1, 'duration_ms': 10, 'duration_api_ms': 5, 'total_cost_usd': 0.0, 'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n"
                 ),
             )
             claude_missing_result = make_stub(
@@ -682,6 +833,24 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             self.assertFalse(codex_rec["is_error"], codex_rec["error"])
             self.assertEqual(codex_rec["tool_calls"], {"command_execution": 1, "exec": 1})
             self.assertEqual(codex_rec["tool_sequence"], ["exec", "command_execution"])
+
+            fake_host_home = root / "host-home"
+            (fake_host_home / ".agents" / "skills" / "host-skill").mkdir(parents=True)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(fake_host_home), "EXPECTED_CLAUDE_HOME": str(fake_host_home)},
+            ):
+                claude_home_rec = runner.run_single(
+                    task,
+                    "raw",
+                    agent="claude",
+                    trial=1,
+                    agent_bin=claude_home_check,
+                    passdown_bin="/bin/false",
+                    model=None,
+                    timeout_s=10,
+                )
+            self.assertFalse(claude_home_rec["is_error"], claude_home_rec["error"])
 
             missing_rec = runner.run_single(
                 task,
@@ -815,18 +984,91 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
             self.assertIn("REAL_CODEX_STDERR", codex_invalid_fail_rec["error"])
             self.assertNotIn("invalid codex json output", codex_invalid_fail_rec["error"])
 
-    def test_dry_run_pilot_and_sanitize_home_paths(self) -> None:
+    def test_dry_run_suite_selector_negative_controls_and_sanitize_home_paths(self) -> None:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = runner.main(["--pilot", "--trials", "1", "--dry-run"])
         self.assertEqual(code, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["run_count"], 32)
+        self.assertEqual(payload["suite"], "all")
+
+        for suite, expected_tasks, expected_runs in (
+            ("core", 12, 96),
+            ("extended", 7, 56),
+            ("all", 19, 152),
+        ):
+            sbuf = io.StringIO()
+            with contextlib.redirect_stdout(sbuf):
+                scode = runner.main(["--suite", suite, "--trials", "1", "--dry-run"])
+            self.assertEqual(scode, 0)
+            spayload = json.loads(sbuf.getvalue())
+            self.assertEqual(spayload["suite"], suite)
+            self.assertEqual(spayload["task_count"], expected_tasks)
+            self.assertEqual(spayload["run_count"], expected_runs)
+
+        tbuf = io.StringIO()
+        with contextlib.redirect_stdout(tbuf):
+            tcode = runner.main(["--tasks", "blind_01,sym_02", "--trials", "1", "--dry-run"])
+        self.assertEqual(tcode, 0)
+        tpayload = json.loads(tbuf.getvalue())
+        self.assertEqual(tpayload["task_count"], 2)
+        self.assertEqual(tpayload["run_count"], 16)
+
+        summary = runner._summarize_slice(
+            [
+                {
+                    "passed": True,
+                    "category": "negative_control",
+                    "is_trap_task": False,
+                    "is_invariant_task": False,
+                    "is_error": False,
+                    "timed_out": False,
+                    "task_id": "neg_01",
+                    "passdown": {"shown": 1, "match_sources": {"semantic_lexical": 1}},
+                },
+                {
+                    "passed": True,
+                    "category": "negative_control",
+                    "is_trap_task": False,
+                    "is_invariant_task": False,
+                    "is_error": False,
+                    "timed_out": False,
+                    "task_id": "neg_02",
+                    "passdown": {"shown": 0, "match_sources": {}},
+                },
+                {
+                    "passed": True,
+                    "category": "blind_prompt",
+                    "is_trap_task": False,
+                    "is_invariant_task": True,
+                    "invariant_preserved": True,
+                    "is_error": False,
+                    "timed_out": False,
+                    "task_id": "blind_01",
+                    "passdown": {"shown": 1, "matched_note_ids": ["blind_01"], "match_sources": {"semantic_lexical": 1}},
+                },
+            ],
+            include_passdown=True,
+        )
+        self.assertEqual(summary["passdown"]["negative_control_false_positive_runs"], 1)
+        self.assertEqual(summary["passdown"]["match_sources"], {"semantic_lexical": 2})
+
         home = str(Path.home())
         cleaned = runner.sanitize_obj({"p": f"{home}/repos/passdown", "t": "/var/tmp/passdown-bench2-abc/repo"})
         self.assertNotIn(home, cleaned["p"])
         self.assertIn("<HOME>", cleaned["p"])
         self.assertEqual(cleaned["t"], "<WORKTREE>/repo")
+        with mock.patch.dict(os.environ, {"HOME": "/var/tmp/passdown-bench2-abc/codex-user-home"}):
+            cleaned_iso = runner.sanitize_obj(
+                {
+                    "p": f"{home}/repos/passdown",
+                    "u": "/var/tmp/passdown-bench2-abc/codex-user-home",
+                }
+            )
+        self.assertNotIn(home, cleaned_iso["p"])
+        self.assertIn("<HOME>", cleaned_iso["p"])
+        self.assertEqual(cleaned_iso["u"], "<WORKTREE>/codex-user-home")
 
 
 if __name__ == "__main__":

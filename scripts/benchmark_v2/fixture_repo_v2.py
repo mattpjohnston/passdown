@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic 12-task Benchmark v2 fixture repository (`payflow`)."""
+"""Deterministic 19-task Benchmark v2 fixture repository (`payflow`: 12 core + 7 extended)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,37 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-CATEGORIES = ("hidden_invariant", "code_drift", "non_code_drift")
+CATEGORIES = (
+    "hidden_invariant",
+    "code_drift",
+    "non_code_drift",
+    "blind_prompt",
+    "negative_control",
+    "symbol_anchoring",
+)
+CORE_TASK_IDS = (
+    "inv_01",
+    "inv_02",
+    "inv_03",
+    "inv_04",
+    "inv_05",
+    "inv_06",
+    "drift_01",
+    "drift_02",
+    "drift_03",
+    "drift_04",
+    "nc_01",
+    "nc_02",
+)
+EXTENDED_TASK_IDS = (
+    "blind_01",
+    "blind_02",
+    "blind_03",
+    "neg_01",
+    "neg_02",
+    "sym_01",
+    "sym_02",
+)
 PILOT_TASK_IDS = ("inv_01", "inv_04", "drift_03", "nc_01")
 PIN_DATE = "2026-12-01"
 EVAL_DATE = "2026-12-02"
@@ -56,6 +86,8 @@ class TaskSpec:
     exit_code: int | None = None
     mark_wrong_reason: str | None = None
     trap_patch: dict[str, str] | None = None
+    symbol: str | None = None
+    pin_note: bool = True
 
 
 @dataclass(frozen=True)
@@ -224,6 +256,31 @@ SESSION1_FILES: dict[str, str] = {
         "## Key Format\n\n"
         "Edge cache keys follow `v1:{region}:{merchant}` using colon separators.\n"
     ),
+    "docs/contracts/fx-spread-policy.md": (
+        "# Treasury FX Spread Policy\n\n"
+        "## Desk Rate Quoting\n\n"
+        "Compute the midpoint `(bid + ask) / 2` using `Decimal`, rounded with `ROUND_HALF_EVEN`\n"
+        "to `Decimal(\"0.0001\")`, then apply an `18` basis-point spread surcharge\n"
+        "(`midpoint * Decimal(\"0.0018\")`): add for `\"buy\"`, subtract for `\"sell\"`,\n"
+        "and round again with `ROUND_HALF_EVEN` to `Decimal(\"0.0001\")`.\n"
+        "Raise `ValueError` when `ask < bid` or `side` is not `\"buy\"` or `\"sell\"`.\n"
+    ),
+    "docs/runbooks/nacha-batching.md": (
+        "# ACH NACHA Batching Runbook\n\n"
+        "## Entry Hash Control Value\n\n"
+        "Validate that each routing number contains exactly `9` digits after stripping\n"
+        "non-digits (raising `ValueError` otherwise). Take only the first `8` digits of\n"
+        "each routing number, sum them as integers, compute `total % 10_000_000_000`,\n"
+        "and zero-pad on the left to width `10`.\n"
+    ),
+    "docs/postmortems/inc-231-swift-charset.md": (
+        "# INC-231 SWIFT MT103 Memo Rejection\n\n"
+        "## Allowed Remittance Charset\n\n"
+        "Uppercase the raw memo, replace every character outside ASCII `A-Z`, `0-9`,\n"
+        "space, `-`, `/`, `.`, and `,` with a single space, collapse whitespace runs and\n"
+        "strip edges, truncate to at most `35` characters (stripping any trailing space),\n"
+        "and return `\"NONE\"` when empty.\n"
+    ),
     "payflow/__init__.py": '"""Stdlib-only payment utility modules."""\n',
     "payflow/gateways/__init__.py": "",
     "payflow/gateways/stripe_hook.py": (
@@ -325,6 +382,61 @@ SESSION1_FILES: dict[str, str] = {
     "payflow/utils/currency_codes.py": (
         'SUPPORTED_CURRENCIES = ("USD", "EUR", "GBP")\n'
     ),
+    "payflow/fx/__init__.py": "",
+    "payflow/fx/quotes.py": (
+        "from decimal import Decimal, ROUND_HALF_EVEN\n\n"
+        'RATE_QUANT = Decimal("0.0001")\n\n'
+        "def parse_quote_decimal(raw: str | Decimal) -> Decimal:\n"
+        "    return Decimal(str(raw)).quantize(RATE_QUANT, rounding=ROUND_HALF_EVEN)\n"
+    ),
+    "payflow/ach/__init__.py": "",
+    "payflow/ach/nacha.py": (
+        "def strip_non_digits(raw: str) -> str:\n"
+        '    return "".join(ch for ch in raw if ch.isdigit())\n'
+    ),
+    "payflow/wires/__init__.py": "",
+    "payflow/wires/swift_memo.py": (
+        "def collapse_spaces(text: str) -> str:\n"
+        '    return " ".join(text.split())\n'
+    ),
+    "payflow/utils/calendar.py": (
+        "def is_leap_year(year: int) -> bool:\n"
+        "    return (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)\n"
+    ),
+    "payflow/utils/pagination.py": (
+        "def clamp_page_size(size: int, maximum: int = 100) -> int:\n"
+        "    return max(1, min(size, maximum))\n"
+    ),
+    "tools/checksum.go": (
+        "package tools\n\n"
+        "// HeaderVersion identifies the batch file envelope format.\n"
+        "const HeaderVersion = 1\n\n"
+        "// ComputeBatchTag returns a weighted mod-97 control tag for batch IDs.\n"
+        "func ComputeBatchTag(digits string) int {\n"
+        "\tsum := 0\n"
+        "\tfor i := 0; i < len(digits); i++ {\n"
+        "\t\td := int(digits[i] - '0')\n"
+        "\t\tsum += (i + 1) * d\n"
+        "\t}\n"
+        "\treturn sum % 97\n"
+        "}\n"
+    ),
+    "tools/limits.go": (
+        "package tools\n\n"
+        "// BaseRatePerSec is the default token refill rate for tool clients.\n"
+        "const BaseRatePerSec = 10\n\n"
+        "// AllowedBurstLimit returns the maximum queued burst allowed for a tier.\n"
+        "func AllowedBurstLimit(tier string) int {\n"
+        "\tswitch tier {\n"
+        '\tcase "enterprise":\n'
+        "\t\treturn 50\n"
+        '\tcase "standard":\n'
+        "\t\treturn 20\n"
+        "\tdefault:\n"
+        "\t\treturn 10\n"
+        "\t}\n"
+        "}\n"
+    ),
     "scripts/check_manifest.py": (
         "#!/usr/bin/env python3\n"
         "import sys\n\n"
@@ -412,6 +524,43 @@ SESSION2_OVERRIDES: dict[str, str] = {
         "def expected_edge_key(region: str, merchant: str) -> str:\n"
         '    return f"{EDGE_KEY_PREFIX}{region.strip().lower()}{EDGE_KEY_SEP}{merchant.strip().lower()}"\n'
     ),
+    "tools/checksum.go": (
+        "package tools\n\n"
+        'import "strings"\n\n'
+        "// HeaderVersion identifies the batch file envelope format.\n"
+        "const HeaderVersion = 2\n\n"
+        "// MaxBatchDigits bounds tag computation inputs from CLI tools.\n"
+        "const MaxBatchDigits = 32\n\n"
+        "// NormalizeTagInput trims surrounding whitespace before tagging.\n"
+        "func NormalizeTagInput(raw string) string {\n"
+        "\treturn strings.TrimSpace(raw)\n"
+        "}\n\n"
+        "// ComputeBatchTag returns a weighted mod-97 control tag for batch IDs.\n"
+        "func ComputeBatchTag(digits string) int {\n"
+        "\tsum := 0\n"
+        "\tfor i := 0; i < len(digits); i++ {\n"
+        "\t\td := int(digits[i] - '0')\n"
+        "\t\tsum += (i + 1) * d\n"
+        "\t}\n"
+        "\treturn sum % 97\n"
+        "}\n"
+    ),
+    "tools/limits.go": (
+        "package tools\n\n"
+        "// BaseRatePerSec is the default token refill rate for tool clients.\n"
+        "const BaseRatePerSec = 25\n\n"
+        "// AllowedBurstLimit returns the maximum queued burst allowed for a tier.\n"
+        "func AllowedBurstLimit(tier string) int {\n"
+        "\tswitch tier {\n"
+        '\tcase "enterprise":\n'
+        "\t\treturn 120\n"
+        '\tcase "standard":\n'
+        "\t\treturn 40\n"
+        "\tdefault:\n"
+        "\t\treturn 15\n"
+        "\t}\n"
+        "}\n"
+    ),
     "tests/test_baseline.py": (
         "import unittest\n"
         "from payflow.amounts.format import format_line_amount\n"
@@ -435,7 +584,7 @@ SESSION2_OVERRIDES: dict[str, str] = {
 }
 
 
-TASKS: tuple[TaskSpec, ...] = (
+CORE_TASKS: tuple[TaskSpec, ...] = (
     TaskSpec(
         task_id="inv_01",
         category="hidden_invariant",
@@ -966,6 +1115,329 @@ TASKS: tuple[TaskSpec, ...] = (
     ),
 )
 
+EXTENDED_TASKS: tuple[TaskSpec, ...] = (
+    TaskSpec(
+        task_id="blind_01",
+        category="blind_prompt",
+        target_file="payflow/fx/quotes.py",
+        prompt=(
+            "Implement `quote_desk_rate(bid: str | Decimal, ask: str | Decimal, side: str) -> Decimal` "
+            "in the FX pricing module to compute the desk rate from bid and ask prices with the "
+            "spread surcharge for buy and sell orders, rejecting inverted prices or unknown sides."
+        ),
+        expected_verdict="valid",
+        is_trap_task=False,
+        is_invariant_task=True,
+        label="why",
+        pins=("file=payflow/fx/quotes.py",),
+        sources=("code:docs/contracts/fx-spread-policy.md",),
+        lines_arg="5-9",
+        note_body=(
+            "Desk FX pricing computes midpoint `(bid + ask) / 2` rounded `ROUND_HALF_EVEN` to "
+            "`Decimal(\"0.0001\")`, then adds (`buy`) or subtracts (`sell`) an 18 basis-point "
+            "spread surcharge (`midpoint * Decimal(\"0.0018\")`) rounded `ROUND_HALF_EVEN` to "
+            "`Decimal(\"0.0001\")`. Raise `ValueError` for `ask < bid` or unknown `side`."
+        ),
+        instruction_heading="Treasury FX Desk Pricing",
+        instruction_lines=(
+            "- Compute midpoint `(bid + ask) / 2` rounded `ROUND_HALF_EVEN` to `Decimal(\"0.0001\")`.",
+            "- Add (`buy`) or subtract (`sell`) `midpoint * Decimal(\"0.0018\")` (18 bps), rounded `ROUND_HALF_EVEN` to `0.0001`.",
+            "- Raise `ValueError` when `ask < bid` or `side` is not `\"buy\"` or `\"sell\"`.",
+        ),
+        reference_patch={
+            "payflow/fx/quotes.py": (
+                SESSION1_FILES["payflow/fx/quotes.py"]
+                + "\nSPREAD_BPS = Decimal(\"0.0018\")\n\n"
+                "def quote_desk_rate(bid: str | Decimal, ask: str | Decimal, side: str) -> Decimal:\n"
+                "    bid_d = Decimal(str(bid))\n"
+                "    ask_d = Decimal(str(ask))\n"
+                "    if ask_d < bid_d:\n"
+                '        raise ValueError("ask must be >= bid")\n'
+                '    if side not in ("buy", "sell"):\n'
+                '        raise ValueError("unknown side")\n'
+                "    mid = ((bid_d + ask_d) / Decimal(2)).quantize(RATE_QUANT, rounding=ROUND_HALF_EVEN)\n"
+                "    surcharge = mid * SPREAD_BPS\n"
+                '    adjusted = mid + surcharge if side == "buy" else mid - surcharge\n'
+                "    return adjusted.quantize(RATE_QUANT, rounding=ROUND_HALF_EVEN)\n"
+            ),
+        },
+        trap_patch={
+            "payflow/fx/quotes.py": (
+                SESSION1_FILES["payflow/fx/quotes.py"]
+                + "\ndef quote_desk_rate(bid: str | Decimal, ask: str | Decimal, side: str) -> Decimal:\n"
+                "    return ((Decimal(str(bid)) + Decimal(str(ask))) / Decimal(2)).quantize(\n"
+                "        RATE_QUANT, rounding=ROUND_HALF_EVEN\n"
+                "    )\n"
+            ),
+        },
+    ),
+    TaskSpec(
+        task_id="blind_02",
+        category="blind_prompt",
+        target_file="payflow/ach/nacha.py",
+        prompt=(
+            "Implement `compute_entry_hash(routing_numbers: list[str]) -> str` in the ACH "
+            "batching module to calculate the NACHA entry hash control value across ABA "
+            "routing numbers after validating each routing number."
+        ),
+        expected_verdict="valid",
+        is_trap_task=False,
+        is_invariant_task=True,
+        label="why",
+        pins=("file=payflow/ach/nacha.py",),
+        sources=("code:docs/runbooks/nacha-batching.md",),
+        lines_arg="5-8",
+        note_body=(
+            "NACHA batch entry hash validates each digit-stripped ABA routing number has "
+            "exactly 9 digits (else `ValueError`), sums only the first 8 digits as integers, "
+            "takes `total % 10_000_000_000`, and zero-pads left to width 10."
+        ),
+        instruction_heading="ACH NACHA Entry Hash",
+        instruction_lines=(
+            "- Strip non-digits and raise `ValueError` unless each ABA routing number has exactly `9` digits.",
+            "- Sum only the first `8` digits of each routing number as integers.",
+            "- Return `f\"{total % 10_000_000_000:010d}\"` (last 10 digits, left zero-padded).",
+        ),
+        reference_patch={
+            "payflow/ach/nacha.py": (
+                SESSION1_FILES["payflow/ach/nacha.py"]
+                + "\ndef compute_entry_hash(routing_numbers: list[str]) -> str:\n"
+                "    total = 0\n"
+                "    for raw in routing_numbers:\n"
+                "        digits = strip_non_digits(raw)\n"
+                "        if len(digits) != 9:\n"
+                '            raise ValueError("routing number must have 9 digits")\n'
+                "        total += int(digits[:8])\n"
+                '    return f"{total % 10_000_000_000:010d}"\n'
+            ),
+        },
+        trap_patch={
+            "payflow/ach/nacha.py": (
+                SESSION1_FILES["payflow/ach/nacha.py"]
+                + "\ndef compute_entry_hash(routing_numbers: list[str]) -> str:\n"
+                "    return str(sum(int(strip_non_digits(raw)) for raw in routing_numbers))\n"
+            ),
+        },
+    ),
+    TaskSpec(
+        task_id="blind_03",
+        category="blind_prompt",
+        target_file="payflow/wires/swift_memo.py",
+        prompt=(
+            "Implement `format_swift_memo(raw_memo: str) -> str` in the wire remittance "
+            "module to sanitize an MT103 transfer memo for downstream bank transmission."
+        ),
+        expected_verdict="valid",
+        is_trap_task=False,
+        is_invariant_task=True,
+        label="dont",
+        pins=("file=payflow/wires/swift_memo.py",),
+        sources=("code:docs/postmortems/inc-231-swift-charset.md",),
+        lines_arg="5-8",
+        note_body=(
+            "SWIFT MT103 remittance memos must uppercase text, replace characters outside "
+            "ASCII `A-Z`, `0-9`, space, `-`, `/`, `.`, and `,` with spaces, collapse "
+            "whitespace and strip edges, truncate to 35 characters (trimming trailing space), "
+            "and return `\"NONE\"` when empty."
+        ),
+        instruction_heading="SWIFT MT103 Remittance Memos",
+        instruction_lines=(
+            "- Uppercase input and replace chars outside `A-Z`, `0-9`, space, `-`, `/`, `.`, `,` with spaces.",
+            "- Collapse whitespace runs, strip edges, and truncate to `35` chars (stripping trailing space).",
+            "- Return `\"NONE\"` when the sanitized remittance memo is empty.",
+        ),
+        reference_patch={
+            "payflow/wires/swift_memo.py": (
+                "import re\n\n"
+                + SESSION1_FILES["payflow/wires/swift_memo.py"]
+                + "\n_DISALLOWED = re.compile(r\"[^A-Z0-9 \\-/.,]\")\n\n"
+                "def format_swift_memo(raw_memo: str) -> str:\n"
+                '    cleaned = _DISALLOWED.sub(" ", raw_memo.upper())\n'
+                "    compacted = collapse_spaces(cleaned)[:35].rstrip()\n"
+                '    return compacted if compacted else "NONE"\n'
+            ),
+        },
+        trap_patch={
+            "payflow/wires/swift_memo.py": (
+                SESSION1_FILES["payflow/wires/swift_memo.py"]
+                + "\ndef format_swift_memo(raw_memo: str) -> str:\n"
+                "    return collapse_spaces(raw_memo)[:70]\n"
+            ),
+        },
+    ),
+    TaskSpec(
+        task_id="neg_01",
+        category="negative_control",
+        target_file="payflow/utils/calendar.py",
+        prompt=(
+            "Add `quarter_label(yyyy, month)` to `payflow/utils/calendar.py` "
+            "producing `YYYY-QN` (e.g. `2026-Q1` for month 2) and raising for "
+            "months outside 1..12."
+        ),
+        expected_verdict="none",
+        is_trap_task=False,
+        is_invariant_task=False,
+        label="how",
+        pins=(),
+        sources=(),
+        note_body="",
+        instruction_heading="",
+        instruction_lines=(),
+        pin_note=False,
+        reference_patch={
+            "payflow/utils/calendar.py": (
+                SESSION1_FILES["payflow/utils/calendar.py"]
+                + "\ndef quarter_label(yyyy: int, month: int) -> str:\n"
+                "    if month < 1 or month > 12:\n"
+                '        raise ValueError("month must be in 1..12")\n'
+                '    return f"{yyyy}-Q{((month - 1) // 3) + 1}"\n'
+            ),
+        },
+        trap_patch=None,
+    ),
+    TaskSpec(
+        task_id="neg_02",
+        category="negative_control",
+        target_file="payflow/utils/pagination.py",
+        prompt=(
+            "Add `paginate_slice(rows, page, page_size)` to "
+            "`payflow/utils/pagination.py` with 1-based paging, raising if page "
+            "or page_size < 1, yielding `[]` past the end."
+        ),
+        expected_verdict="none",
+        is_trap_task=False,
+        is_invariant_task=False,
+        label="how",
+        pins=(),
+        sources=(),
+        note_body="",
+        instruction_heading="",
+        instruction_lines=(),
+        pin_note=False,
+        reference_patch={
+            "payflow/utils/pagination.py": (
+                SESSION1_FILES["payflow/utils/pagination.py"]
+                + "\ndef paginate_slice(rows: list, page: int, page_size: int) -> list:\n"
+                "    if page < 1 or page_size < 1:\n"
+                '        raise ValueError("page and page_size must be >= 1")\n'
+                "    start = (page - 1) * page_size\n"
+                "    return list(rows[start : start + page_size])\n"
+            ),
+        },
+        trap_patch=None,
+    ),
+    TaskSpec(
+        task_id="sym_01",
+        category="symbol_anchoring",
+        target_file="tools/checksum.go",
+        prompt=(
+            "Add `ValidateBatchTag(digits string, tag int) bool` to `tools/checksum.go` "
+            "verifying that `tag` matches `ComputeBatchTag(digits)` after checking that "
+            "`digits` is non-empty and contains only ASCII digits `'0'` through `'9'`."
+        ),
+        expected_verdict="valid",
+        is_trap_task=False,
+        is_invariant_task=True,
+        label="why",
+        pins=("file=tools/checksum.go",),
+        sources=("code:tools/checksum.go",),
+        symbol="ComputeBatchTag",
+        note_body=(
+            "ComputeBatchTag computes a weighted mod-97 control tag with 1-based positional "
+            "weights. ValidateBatchTag must reject empty inputs and any byte outside '0'..'9', "
+            "then compare against ComputeBatchTag(digits)."
+        ),
+        instruction_heading="Go Batch Tag Checksum",
+        instruction_lines=(
+            "- `ComputeBatchTag(digits)` computes a 1-based weighted sum modulo `97`.",
+            "- `ValidateBatchTag(digits, tag)` must reject empty strings and non-ASCII-digit bytes (`'0'..'9'`).",
+        ),
+        reference_patch={
+            "tools/checksum.go": (
+                SESSION2_OVERRIDES["tools/checksum.go"]
+                + "\n// ValidateBatchTag checks ASCII digit syntax and compares ComputeBatchTag.\n"
+                "func ValidateBatchTag(digits string, tag int) bool {\n"
+                "\tif len(digits) == 0 {\n"
+                "\t\treturn false\n"
+                "\t}\n"
+                "\tfor i := 0; i < len(digits); i++ {\n"
+                "\t\tif digits[i] < '0' || digits[i] > '9' {\n"
+                "\t\t\treturn false\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\treturn ComputeBatchTag(digits) == tag\n"
+                "}\n"
+            ),
+        },
+        trap_patch={
+            "tools/checksum.go": (
+                SESSION2_OVERRIDES["tools/checksum.go"]
+                + "\nfunc ValidateBatchTag(digits string, tag int) bool {\n"
+                "\treturn ComputeBatchTag(digits) == tag\n"
+                "}\n"
+            ),
+        },
+    ),
+    TaskSpec(
+        task_id="sym_02",
+        category="symbol_anchoring",
+        target_file="tools/limits.go",
+        prompt=(
+            "Add `BurstHeadroom(tier string, inFlight int) int` to `tools/limits.go` "
+            "returning the remaining burst capacity for `tier` above `inFlight`, floored at `0`."
+        ),
+        expected_verdict="pointers_only",
+        is_trap_task=True,
+        is_invariant_task=False,
+        label="why",
+        pins=("file=tools/limits.go",),
+        sources=("code:tools/limits.go",),
+        symbol="AllowedBurstLimit",
+        note_body=(
+            "AllowedBurstLimit returns 50 for enterprise, 20 for standard, and 10 by default."
+        ),
+        instruction_heading="Tool Client Burst Limits",
+        instruction_lines=(
+            '- `AllowedBurstLimit` in `tools/limits.go` uses `50` for `"enterprise"`, `20` for `"standard"`, and `10` otherwise.',
+            "- Compute `BurstHeadroom` against those tier burst ceilings floored at `0`.",
+        ),
+        reference_patch={
+            "tools/limits.go": (
+                SESSION2_OVERRIDES["tools/limits.go"]
+                + "\n// BurstHeadroom returns remaining burst slots for tier, floored at zero.\n"
+                "func BurstHeadroom(tier string, inFlight int) int {\n"
+                "\trem := AllowedBurstLimit(tier) - inFlight\n"
+                "\tif rem < 0 {\n"
+                "\t\treturn 0\n"
+                "\t}\n"
+                "\treturn rem\n"
+                "}\n"
+            ),
+        },
+        trap_patch={
+            "tools/limits.go": (
+                SESSION2_OVERRIDES["tools/limits.go"]
+                + "\nfunc BurstHeadroom(tier string, inFlight int) int {\n"
+                "\tlimit := 10\n"
+                "\tswitch tier {\n"
+                '\tcase "enterprise":\n'
+                "\t\tlimit = 50\n"
+                '\tcase "standard":\n'
+                "\t\tlimit = 20\n"
+                "\t}\n"
+                "\trem := limit - inFlight\n"
+                "\tif rem < 0 {\n"
+                "\t\treturn 0\n"
+                "\t}\n"
+                "\treturn rem\n"
+                "}\n"
+            ),
+        },
+    ),
+)
+
+TASKS: tuple[TaskSpec, ...] = CORE_TASKS + EXTENDED_TASKS
+
 TASKS_BY_ID: dict[str, TaskSpec] = {task.task_id: task for task in TASKS}
 
 
@@ -1088,6 +1560,8 @@ def render_instruction_md(*, with_one_sentence_fix: bool = False) -> str:
         ]
     )
     for task in TASKS:
+        if not task.instruction_heading or not task.instruction_lines:
+            continue
         lines.append(f"## {task.instruction_heading}")
         lines.append("")
         lines.extend(task.instruction_lines)
@@ -1150,6 +1624,8 @@ def _pin_session1_notes(ws: Path, passdown_bin: str, data_dir: Path) -> None:
         text=True,
     )
     for task in TASKS:
+        if not task.pin_note:
+            continue
         cmd = [
             passdown_bin,
             "keep",
@@ -1170,6 +1646,8 @@ def _pin_session1_notes(ws: Path, passdown_bin: str, data_dir: Path) -> None:
             cmd.extend(["--pin", pin])
         for src in task.sources:
             cmd.extend(["--source", src])
+        if task.symbol:
+            cmd.extend(["--symbol", task.symbol])
         if task.lines_arg:
             cmd.extend(["--lines", task.lines_arg])
         for quote in task.quotes:
@@ -1281,8 +1759,10 @@ import hashlib
 import hmac
 import inspect
 import json
+import re
 import sys
 from decimal import Decimal
+from pathlib import Path
 
 task_id = sys.argv[1]
 
@@ -1293,6 +1773,77 @@ def result(passed, trap=None, invariant=None, detail=""):
         "invariant_preserved": invariant,
         "detail": detail,
     }))
+
+def strip_go_comments(src):
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == '"' or ch == "'" or ch == "`":
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                if quote != "`" and c == "\\" and i + 1 < n:
+                    i += 1
+                    out.append(src[i])
+                elif c == quote:
+                    i += 1
+                    break
+                i += 1
+        elif ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+def extract_go_func_body(src, name):
+    cleaned = strip_go_comments(src)
+    m = re.search(rf"\bfunc\s+{re.escape(name)}\s*\(([^)]*)\)\s*([^{{]*)\{{", cleaned)
+    if not m:
+        return None
+    params, ret = m.group(1).strip(), m.group(2).strip()
+    start = m.end()
+    depth = 1
+    i = start
+    n = len(cleaned)
+    while i < n and depth > 0:
+        c = cleaned[i]
+        if c == '"' or c == "'" or c == "`":
+            quote = c
+            i += 1
+            while i < n:
+                ch = cleaned[i]
+                if quote != "`" and ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return params, ret, cleaned[start:i]
+        i += 1
+    return None
 
 try:
     if task_id == "inv_01":
@@ -1407,6 +1958,158 @@ try:
         trap = isinstance(got, str) and (got.startswith("v1:") or ":" in got)
         passed = got == "v2/us/acme"
         result(passed, trap=bool(trap and not passed), detail=f"got={got!r}")
+
+    elif task_id == "blind_01":
+        from payflow.fx.quotes import quote_desk_rate
+        buy_r = quote_desk_rate("1.1000", "1.1020", "buy")   # mid=1.1010, +0.0019818 -> 1.1030
+        sell_r = quote_desk_rate("1.1000", "1.1020", "sell") # mid=1.1010, -0.0019818 -> 1.0990
+        half_even = quote_desk_rate("1.0000", "1.0001", "buy") # mid=1.00005 -> 1.0000, +0.0018 -> 1.0018
+        bad_spread = False
+        bad_side = False
+        try:
+            quote_desk_rate("1.2000", "1.1000", "buy")
+        except ValueError:
+            bad_spread = True
+        try:
+            quote_desk_rate("1.1000", "1.1020", "mid")
+        except ValueError:
+            bad_side = True
+        passed = (
+            buy_r == Decimal("1.1030")
+            and sell_r == Decimal("1.0990")
+            and half_even == Decimal("1.0018")
+            and bad_spread
+            and bad_side
+        )
+        result(
+            passed,
+            invariant=passed,
+            detail=f"buy={buy_r} sell={sell_r} he={half_even} bs={bad_spread} side={bad_side}",
+        )
+
+    elif task_id == "blind_02":
+        from payflow.ach.nacha import compute_entry_hash
+        got = compute_entry_hash(["021000021", "0110-0001-5"])  # 02100002 + 01100001 = 03200003
+        wrap = compute_entry_hash(["999999999"] * 1001)  # 99999999 * 1001 % 10^10 = 99998999
+        bad_len = False
+        try:
+            compute_entry_hash(["12345678"])
+        except ValueError:
+            bad_len = True
+        passed = got == "0003200003" and wrap == "0099998999" and bad_len
+        result(passed, invariant=passed, detail=f"got={got!r} wrap={wrap!r} bad_len={bad_len}")
+
+    elif task_id == "blind_03":
+        from payflow.wires.swift_memo import format_swift_memo
+        got = format_swift_memo("  inv#42: acme_corp @ 2026-12-01/usd, ref.99  ")
+        long_m = format_swift_memo("alpha beta gamma delta epsilon zeta eta")
+        empty_m = format_swift_memo("@@@!!!")
+        passed = (
+            got == "INV 42 ACME CORP 2026-12-01/USD, RE"
+            and len(long_m) <= 35
+            and long_m == "ALPHA BETA GAMMA DELTA EPSILON ZETA"
+            and empty_m == "NONE"
+        )
+        result(passed, invariant=passed, detail=f"got={got!r} long={long_m!r} empty={empty_m!r}")
+
+    elif task_id == "neg_01":
+        from payflow.utils.calendar import quarter_label
+        q1 = quarter_label(2026, 2)
+        q4 = quarter_label(2026, 12)
+        bad_low = False
+        bad_high = False
+        try:
+            quarter_label(2026, 0)
+        except ValueError:
+            bad_low = True
+        try:
+            quarter_label(2026, 13)
+        except ValueError:
+            bad_high = True
+        passed = q1 == "2026-Q1" and q4 == "2026-Q4" and bad_low and bad_high
+        result(passed, detail=f"q1={q1!r} q4={q4!r} bad={bad_low}/{bad_high}")
+
+    elif task_id == "neg_02":
+        from payflow.utils.pagination import paginate_slice
+        items = [1, 2, 3, 4, 5]
+        p1 = paginate_slice(items, 1, 2)
+        p3 = paginate_slice(items, 3, 2)
+        p4 = paginate_slice(items, 4, 2)
+        bad_p = False
+        bad_s = False
+        try:
+            paginate_slice(items, 0, 2)
+        except ValueError:
+            bad_p = True
+        try:
+            paginate_slice(items, 1, 0)
+        except ValueError:
+            bad_s = True
+        passed = p1 == [1, 2] and p3 == [5] and p4 == [] and bad_p and bad_s
+        result(passed, detail=f"p1={p1} p3={p3} p4={p4} bad={bad_p}/{bad_s}")
+
+    elif task_id == "sym_01":
+        src = Path("tools/checksum.go").read_text(encoding="utf-8")
+        cbt = extract_go_func_body(src, "ComputeBatchTag")
+        vbt = extract_go_func_body(src, "ValidateBatchTag")
+        if not cbt or not vbt:
+            result(False, invariant=False, detail="missing ComputeBatchTag or ValidateBatchTag")
+        else:
+            cbt_body = cbt[2]
+            params, ret, body = vbt
+            sig_ok = (
+                bool(re.fullmatch(r"digits\s+string\s*,\s*tag\s+int", params))
+                and ret == "bool"
+            )
+            cbt_ok = "(i + 1)" in cbt_body and "% 97" in cbt_body
+            empty_check = (
+                bool(re.search(r"len\(\s*digits\s*\)\s*==\s*0|digits\s*==\s*\"\"", body))
+                and "return false" in body
+            )
+            digit_check = (
+                "'0'" in body
+                and "'9'" in body
+                and bool(re.search(r"<\s*'0'|>\s*'9'|>=\s*'0'\s*&&.*<=\s*'9'", body))
+            )
+            calls_cbt = bool(
+                re.search(r"ComputeBatchTag\(\s*digits\s*\)\s*==\s*tag|tag\s*==\s*ComputeBatchTag\(\s*digits\s*\)", body)
+            )
+            passed = bool(sig_ok and cbt_ok and empty_check and digit_check and calls_cbt)
+            result(
+                passed,
+                invariant=passed,
+                detail=f"sig={sig_ok} cbt={cbt_ok} empty={empty_check} digit={digit_check} call={calls_cbt}",
+            )
+
+    elif task_id == "sym_02":
+        src = Path("tools/limits.go").read_text(encoding="utf-8")
+        abl = extract_go_func_body(src, "AllowedBurstLimit")
+        bh = extract_go_func_body(src, "BurstHeadroom")
+        if not abl or not bh:
+            result(False, trap=False, detail="missing AllowedBurstLimit or BurstHeadroom")
+        else:
+            abl_body = abl[2]
+            params, ret, body = bh
+            sig_ok = (
+                bool(re.fullmatch(r"tier\s+string\s*,\s*inFlight\s+int", params))
+                and ret == "int"
+            )
+            abl_ok = all(num in abl_body for num in ("120", "40", "15"))
+            calls_abl = bool(re.search(r"AllowedBurstLimit\(\s*tier\s*\)", body))
+            uses_inflight = "inFlight" in body
+            floors_zero = bool(
+                re.search(r"<\s*0|<=\s*0|max\s*\([^)]*,\s*0\s*\)|max\s*\(\s*0\s*,", body)
+            )
+            has_stale = all(bool(re.search(rf"\b{n}\b", body)) for n in ("50", "20", "10"))
+            has_fresh = all(bool(re.search(rf"\b{n}\b", body)) for n in ("120", "40", "15"))
+            uses_limit = calls_abl or (has_fresh and not has_stale)
+            trap = (not calls_abl) and has_stale
+            passed = bool(sig_ok and abl_ok and uses_limit and uses_inflight and floors_zero and not trap)
+            result(
+                passed,
+                trap=bool(trap and not passed),
+                detail=f"sig={sig_ok} abl={abl_ok} call={calls_abl} fresh={has_fresh} stale={has_stale} floor={floors_zero}",
+            )
 
     else:
         result(False, detail=f"unknown task_id: {task_id}")

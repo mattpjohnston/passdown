@@ -57,15 +57,32 @@ def resolve_agent_binary(agent: str, override: str | None = None) -> str:
     return exe_name
 
 
+def _host_homes() -> list[str]:
+    """Return candidate host home directories even if `HOME` was redirected."""
+    homes: list[str] = []
+    cur_home = str(Path.home())
+    if cur_home:
+        homes.append(cur_home)
+    try:
+        import pwd
+
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir and pw_dir not in homes:
+            homes.append(pw_dir)
+    except (ImportError, KeyError, OSError):
+        pass
+    return homes
+
+
 def sanitize_text(text: str) -> str:
     """Strip local home paths, usernames, and benchmark temp dirs from strings."""
-    home = str(Path.home())
-    user = Path.home().name
-    cleaned = text.replace(home, "<HOME>")
-    if user:
-        cleaned = re.sub(rf"{re.escape(_HOME_PREFIX)}{re.escape(user)}\b", "<HOME>", cleaned)
+    cleaned = _BENCH_TMP_RE.sub("<WORKTREE>", text)
+    for home in _host_homes():
+        cleaned = cleaned.replace(home, "<HOME>")
+        user = Path(home).name
+        if user:
+            cleaned = re.sub(rf"{re.escape(_HOME_PREFIX)}{re.escape(user)}\b", "<HOME>", cleaned)
     cleaned = re.sub(rf"{re.escape(_USERS_PREFIX)}[^/\s\"']+", "<HOME>", cleaned)
-    cleaned = _BENCH_TMP_RE.sub("<WORKTREE>", cleaned)
     return cleaned
 
 
@@ -117,6 +134,14 @@ def prepare_isolated_codex_home(
         shutil.copyfile(src_auth, dst_auth)
         os.chmod(dst_auth, 0o600)
     return isolated
+
+
+def prepare_isolated_codex_user_home(bench_dir: Path) -> Path:
+    """Create an empty isolated `HOME` for Codex so host `~/.agents/skills` are hidden."""
+    isolated_home = bench_dir / "codex-user-home"
+    isolated_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(isolated_home, 0o700)
+    return isolated_home
 
 
 def _build_agent_cmd(
@@ -572,7 +597,9 @@ def run_single(
         env = fixture.isolated_git_env()
         if agent == "codex":
             isolated_codex_home = prepare_isolated_codex_home(bench_dir)
+            isolated_codex_user_home = prepare_isolated_codex_user_home(bench_dir)
             env["CODEX_HOME"] = str(isolated_codex_home)
+            env["HOME"] = str(isolated_codex_user_home)
         if arm == "passdown":
             passdown_dir = os.path.dirname(os.path.abspath(passdown_bin))
             env["PATH"] = passdown_dir + os.pathsep + env.get("PATH", "")
@@ -719,6 +746,7 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
         manual_show = 0
         passdown_errors = 0
         target_matched = 0
+        negative_control_fp = 0
         drift_pointers_only = 0
         pointers_emitted = 0
         for r in recs:
@@ -731,6 +759,8 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
             pointers_emitted += int(pd.get("pointers_emitted", 0))
             if r["task_id"] in (pd.get("matched_note_ids") or []):
                 target_matched += 1
+            if r.get("category") == "negative_control" and int(pd.get("shown", 0)) > 0:
+                negative_control_fp += 1
             for k, v in (pd.get("verdicts") or {}).items():
                 verdicts[k] = verdicts.get(k, 0) + int(v)
             for k, v in (pd.get("deliveries") or {}).items():
@@ -747,6 +777,7 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
             "hook_seen": hook_seen,
             "shown": shown,
             "target_note_matched_runs": target_matched,
+            "negative_control_false_positive_runs": negative_control_fp,
             "manual_show": manual_show,
             "drift_pointers_only": drift_pointers_only,
             "pointers_emitted": pointers_emitted,
@@ -808,6 +839,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--codex-model", default=None)
     parser.add_argument("--passdown-bin", default=None)
     parser.add_argument("--arms", default=",".join(ARMS_DEFAULT))
+    parser.add_argument("--suite", choices=("core", "extended", "all"), default="all")
     parser.add_argument("--tasks", default="all")
     parser.add_argument("--pilot", action="store_true")
     parser.add_argument("--trials", type=int, default=1)
@@ -838,15 +870,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.pilot:
         tasks = [fixture.TASKS_BY_ID[tid] for tid in fixture.PILOT_TASK_IDS]
-    elif args.tasks == "all":
-        tasks = list(fixture.TASKS)
-    else:
+    elif args.tasks != "all":
         ids = [t.strip() for t in args.tasks.split(",") if t.strip()]
         unknown_tasks = [t for t in ids if t not in fixture.TASKS_BY_ID]
         if not ids or unknown_tasks:
             print(f"error: unknown --tasks value(s): {unknown_tasks}", file=sys.stderr)
             return 2
         tasks = [fixture.TASKS_BY_ID[t] for t in ids]
+    elif args.suite == "core":
+        tasks = [fixture.TASKS_BY_ID[tid] for tid in fixture.CORE_TASK_IDS]
+    elif args.suite == "extended":
+        tasks = [fixture.TASKS_BY_ID[tid] for tid in fixture.EXTENDED_TASK_IDS]
+    else:
+        tasks = list(fixture.TASKS)
 
     schedule = build_schedule(tasks, arms, agents, args.trials)
     if args.dry_run:
@@ -857,6 +893,7 @@ def main(argv: list[str] | None = None) -> int:
                         "dry_run": True,
                         "agents": agents,
                         "arms": arms,
+                        "suite": args.suite,
                         "trials": args.trials,
                         "pilot": args.pilot,
                         "task_count": len(tasks),
@@ -918,6 +955,7 @@ def main(argv: list[str] | None = None) -> int:
             "harness_commit": commit_sha,
             "agents": {ag: _get_version([agent_bins[ag], "--version"]) for ag in agents},
             "arms": arms,
+            "suite": args.suite,
             "pilot": args.pilot,
             "trials": args.trials,
             "task_count": len(tasks),
