@@ -263,6 +263,8 @@ fn code_precedence_semantics() -> Result<(), Box<dyn Error>> {
         "If docs and code conflict, the code, however, wins.",
         "If docs and code disagree, trust the live, running code.",
         "If docs and code disagree, don't guess. Follow the code.",
+        "If docs and code disagree, **don't guess.** Follow the code.",
+        "If docs and code disagree, don't guess, follow the code.",
     ] {
         write_file(
             &repo.join("AGENTS.md"),
@@ -291,7 +293,16 @@ fn code_precedence_semantics() -> Result<(), Box<dyn Error>> {
         "If docs and code conflict, do not, under any circumstances, follow the code.",
         "If docs and code disagree, never (ever) trust the code.",
         "If docs and code disagree, follow this file. Code may lag behind.",
+        "If docs and code disagree, follow `CONTRIBUTING.md`. Code may lag behind.",
+        "If docs and code disagree, follow this file (AGENTS.md). Code may lag behind.",
+        "If docs and code disagree, follow **this file**. Code may lag behind.",
         "If docs and code disagree, do not trust, follow, or prefer the code.",
+        "If docs and code disagree, do not trust, follow or prefer the code.",
+        "If docs and code disagree, do not follow, trust or obey the code.",
+        "If docs and code disagree, never, ever follow the code.",
+        "If docs and code disagree, follow this file and fix the code.",
+        "If docs and code disagree, follow this file because the code may lag behind.",
+        "If docs and code disagree, follow this file, since the code may lag behind.",
     ] {
         write_file(
             &repo.join("AGENTS.md"),
@@ -898,5 +909,18 @@ fn adversarial_linear_inputs_finish_within_budget() -> Result<(), Box<dyn Error>
     assert_eq!(markers_json["managed_index_lines"], Value::from(16_000));
     assert_eq!(markers_json["effective_lines"], Value::from(8_000));
     assert_eq!(markers_json["lines"], Value::from(24_000));
+
+    let parens =
+        "docs code conflict. ".to_owned() + &"(follow) ".repeat((MAX_AUDIT_MD_BYTES - 32) / 9);
+    write_file(&repo.join("parens.md"), &parens)?;
+    let start = Instant::now();
+    let parens_json = run_audit_json(&repo, "parens.md")?;
+    assert!(
+        start.elapsed() < budget,
+        "parens took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(parens_json["has_code_precedence_rule"], Value::Bool(false));
+    assert_eq!(parens_json["bloat_warning"], Value::Bool(true));
     Ok(())
 }

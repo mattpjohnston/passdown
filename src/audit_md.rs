@@ -774,6 +774,18 @@ const COMMA_BOUNDARY: &str = ",";
 const OPEN_PAREN: &str = "(";
 const CLOSE_PAREN: &str = ")";
 
+fn is_sentence_period(bytes: &[u8], dot_idx: usize) -> bool {
+    let mut j = dot_idx + 1;
+    while let Some(&b) = bytes.get(j) {
+        if matches!(b, b'*' | b'_' | b'"' | b'\'' | b')' | b'`') {
+            j += 1;
+        } else {
+            return b.is_ascii_whitespace();
+        }
+    }
+    true
+}
+
 fn tokenize_precedence_words(lower: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = lower.as_bytes();
@@ -785,12 +797,9 @@ fn tokenize_precedence_words(lower: &str) -> Vec<&str> {
             break;
         };
         if ch.is_ascii_alphanumeric() || ch == '\'' || ch == '.' {
-            // Treat sentence-ending `.` (followed by whitespace or EOF) as a hard boundary
-            // while keeping filenames like `AGENTS.md` or `src/foo.rs` intact.
-            let is_sentence_period = ch == '.'
-                && bytes.get(i + 1).is_none_or(u8::is_ascii_whitespace)
-                && word_start.is_some();
-            if is_sentence_period {
+            // Treat sentence-ending `.` (including before closing Markdown punctuation)
+            // as a hard boundary while keeping filenames like `AGENTS.md` intact.
+            if ch == '.' && is_sentence_period(bytes, i) {
                 if let Some(start) = word_start.take() {
                     let trimmed = lower[start..i].trim_matches('.');
                     if !trimmed.is_empty() {
@@ -1077,10 +1086,18 @@ fn is_negated_before(words: &[&str], idx: usize, window: usize) -> bool {
             continue;
         }
         if w == COMMA_BOUNDARY {
-            if prev_was_coord || prev_was_list_verb {
+            let verb_list_sep = prev_was_coord
+                || prev_was_list_verb
+                || (is_precedence_verb(words[idx])
+                    && pos > 0
+                    && is_precedence_verb(words[pos - 1]));
+            if verb_list_sep {
                 prev_was_coord = true;
                 prev_was_list_verb = false;
                 continue;
+            }
+            if pos > 0 && is_negator(words[pos - 1]) {
+                return true;
             }
             if let Some(open_comma) = skip_comma_aside_backward(words, pos) {
                 pos = open_comma;
@@ -1109,7 +1126,9 @@ fn is_negated_before(words: &[&str], idx: usize, window: usize) -> bool {
 fn first_object_is_code(after_verb: &[&str]) -> bool {
     let mut pos = 0usize;
     let mut checked = 0usize;
-    while pos < after_verb.len() && checked < 12 {
+    let mut steps_left = 24usize;
+    while pos < after_verb.len() && checked < 12 && steps_left > 0 {
+        steps_left -= 1;
         let w = after_verb[pos];
         if w == OPEN_PAREN {
             if !skip_paren_forward(after_verb, &mut pos) {
@@ -1139,12 +1158,25 @@ fn first_object_is_code(after_verb: &[&str]) -> bool {
                         | "unless"
                         | "rather"
                         | "instead"
+                        | "because"
+                        | "since"
+                        | "as"
                 ) || is_precedence_verb(n)
             }) {
                 return false;
             }
             pos += 1;
             continue;
+        }
+        if w == "and"
+            && after_verb.get(pos + 1).is_some_and(|n| {
+                matches!(
+                    *n,
+                    "fix" | "update" | "change" | "modify" | "edit" | "rewrite" | "align"
+                )
+            })
+        {
+            return false;
         }
         if matches!(
             w,
@@ -1160,6 +1192,9 @@ fn first_object_is_code(after_verb: &[&str]) -> bool {
                 | "never"
                 | "nor"
                 | "neither"
+                | "because"
+                | "since"
+                | "as"
         ) || is_doc_word(w)
         {
             return false;
