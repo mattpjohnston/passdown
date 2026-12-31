@@ -541,7 +541,7 @@ fn audit_markdown_content(
         .iter()
         .map(|range| range.end().saturating_sub(*range.start()).saturating_add(1))
         .sum();
-    let managed_index_bytes = compute_managed_index_bytes(text, &normalized_text, &managed_ranges);
+    let managed_index_bytes = compute_managed_index_bytes(text, &managed_ranges);
     let effective_lines = total_lines.saturating_sub(managed_index_lines);
     let effective_bytes = byte_len.saturating_sub(managed_index_bytes);
     let bloat_warning = effective_lines > BLOAT_LINE_LIMIT || effective_bytes > BLOAT_BYTE_LIMIT;
@@ -552,6 +552,7 @@ fn audit_markdown_content(
     };
 
     let mut fence: Option<(u8, usize)> = None;
+    let mut range_cursor = 0usize;
     let mut current_heading: Option<String> = None;
     let mut current_paragraph: Vec<&str> = Vec::new();
     let mut prev_descriptive_continuation = false;
@@ -577,7 +578,7 @@ fn audit_markdown_content(
             prev_descriptive_continuation = false;
             continue;
         }
-        if in_ranges(&managed_ranges, line_no) {
+        if advance_range_cursor(&managed_ranges, &mut range_cursor, line_no) {
             flush_paragraph(&mut current_paragraph, &mut has_code_precedence_rule);
             prev_descriptive_continuation = false;
             continue;
@@ -633,25 +634,32 @@ fn audit_markdown_content(
     }
 }
 
-fn compute_managed_index_bytes(
-    raw_text: &str,
-    normalized_text: &str,
-    ranges: &[RangeInclusive<usize>],
-) -> usize {
+fn compute_managed_index_bytes(raw_text: &str, ranges: &[RangeInclusive<usize>]) -> usize {
     if ranges.is_empty() {
         return 0;
     }
-    let source = if raw_text.contains('\r') && !raw_text.contains("\r\n") {
-        normalized_text
-    } else {
-        raw_text
-    };
+    let bytes = raw_text.as_bytes();
+    let mut i = 0usize;
+    let mut line_no = 1usize;
+    let mut cursor = 0usize;
     let mut total = 0usize;
-    for (idx, chunk) in source.split_inclusive('\n').enumerate() {
-        let line_no = idx + 1;
-        if in_ranges(ranges, line_no) {
-            total = total.saturating_add(chunk.len());
+
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            i += 1;
         }
+        if i < bytes.len() {
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if advance_range_cursor(ranges, &mut cursor, line_no) {
+            total = total.saturating_add(i - start);
+        }
+        line_no += 1;
     }
     total.min(raw_text.len())
 }
@@ -705,8 +713,19 @@ fn find_managed_index_ranges(lines: &[&str]) -> Vec<RangeInclusive<usize>> {
     ranges
 }
 
-fn in_ranges(ranges: &[RangeInclusive<usize>], line_no: usize) -> bool {
-    ranges.iter().any(|range| range.contains(&line_no))
+fn advance_range_cursor(
+    ranges: &[RangeInclusive<usize>],
+    cursor: &mut usize,
+    line_no: usize,
+) -> bool {
+    while let Some(range) = ranges.get(*cursor) {
+        if line_no > *range.end() {
+            *cursor += 1;
+        } else {
+            return line_no >= *range.start();
+        }
+    }
+    false
 }
 
 fn flush_paragraph(lines: &mut Vec<&str>, has_rule: &mut bool) {
@@ -882,6 +901,15 @@ fn is_negated_before(words: &[&str], idx: usize, window: usize) -> bool {
                 | "won't"
                 | "doesn't"
                 | "shouldn't"
+                | "wouldn't"
+                | "couldn't"
+                | "wasn't"
+                | "weren't"
+                | "isn't"
+                | "aren't"
+                | "mustn't"
+                | "neither"
+                | "nor"
                 | "cannot"
                 | "can't"
         ) {
@@ -896,7 +924,17 @@ fn first_object_is_code(after_verb: &[&str]) -> bool {
     for w in &after_verb[..end] {
         if matches!(
             *w,
-            "over" | "instead" | "rather" | "than" | "but" | "when" | "if"
+            "over"
+                | "instead"
+                | "rather"
+                | "than"
+                | "but"
+                | "when"
+                | "if"
+                | "not"
+                | "never"
+                | "nor"
+                | "neither"
         ) {
             return false;
         }
@@ -940,6 +978,54 @@ struct ExtractedToken<'a> {
     origin: TokenOrigin,
 }
 
+struct LinkTargetState {
+    start: usize,
+    saw_ws: bool,
+    in_quote: bool,
+    paren_depth: usize,
+}
+
+fn step_link_target<'a>(
+    line: &'a str,
+    bytes: &[u8],
+    i: usize,
+    target_state: &mut Option<LinkTargetState>,
+    open_brackets: &mut usize,
+    plain_start: &mut usize,
+    tokens: &mut Vec<ExtractedToken<'a>>,
+) {
+    let Some(state) = target_state.as_mut() else {
+        return;
+    };
+    match bytes[i] {
+        b' ' | b'\t' => state.saw_ws = true,
+        b'"' if state.saw_ws => state.in_quote = !state.in_quote,
+        b'[' if state.saw_ws && !state.in_quote => {
+            push_whitespace_tokens(tokens, &line[state.start..i], TokenOrigin::PlainOrCode);
+            *target_state = None;
+            *open_brackets = open_brackets.saturating_add(1).min(MAX_LINK_DEPTH);
+            *plain_start = i + 1;
+        }
+        b'(' => state.paren_depth = state.paren_depth.saturating_add(1),
+        b')' => {
+            state.paren_depth = state.paren_depth.saturating_sub(1);
+            if state.paren_depth == 0 {
+                if let Some(dest) = line[state.start..i].split_whitespace().next() {
+                    if !dest.is_empty() {
+                        tokens.push(ExtractedToken {
+                            text: dest,
+                            origin: TokenOrigin::LinkTarget,
+                        });
+                    }
+                }
+                *target_state = None;
+                *plain_start = i + 1;
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_line_path_tokens(line: &str) -> Vec<ExtractedToken<'_>> {
     let bytes = line.as_bytes();
     let tick_matches = compute_backtick_matches(bytes);
@@ -947,30 +1033,19 @@ fn extract_line_path_tokens(line: &str) -> Vec<ExtractedToken<'_>> {
     let mut i = 0usize;
     let mut plain_start = 0usize;
     let mut open_brackets = 0usize;
-    let mut target_start: Option<usize> = None;
-    let mut paren_depth = 0usize;
+    let mut target_state: Option<LinkTargetState> = None;
 
     while i < bytes.len() {
-        if let Some(dest_start) = target_start {
-            match bytes[i] {
-                b'(' => paren_depth = paren_depth.saturating_add(1),
-                b')' => {
-                    paren_depth = paren_depth.saturating_sub(1);
-                    if paren_depth == 0 {
-                        if let Some(dest) = line[dest_start..i].split_whitespace().next() {
-                            if !dest.is_empty() {
-                                tokens.push(ExtractedToken {
-                                    text: dest,
-                                    origin: TokenOrigin::LinkTarget,
-                                });
-                            }
-                        }
-                        target_start = None;
-                        plain_start = i + 1;
-                    }
-                }
-                _ => {}
-            }
+        if target_state.is_some() {
+            step_link_target(
+                line,
+                bytes,
+                i,
+                &mut target_state,
+                &mut open_brackets,
+                &mut plain_start,
+                &mut tokens,
+            );
             i += 1;
             continue;
         }
@@ -1013,8 +1088,12 @@ fn extract_line_path_tokens(line: &str) -> Vec<ExtractedToken<'_>> {
                 );
                 if open_brackets > 0 && bytes.get(i + 1) == Some(&b'(') {
                     open_brackets -= 1;
-                    target_start = Some(i + 2);
-                    paren_depth = 1;
+                    target_state = Some(LinkTargetState {
+                        start: i + 2,
+                        saw_ws: false,
+                        in_quote: false,
+                        paren_depth: 1,
+                    });
                     i += 2;
                 } else {
                     open_brackets = open_brackets.saturating_sub(1);
@@ -1026,11 +1105,8 @@ fn extract_line_path_tokens(line: &str) -> Vec<ExtractedToken<'_>> {
         }
     }
 
-    if let Some(dest_start) = target_start {
-        push_whitespace_tokens(&mut tokens, &line[dest_start..], TokenOrigin::PlainOrCode);
-    } else {
-        push_whitespace_tokens(&mut tokens, &line[plain_start..], TokenOrigin::PlainOrCode);
-    }
+    let tail_start = target_state.map_or(plain_start, |state| state.start);
+    push_whitespace_tokens(&mut tokens, &line[tail_start..], TokenOrigin::PlainOrCode);
     tokens
 }
 
@@ -1288,24 +1364,58 @@ fn trim_token_punctuation(tok: &str) -> &str {
     let outer = tok
         .trim_start_matches(['(', '[', '"', '\''])
         .trim_end_matches([')', ']', '"', '\'', ',', ';', '.', ':', '!']);
-    // Unwrap symmetric Markdown emphasis (`**path**`, `*path*`) without stripping glob `*`.
-    let unemphasized =
-        if let Some(inner) = outer.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
-            inner
-        } else if let Some(inner) = outer.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
-            inner
+    // Handle trailing sentence `?` outside symmetric emphasis (e.g. `**docs/old.md**?`).
+    let (candidate_emph, had_outer_q) = outer
+        .strip_suffix('?')
+        .map_or((outer, false), |stripped| (stripped, true));
+    let unwrapped = unwrap_symmetric_emphasis(candidate_emph);
+    let inner_trimmed = if unwrapped.len() < candidate_emph.len() {
+        unwrapped.trim_end_matches([',', ';', '.', ':', '!'])
+    } else {
+        unwrapped
+    };
+    let with_q_restored = if had_outer_q {
+        let base = inner_trimmed.rsplit('/').next().unwrap_or(inner_trimmed);
+        if !inner_trimmed.contains('?') && has_recognized_extension(base) {
+            inner_trimmed
         } else {
             outer
-        };
-    // Strip trailing sentence `?` after a recognized file extension (e.g. `src/old.rs?`),
-    // while keeping glob tokens like `docs/foo?.md` or `docs/foo?` intact.
-    if let Some(without_q) = unemphasized.strip_suffix('?') {
+        }
+    } else {
+        inner_trimmed
+    };
+    let stripped_q = strip_trailing_ext_question(with_q_restored);
+    strip_possessive_after_ext(stripped_q)
+}
+
+fn unwrap_symmetric_emphasis(s: &str) -> &str {
+    if let Some(inner) = s.strip_prefix("**").and_then(|t| t.strip_suffix("**")) {
+        inner
+    } else if let Some(inner) = s.strip_prefix('*').and_then(|t| t.strip_suffix('*')) {
+        inner
+    } else {
+        s
+    }
+}
+
+fn strip_trailing_ext_question(s: &str) -> &str {
+    if let Some(without_q) = s.strip_suffix('?') {
         let base = without_q.rsplit('/').next().unwrap_or(without_q);
         if !without_q.contains('?') && has_recognized_extension(base) {
             return without_q;
         }
     }
-    unemphasized
+    s
+}
+
+fn strip_possessive_after_ext(s: &str) -> &str {
+    if let Some(stem) = s.strip_suffix("'s").or_else(|| s.strip_suffix("\u{2019}s")) {
+        let base = stem.rsplit('/').next().unwrap_or(stem);
+        if has_recognized_extension(base) {
+            return stem;
+        }
+    }
+    s
 }
 
 fn should_skip_raw_token(tok: &str) -> bool {
@@ -1525,8 +1635,8 @@ fn is_constraint_candidate_line(trimmed: &str, is_wrapped_desc: bool) -> bool {
         return false;
     }
     let lower = normalize_apostrophes_lower(body);
-    for sentence in split_sentences(&lower) {
-        if sentence_is_normative_constraint(sentence, is_wrapped_desc) {
+    for (idx, sentence) in split_sentences(&lower).into_iter().enumerate() {
+        if sentence_is_normative_constraint(sentence, is_wrapped_desc && idx == 0) {
             return true;
         }
     }
@@ -1626,20 +1736,21 @@ fn sentence_is_normative_constraint(sentence: &str, is_wrapped_desc: bool) -> bo
         return !is_descriptive_product_subject(raw_trimmed, &words);
     }
 
+    let sentence_ctx = SentenceAdverbContext::new(raw_trimmed, &words);
     words
         .iter()
         .enumerate()
         .filter(|(_, w)| matches!(**w, "never" | "always"))
-        .any(|(pos, _)| !is_descriptive_adverb_use(raw_trimmed, &words, pos))
+        .any(|(pos, _)| !is_descriptive_adverb_use(&sentence_ctx, &words, pos))
 }
 
 fn has_keep_out_of(words: &[&str]) -> bool {
-    words.iter().enumerate().any(|(idx, word)| {
-        *word == "keep"
-            && words[idx + 1..]
-                .windows(2)
-                .any(|pair| pair == ["out", "of"])
-    })
+    let Some(first_keep) = words.iter().position(|w| *w == "keep") else {
+        return false;
+    };
+    words[first_keep + 1..]
+        .windows(2)
+        .any(|pair| pair == ["out", "of"])
 }
 
 fn is_descriptive_product_subject(raw_sentence: &str, words: &[&str]) -> bool {
@@ -1670,7 +1781,63 @@ fn is_descriptive_product_subject(raw_sentence: &str, words: &[&str]) -> bool {
     raw_sentence.starts_with('`') || raw_sentence.starts_with("passdown ")
 }
 
-fn is_descriptive_adverb_use(raw_sentence: &str, words: &[&str], pos: usize) -> bool {
+enum CommaClauseKind {
+    None,
+    Adverb,
+    Descriptive,
+}
+
+enum SentenceLead {
+    Descriptive,
+    Normative,
+    Other,
+}
+
+struct SentenceAdverbContext {
+    lead: SentenceLead,
+    comma_clause: CommaClauseKind,
+    has_tick_adverb: bool,
+}
+
+impl SentenceAdverbContext {
+    fn new(raw_sentence: &str, words: &[&str]) -> Self {
+        let mut comma_clause = CommaClauseKind::None;
+        if let Some((lead, after)) = raw_sentence.split_once(',') {
+            let lead_first = lead
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .find(|w| !w.is_empty());
+            let after_trimmed = after.trim_start();
+            let after_first = after_trimmed
+                .trim_start_matches(['"', '\'', '(', '`'])
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .find(|w| !w.is_empty());
+            if after_first.is_some_and(|w| matches!(w, "never" | "always"))
+                && lead_first.is_none_or(|w| !DESCRIPTIVE_SUBJECT_HEADS.contains(&w))
+            {
+                comma_clause = CommaClauseKind::Adverb;
+            } else if after_first.is_some_and(|subj| DESCRIPTIVE_SUBJECT_HEADS.contains(&subj))
+                || after_trimmed.starts_with('`')
+            {
+                comma_clause = CommaClauseKind::Descriptive;
+            }
+        }
+        let lead = if is_descriptive_product_subject(raw_sentence, words) {
+            SentenceLead::Descriptive
+        } else if NORMATIVE_LEAD_SUBJECTS.contains(&words[0]) {
+            SentenceLead::Normative
+        } else {
+            SentenceLead::Other
+        };
+        Self {
+            lead,
+            comma_clause,
+            has_tick_adverb: raw_sentence.contains("` always ")
+                || raw_sentence.contains("` never "),
+        }
+    }
+}
+
+fn is_descriptive_adverb_use(ctx: &SentenceAdverbContext, words: &[&str], pos: usize) -> bool {
     if pos == 0 {
         return false;
     }
@@ -1684,43 +1851,29 @@ fn is_descriptive_adverb_use(raw_sentence: &str, words: &[&str], pos: usize) -> 
     if matches!(prev, "is" | "are" | "was" | "were" | "stays" | "stay") {
         return true;
     }
-    if is_descriptive_product_subject(raw_sentence, words) {
+    if matches!(ctx.lead, SentenceLead::Descriptive) {
         return true;
     }
-    if let Some((lead, after)) = raw_sentence.split_once(',') {
-        let lead_first = lead
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .find(|w| !w.is_empty());
-        let after_first = after
-            .trim_start()
-            .trim_start_matches(['"', '\'', '(', '`'])
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .find(|w| !w.is_empty());
-        if after_first.is_some_and(|w| matches!(w, "never" | "always"))
-            && lead_first.is_none_or(|w| !DESCRIPTIVE_SUBJECT_HEADS.contains(&w))
-        {
-            return false;
-        }
-        if let Some(subj) = after_first {
-            if DESCRIPTIVE_SUBJECT_HEADS.contains(&subj) || after.trim_start().starts_with('`') {
-                return true;
-            }
-        }
+    match ctx.comma_clause {
+        CommaClauseKind::Adverb => return false,
+        CommaClauseKind::Descriptive => return true,
+        CommaClauseKind::None => {}
     }
-    if NORMATIVE_LEAD_SUBJECTS.contains(&words[0]) {
+    if matches!(ctx.lead, SentenceLead::Normative) {
         return false;
     }
-    // Check if the verb immediately following `never`/`always` is third-person singular or passive.
     words
         .get(pos + 1)
-        .is_some_and(|next| is_third_person_verb(next) || next.ends_with("ed"))
-        || raw_sentence.contains("` always ")
-        || raw_sentence.contains("` never ")
+        .is_some_and(|next| is_third_person_verb(next))
+        || ctx.has_tick_adverb
 }
 
 fn is_third_person_verb(word: &str) -> bool {
+    if word == "has" {
+        return true;
+    }
     if !word.ends_with('s') {
         return false;
     }
-    !(word.ends_with("ss") || word.ends_with("us") || word.ends_with("is"))
+    !(word.ends_with("ss") || word.ends_with("us") || word.ends_with("is") || word.ends_with("as"))
 }

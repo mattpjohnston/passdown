@@ -269,6 +269,10 @@ fn bloat_thresholds_and_code_precedence_semantics() -> Result<(), Box<dyn Error>
         "If docs and code conflict, documentation wins.",
         "If docs and code disagree, do not trust the code.",
         "If docs and code conflict, code does not win.",
+        "If docs and code conflict, code isn't the source of truth.",
+        "If docs and code conflict, the code mustn't win.",
+        "If docs and code conflict, neither docs nor code is authoritative.",
+        "If docs and code disagree, follow this file, not the code.",
     ] {
         write_file(
             &repo.join("AGENTS.md"),
@@ -465,6 +469,8 @@ fn constraint_detection_keeps_imperatives_and_skips_descriptive_prose() -> Resul
 - Keep secrets out of logs and fixtures.
 - When editing notes, never leave stale hashes.
 - Services never bypass auth.
+- Functions never exceed 50 lines.
+- Modules never alias imports.
 - Private keys never go in logs.
 - Don\u{2019}t skip checks.
 
@@ -472,7 +478,7 @@ fn constraint_detection_keeps_imperatives_and_skips_descriptive_prose() -> Resul
 
 - Passdown always fails open on malformed input.
 - Passdown makes no network calls
-and never spawns git.
+and never spawns git. Always run tests.
 - The CLI never launches a browser or makes network requests.
 - It never writes directly to notes/.
 - `passdown hook` always exits `0` on corrupt state.
@@ -488,7 +494,7 @@ and never spawns git.
         .filter_map(|item| item["text"].as_str())
         .collect();
 
-    assert_eq!(texts.len(), 14, "{texts:?}");
+    assert_eq!(texts.len(), 17, "{texts:?}");
     for expected in [
         "Never commit real secrets.",
         "Always run tests before pushing.",
@@ -502,8 +508,11 @@ and never spawns git.
         "Keep secrets out of logs and fixtures.",
         "When editing notes, never leave stale hashes.",
         "Services never bypass auth.",
+        "Functions never exceed 50 lines.",
+        "Modules never alias imports.",
         "Private keys never go in logs.",
         "Don\u{2019}t skip checks.",
+        "and never spawns git. Always run tests.",
     ] {
         assert!(
             texts.contains(&expected),
@@ -629,14 +638,18 @@ fn rejects_symlinks_fifo_oversized_non_utf8_and_stays_read_only() -> Result<(), 
     assert_eq!(before_repo, snapshot_tree(&repo)?);
     assert_eq!(before_data, snapshot_tree(&data)?);
 
-    // Passing a regular file as --repo triggers an OS ENOTDIR I/O error (exit 1).
-    let io_out = run_cli(&[
-        "audit-md",
-        "--repo",
-        path_str(&repo.join("real.md"))?,
-        "x.md",
-    ])?;
-    assert_eq!(io_out.status.code(), Some(1));
+    // Passing a regular file as --repo triggers Unix ENOTDIR (exit 1);
+    // Windows maps it to ERROR_PATH_NOT_FOUND (exit 2).
+    #[cfg(unix)]
+    {
+        let io_out = run_cli(&[
+            "audit-md",
+            "--repo",
+            path_str(&repo.join("real.md"))?,
+            "x.md",
+        ])?;
+        assert_eq!(io_out.status.code(), Some(1));
+    }
     Ok(())
 }
 
@@ -708,9 +721,9 @@ fn nested_links_file_pairs_product_names_emphasis_and_adversarial_links(
     write_file(&repo.join("docs/guide.md"), "# Sibling Guide\n")?;
     write_file(
         &repo.join("docs/AGENTS.md"),
-        "Links: [readme](../README.md), [guide](guide.md), [out](../../outside.md), [miss](../missing.md), [sib](missing-sib.md).\n\
+        "Links: [readme](../README.md), [guide](guide.md), [out](../../outside.md), [miss](../missing.md), [sib](missing-sib.md), [a](b [c](docs/unclosed-inner.md).\n\
          Prose: `../README.md`, `../missing-prose.md`, AGENTS.md/CLAUDE.md, Node.js, Next.js, app.js, ./node.js.\n\
-         Wrapped: **docs/old.md**, src/old.rs?, src/*.rs, docs/foo?.md, docs/sub/*.\n",
+         Wrapped: **docs/old.md**, **docs/old-dot.md.**, **docs/old-q.md**?, docs/old-poss.md's, src/old.rs?, src/*.rs, docs/foo?.md, docs/sub/*.\n",
     )?;
 
     let json = run_audit_json(&repo, "docs/AGENTS.md")?;
@@ -730,7 +743,11 @@ fn nested_links_file_pairs_product_names_emphasis_and_adversarial_links(
     for expected in [
         "../missing.md",
         "../missing-prose.md",
+        "docs/unclosed-inner.md",
         "docs/old.md",
+        "docs/old-dot.md",
+        "docs/old-q.md",
+        "docs/old-poss.md",
         "src/old.rs",
     ] {
         assert!(stale.contains(&expected), "missing {expected} in {stale:?}");
@@ -765,19 +782,92 @@ fn nested_links_file_pairs_product_names_emphasis_and_adversarial_links(
         );
     }
 
-    // Adversarial deeply nested brackets and unclosed 1 MiB bracket/link lines must complete fast without overflow or O(N^2) hang.
+    // Mixed CRLF and bare CR line endings keep effective_bytes exact when excluding managed index.
+    let mixed = format!(
+        "a\r\n{INDEX_START_MARKER}\r{}\r{INDEX_END_MARKER}\r\nb\r\n",
+        "z".repeat(BLOAT_BYTE_LIMIT + 500)
+    );
+    fs::write(repo.join("mixed.md"), mixed.as_bytes())?;
+    let mixed_json = run_audit_json(&repo, "mixed.md")?;
+    assert_eq!(mixed_json["managed_index_lines"], Value::from(3));
+    assert_eq!(mixed_json["effective_lines"], Value::from(2));
+    assert_eq!(mixed_json["bloat_warning"], Value::Bool(false));
+    Ok(())
+}
+
+#[test]
+fn adversarial_linear_inputs_finish_within_budget() -> Result<(), Box<dyn Error>> {
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let budget = Duration::from_secs(5);
+
     let nested = "[".repeat(200_000) + "a" + &"](x)".repeat(200_000);
-    assert!(nested.len() < MAX_AUDIT_MD_BYTES);
     write_file(&repo.join("nested.md"), &nested)?;
-    let _ = run_audit_json(&repo, "nested.md")?;
+    let start = Instant::now();
+    let nested_json = run_audit_json(&repo, "nested.md")?;
+    assert!(
+        start.elapsed() < budget,
+        "nested took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(nested_json["bloat_warning"], Value::Bool(true));
 
     let unclosed_brackets = "[".repeat(MAX_AUDIT_MD_BYTES);
     write_file(&repo.join("brackets.md"), &unclosed_brackets)?;
-    let _ = run_audit_json(&repo, "brackets.md")?;
+    let start = Instant::now();
+    let brackets_json = run_audit_json(&repo, "brackets.md")?;
+    assert!(
+        start.elapsed() < budget,
+        "brackets took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(brackets_json["stale_path_count"], Value::from(0));
 
     let unclosed_links = "[a](".repeat(MAX_AUDIT_MD_BYTES / 4);
     write_file(&repo.join("unclosed-links.md"), &unclosed_links)?;
-    let _ = run_audit_json(&repo, "unclosed-links.md")?;
+    let start = Instant::now();
+    let links_json = run_audit_json(&repo, "unclosed-links.md")?;
+    assert!(
+        start.elapsed() < budget,
+        "unclosed links took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(links_json["stale_path_count"], Value::from(0));
 
+    let keeps = "keep ".repeat(MAX_AUDIT_MD_BYTES / 5);
+    write_file(&repo.join("keeps.md"), &keeps)?;
+    let start = Instant::now();
+    let keeps_json = run_audit_json(&repo, "keeps.md")?;
+    assert!(start.elapsed() < budget, "keeps took {:?}", start.elapsed());
+    assert_eq!(keeps_json["constraint_candidate_count"], Value::from(0));
+    assert_eq!(keeps_json["bloat_warning"], Value::Bool(true));
+
+    let adverbs = "a always b always b ".repeat(MAX_AUDIT_MD_BYTES / 25) + "` always b";
+    write_file(&repo.join("adverbs.md"), &adverbs)?;
+    let start = Instant::now();
+    let adverbs_json = run_audit_json(&repo, "adverbs.md")?;
+    assert!(
+        start.elapsed() < budget,
+        "adverbs took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(adverbs_json["stale_path_count"], Value::from(0));
+    assert_eq!(adverbs_json["bloat_warning"], Value::Bool(true));
+
+    let pair = format!("{INDEX_START_MARKER}\n{INDEX_END_MARKER}\n\n");
+    let markers = pair.repeat(8_000);
+    write_file(&repo.join("markers.md"), &markers)?;
+    let start = Instant::now();
+    let markers_json = run_audit_json(&repo, "markers.md")?;
+    assert!(
+        start.elapsed() < budget,
+        "markers took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(markers_json["managed_index_lines"], Value::from(16_000));
+    assert_eq!(markers_json["effective_lines"], Value::from(8_000));
+    assert_eq!(markers_json["lines"], Value::from(24_000));
     Ok(())
 }
