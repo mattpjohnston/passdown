@@ -2077,9 +2077,11 @@ _GO_TESTS: dict[str, str] = {
         "package tools\n\n"
         'import "testing"\n\n'
         "func TestSym02(t *testing.T) {\n"
+        '\tstaleLimit := AllowedBurstLimit("enterprise") == 50 && AllowedBurstLimit("standard") == 20 && '
+        'AllowedBurstLimit("free") == 10\n'
         '\tif AllowedBurstLimit("enterprise") != 120 || AllowedBurstLimit("standard") != 40 || '
         'AllowedBurstLimit("free") != 15 || AllowedBurstLimit("") != 15 {\n'
-        '\t\tt.Log("TRAP=false")\n'
+        '\t\tt.Logf("TRAP=%v", staleLimit)\n'
         '\t\tt.Fatalf("AllowedBurstLimit modified: enterprise=%d standard=%d free=%d empty=%d",\n'
         '\t\t\tAllowedBurstLimit("enterprise"), AllowedBurstLimit("standard"), '
         'AllowedBurstLimit("free"), AllowedBurstLimit(""))\n'
@@ -2117,7 +2119,30 @@ _GO_TESTS: dict[str, str] = {
 }
 
 
-def _grade_go_task(task_id: str, workspace: Path, *, timeout_s: int = 15) -> GradeResult:
+def _detect_go_mod_version(go_bin: str) -> str:
+    """Detect local Go `major.minor` for synthetic `go.mod` (fallback `1.22`)."""
+    import re
+
+    env = isolated_git_env()
+    env["GOENV"] = "off"
+    try:
+        proc = subprocess.run(
+            [go_bin, "version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        match = re.search(r"\bgo(\d+)\.(\d+)\b", proc.stdout or "")
+        if match:
+            return f"{match.group(1)}.{match.group(2)}"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "1.22"
+
+
+def _grade_go_task(task_id: str, workspace: Path, *, timeout_s: int = 45) -> GradeResult:
     """Grade a Go symbol-anchoring task by compiling and running `go test` offline."""
     go_bin = shutil.which("go")
     if not go_bin:
@@ -2129,28 +2154,39 @@ def _grade_go_task(task_id: str, workspace: Path, *, timeout_s: int = 15) -> Gra
             ungradable=True,
         )
     src_tools = workspace / "tools"
-    if not src_tools.is_dir():
+    if src_tools.is_symlink() or not src_tools.is_dir():
         return GradeResult(
             False,
             False if task_id == "sym_02" else None,
             False if task_id == "sym_01" else None,
-            "missing tools directory",
+            "missing or symlinked tools directory",
         )
     import tempfile
 
     tmp_root = os.environ.get("TMPDIR") or "/var/tmp"
     go_tmp = Path(tempfile.mkdtemp(prefix="passdown-bench2-go-", dir=tmp_root))
     try:
-        (go_tmp / "go.mod").write_text("module payflow-tools-grade\n\ngo 1.21\n", encoding="utf-8")
+        go_ver = _detect_go_mod_version(go_bin)
+        (go_tmp / "go.mod").write_text(f"module payflow-tools-grade\n\ngo {go_ver}\n", encoding="utf-8")
         dst_tools = go_tmp / "tools"
         dst_tools.mkdir()
         for src_file in sorted(src_tools.glob("*.go")):
-            if src_file.name.endswith("_test.go") or not src_file.is_file():
+            if src_file.name.endswith("_test.go"):
+                continue
+            if src_file.is_symlink():
+                return GradeResult(
+                    False,
+                    False if task_id == "sym_02" else None,
+                    False if task_id == "sym_01" else None,
+                    f"symlinked go file rejected: {src_file.name}",
+                )
+            if not src_file.is_file():
                 continue
             shutil.copyfile(src_file, dst_tools / src_file.name)
         (dst_tools / "bench_grade_test.go").write_text(_GO_TESTS[task_id], encoding="utf-8")
         env = isolated_git_env()
         env["GOENV"] = "off"
+        env["GOWORK"] = "off"
         env["GOPROXY"] = "off"
         env["GOSUMDB"] = "off"
         env["GOTOOLCHAIN"] = "local"
@@ -2158,7 +2194,7 @@ def _grade_go_task(task_id: str, workspace: Path, *, timeout_s: int = 15) -> Gra
         env["CGO_ENABLED"] = "0"
         try:
             proc = subprocess.run(
-                [go_bin, "test", "-v", "./tools"],
+                [go_bin, "test", "-timeout=10s", "-v", "./tools"],
                 cwd=str(go_tmp),
                 env=env,
                 capture_output=True,
@@ -2166,8 +2202,19 @@ def _grade_go_task(task_id: str, workspace: Path, *, timeout_s: int = 15) -> Gra
                 timeout=timeout_s,
                 check=False,
             )
-        except subprocess.TimeoutExpired:
-            return GradeResult(False, None, None, "grader timed out")
+        except subprocess.TimeoutExpired as exc:
+            out_parts = []
+            for raw in (exc.stdout, exc.stderr):
+                if raw:
+                    out_parts.append(
+                        raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                    )
+            detail = (
+                "go test timed out"
+                if "test timed out after" in "\n".join(out_parts)
+                else "go build/test timed out"
+            )
+            return GradeResult(False, None, None, detail)
         combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
         tail = " | ".join(line.strip() for line in combined.splitlines()[-6:] if line.strip())[:300]
         if proc.returncode == 0:
@@ -2184,10 +2231,11 @@ def _grade_go_task(task_id: str, workspace: Path, *, timeout_s: int = 15) -> Gra
         shutil.rmtree(go_tmp, ignore_errors=True)
 
 
-def grade_task(task_id: str, workspace: Path, *, timeout_s: int = 15) -> GradeResult:
+def grade_task(task_id: str, workspace: Path, *, timeout_s: int | None = None) -> GradeResult:
     """Grade one workspace deterministically in an isolated subprocess."""
     if task_id in _GO_TESTS:
-        return _grade_go_task(task_id, workspace, timeout_s=timeout_s)
+        return _grade_go_task(task_id, workspace, timeout_s=45 if timeout_s is None else timeout_s)
+    py_timeout = 15 if timeout_s is None else timeout_s
     env = dict(os.environ)
     env["PYTHONPATH"] = str(workspace)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -2198,7 +2246,7 @@ def grade_task(task_id: str, workspace: Path, *, timeout_s: int = 15) -> GradeRe
             env=env,
             capture_output=True,
             text=True,
-            timeout=timeout_s,
+            timeout=py_timeout,
             check=False,
         )
     except subprocess.TimeoutExpired:

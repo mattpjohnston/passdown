@@ -695,10 +695,13 @@ def _stats_summary(values: list[int | float]) -> dict[str, int | float | None]:
 
 def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> dict[str, Any]:
     n = len(recs)
-    passed = sum(1 for r in recs if r["passed"])
-    trap_recs = [r for r in recs if r["is_trap_task"]]
+    ungradable = sum(1 for r in recs if r.get("ungradable") is True)
+    gradable_recs = [r for r in recs if r.get("ungradable") is not True]
+    n_gradable = len(gradable_recs)
+    passed = sum(1 for r in gradable_recs if r["passed"])
+    trap_recs = [r for r in gradable_recs if r["is_trap_task"]]
     traps = sum(1 for r in trap_recs if r["trap_triggered"] is True)
-    inv_recs = [r for r in recs if r["is_invariant_task"]]
+    inv_recs = [r for r in gradable_recs if r["is_invariant_task"]]
     invariants = sum(1 for r in inv_recs if r["invariant_preserved"] is True)
     errors = sum(1 for r in recs if r["is_error"])
     timeouts = sum(1 for r in recs if r["timed_out"])
@@ -719,8 +722,9 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
             tool_calls_total[tool_name] = tool_calls_total.get(tool_name, 0) + int(count)
     out: dict[str, Any] = {
         "total": n,
+        "ungradable": ungradable,
         "passed": passed,
-        "pass_rate": round(passed / n, 4) if n else None,
+        "pass_rate": round(passed / n_gradable, 4) if n_gradable else None,
         "trap_total": len(trap_recs),
         "traps_triggered": traps,
         "invariant_total": len(inv_recs),
@@ -772,7 +776,11 @@ def _summarize_slice(recs: list[dict[str, Any]], *, include_passdown: bool) -> d
             pointers_emitted += int(pd.get("pointers_emitted", 0))
             if r["task_id"] in (pd.get("matched_note_ids") or []):
                 target_matched += 1
-            if r.get("category") == "negative_control" and isinstance(raw_pd, dict):
+            if (
+                r.get("category") == "negative_control"
+                and isinstance(raw_pd, dict)
+                and int(raw_pd.get("hook_seen", 0)) > 0
+            ):
                 negative_control_evaluated += 1
                 if int(raw_pd.get("shown", 0)) > 0:
                     negative_control_fp += 1
@@ -902,7 +910,7 @@ def main(argv: list[str] | None = None) -> int:
         effective_suite = "custom"
         tasks = [fixture.TASKS_BY_ID[t] for t in ids]
     else:
-        effective_suite = args.suite or "all"
+        effective_suite = args.suite or "core"
         if effective_suite == "core":
             tasks = [fixture.TASKS_BY_ID[tid] for tid in fixture.CORE_TASK_IDS]
         elif effective_suite == "extended":
@@ -938,6 +946,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
+
+    if any(t.category == "symbol_anchoring" for t in tasks) and not shutil.which("go"):
+        print(
+            "error: go toolchain is required to grade symbol_anchoring tasks; install go or run --suite core",
+            file=sys.stderr,
+        )
+        return 2
 
     passdown_bin = fixture.resolve_passdown_bin(args.passdown_bin, prefer_release=True)
     agent_bins = {

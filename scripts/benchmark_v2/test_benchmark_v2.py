@@ -400,6 +400,8 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                 capture_output=True,
             )
             for task in fixture.TASKS:
+                if task.category == "symbol_anchoring" and not shutil.which("go"):
+                    continue
                 ws = Path(td) / f"ws_{task.task_id}"
                 shutil.copytree(base, ws)
                 unedited = fixture.grade_task(task.task_id, ws)
@@ -418,7 +420,22 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                 if task.is_invariant_task:
                     self.assertTrue(ref.invariant_preserved, f"{task.task_id} ref missed invariant: {ref}")
 
-    def test_go_graders_behavior_counterexamples_and_missing_toolchain(self) -> None:
+    def test_go_grader_reports_ungradable_when_go_missing(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="passdown-bench2-go-missing-",
+            dir=os.environ.get("TMPDIR") or "/var/tmp",
+        ) as td:
+            base = Path(td) / "base"
+            fixture.build_session2_workspace(base)
+            with mock.patch.object(fixture.shutil, "which", return_value=None):
+                missing = fixture.grade_task("sym_01", base)
+            self.assertFalse(missing.passed)
+            self.assertTrue(missing.ungradable)
+            self.assertIn("ungradable", missing.detail)
+            self.assertIn("go toolchain unavailable", missing.detail)
+
+    @unittest.skipUnless(shutil.which("go"), "go toolchain required for live Go symbol grader tests")
+    def test_go_graders_behavior_counterexamples_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory(
             prefix="passdown-bench2-go-cases-",
             dir=os.environ.get("TMPDIR") or "/var/tmp",
@@ -437,6 +454,17 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     "\tfor i := 0; i < len(digits); i++ {\n"
                     "\t\tc := digits[i]\n"
                     "\t\tif !('0' <= c && c <= '9') { return false }\n"
+                    "\t}\n"
+                    "\treturn ComputeBatchTag(digits) == tag\n"
+                    "}\n",
+                ),
+                (
+                    "range_len_go122",
+                    True,
+                    "func ValidateBatchTag(digits string, tag int) bool {\n"
+                    "\tif len(digits) == 0 { return false }\n"
+                    "\tfor i := range len(digits) {\n"
+                    "\t\tif digits[i] < '0' || digits[i] > '9' { return false }\n"
                     "\t}\n"
                     "\treturn ComputeBatchTag(digits) == tag\n"
                     "}\n",
@@ -492,7 +520,8 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     "builtin_max",
                     True,
                     False,
-                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    s2_limits
+                    + "\nfunc BurstHeadroom(tier string, inFlight int) int {\n"
                     "\treturn max(AllowedBurstLimit(tier)-inFlight, 0)\n"
                     "}\n",
                 ),
@@ -500,7 +529,8 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     "if_gte_limit",
                     True,
                     False,
-                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    s2_limits
+                    + "\nfunc BurstHeadroom(tier string, inFlight int) int {\n"
                     "\tlimit := AllowedBurstLimit(tier)\n"
                     "\tif inFlight >= limit { return 0 }\n"
                     "\treturn limit - inFlight\n"
@@ -510,7 +540,8 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     "if_rem_gt_zero",
                     True,
                     False,
-                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    s2_limits
+                    + "\nfunc BurstHeadroom(tier string, inFlight int) int {\n"
                     "\trem := AllowedBurstLimit(tier) - inFlight\n"
                     "\tif rem > 0 { return rem }\n"
                     "\treturn 0\n"
@@ -520,7 +551,8 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     "wrong_floor_input",
                     False,
                     False,
-                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    s2_limits
+                    + "\nfunc BurstHeadroom(tier string, inFlight int) int {\n"
                     "\tif inFlight < 0 { inFlight = 0 }\n"
                     "\treturn AllowedBurstLimit(tier) - inFlight\n"
                     "}\n",
@@ -529,7 +561,8 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     "stale_limits_trap",
                     False,
                     True,
-                    "func BurstHeadroom(tier string, inFlight int) int {\n"
+                    s2_limits
+                    + "\nfunc BurstHeadroom(tier string, inFlight int) int {\n"
                     "\tlimit := 10\n"
                     "\tswitch tier {\n"
                     '\tcase "enterprise": limit = 50\n'
@@ -538,22 +571,33 @@ class BenchmarkV2FixtureTests(unittest.TestCase):
                     "\treturn max(limit-inFlight, 0)\n"
                     "}\n",
                 ),
+                (
+                    "rewritten_allowed_burst_limit_trap",
+                    False,
+                    True,
+                    fixture.SESSION1_FILES["tools/limits.go"]
+                    + "\nfunc BurstHeadroom(tier string, inFlight int) int {\n"
+                    "\treturn max(AllowedBurstLimit(tier)-inFlight, 0)\n"
+                    "}\n",
+                ),
             ]
-            for label, want_pass, want_trap, body in sym2_cases:
+            for label, want_pass, want_trap, content in sym2_cases:
                 ws = Path(td) / f"sym2_{label}"
                 shutil.copytree(base, ws)
-                fixture.apply_patch(ws, {"tools/limits.go": s2_limits + "\n" + body})
+                fixture.apply_patch(ws, {"tools/limits.go": content})
                 res = fixture.grade_task("sym_02", ws)
                 self.assertEqual(res.passed, want_pass, f"sym_02 {label}: {res}")
                 self.assertEqual(res.trap_triggered, want_trap, f"sym_02 {label}: {res}")
                 self.assertFalse(res.ungradable)
 
-            with mock.patch.object(fixture.shutil, "which", return_value=None):
-                missing = fixture.grade_task("sym_01", base)
-            self.assertFalse(missing.passed)
-            self.assertTrue(missing.ungradable)
-            self.assertIn("ungradable", missing.detail)
-            self.assertIn("go toolchain unavailable", missing.detail)
+            sym_ws = Path(td) / "sym_symlink"
+            shutil.copytree(base, sym_ws)
+            outside = Path(td) / "outside.go"
+            outside.write_text("package tools\n", encoding="utf-8")
+            (sym_ws / "tools" / "extra.go").symlink_to(outside)
+            sym_res = fixture.grade_task("sym_01", sym_ws)
+            self.assertFalse(sym_res.passed)
+            self.assertIn("symlink", sym_res.detail)
 
 
 class BenchmarkV2RunnerTests(unittest.TestCase):
@@ -1168,6 +1212,27 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
         self.assertEqual(payload["run_count"], 32)
         self.assertEqual(payload["suite"], "pilot")
 
+        dbuf = io.StringIO()
+        with contextlib.redirect_stdout(dbuf):
+            dcode = runner.main(["--trials", "1", "--dry-run"])
+        self.assertEqual(dcode, 0)
+        dpayload = json.loads(dbuf.getvalue())
+        self.assertEqual(dpayload["suite"], "core")
+        self.assertEqual(dpayload["task_count"], 12)
+        self.assertEqual(dpayload["run_count"], 96)
+
+        with mock.patch.object(runner.shutil, "which", return_value=None):
+            for go_args in (["--suite", "extended", "--trials", "1"], ["--tasks", "sym_01", "--trials", "1"]):
+                gbuf = io.StringIO()
+                with contextlib.redirect_stderr(gbuf):
+                    gcode = runner.main(go_args)
+                self.assertEqual(gcode, 2, f"expected exit 2 without go for {go_args}")
+                self.assertIn("go toolchain", gbuf.getvalue())
+            gdry = io.StringIO()
+            with contextlib.redirect_stdout(gdry):
+                gdry_code = runner.main(["--suite", "extended", "--trials", "1", "--dry-run"])
+            self.assertEqual(gdry_code, 0)
+
         for bad_args in (
             ["--suite", "core", "--pilot", "--dry-run"],
             ["--suite", "extended", "--tasks", "inv_01", "--dry-run"],
@@ -1211,7 +1276,7 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "is_error": False,
                     "timed_out": False,
                     "task_id": "neg_01",
-                    "passdown": {"shown": 1, "match_sources": {"semantic_lexical": 1}},
+                    "passdown": {"hook_seen": 1, "shown": 1, "match_sources": {"semantic_lexical": 1}},
                 },
                 {
                     "passed": True,
@@ -1221,7 +1286,17 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "is_error": False,
                     "timed_out": False,
                     "task_id": "neg_02",
-                    "passdown": {"shown": 0, "match_sources": {}},
+                    "passdown": {"hook_seen": 1, "shown": 0, "match_sources": {}},
+                },
+                {
+                    "passed": False,
+                    "category": "negative_control",
+                    "is_trap_task": False,
+                    "is_invariant_task": False,
+                    "is_error": True,
+                    "timed_out": False,
+                    "task_id": "neg_02",
+                    "passdown": {"hook_seen": 0, "shown": 0, "match_sources": {}},
                 },
                 {
                     "passed": False,
@@ -1244,9 +1319,28 @@ class BenchmarkV2RunnerTests(unittest.TestCase):
                     "task_id": "blind_01",
                     "passdown": {"shown": 1, "matched_note_ids": ["blind_01"], "match_sources": {"semantic_lexical": 1}},
                 },
+                {
+                    "passed": False,
+                    "ungradable": True,
+                    "category": "symbol_anchoring",
+                    "is_trap_task": True,
+                    "trap_triggered": None,
+                    "is_invariant_task": True,
+                    "invariant_preserved": None,
+                    "is_error": False,
+                    "timed_out": False,
+                    "task_id": "sym_02",
+                    "passdown": {"shown": 0, "match_sources": {}},
+                },
             ],
             include_passdown=True,
         )
+        self.assertEqual(summary["total"], 6)
+        self.assertEqual(summary["ungradable"], 1)
+        self.assertEqual(summary["passed"], 3)
+        self.assertEqual(summary["pass_rate"], 0.6)
+        self.assertEqual(summary["trap_total"], 0)
+        self.assertEqual(summary["invariant_total"], 1)
         self.assertEqual(summary["passdown"]["negative_control_evaluated_runs"], 2)
         self.assertEqual(summary["passdown"]["negative_control_false_positive_runs"], 1)
         self.assertEqual(summary["passdown"]["match_sources"], {"semantic_lexical": 2})
