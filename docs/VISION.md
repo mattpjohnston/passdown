@@ -4,7 +4,7 @@ Passdown exists so coding agents stop relearning the same lessons, hitting the s
 
 ## Why Passdown exists
 
-Teams and solo builders routinely watch agents repeat mistakes across sessions and across tools (Claude Code, Codex CLI, Antigravity, Pi, OpenCode, and MCP-capable editors). Static instruction files (`AGENTS.md`, `CLAUDE.md`) help with universal build commands, yet growing them into repo overviews inflates inference cost and rots silently. Conversely, unverified auto-memory dumps turn one outdated note or poisoned thread into a persistent cross-session trap.
+Teams and solo builders routinely watch agents repeat mistakes across sessions and across tools (Claude Code, Codex CLI, Antigravity, Pi, OpenCode, Copilot CLI, Amp, Grok Build, and other MCP-capable clients). Static instruction files (`AGENTS.md`, `CLAUDE.md`) help with universal build commands, yet growing them into repo overviews inflates inference cost and rots silently. Conversely, unverified auto-memory dumps turn one outdated note or poisoned thread into a persistent cross-session trap.
 
 Passdown splits the problem into two decoupled layers:
 
@@ -60,7 +60,7 @@ Passdown rejects the pure hosted cloud SaaS model (Path 4), which sacrifices off
 ## Design principles and standalone boundaries
 
 - **Verify before inject.** Broken, stale, expired, or wrong notes drop to pointers only so agents check live source code instead of following outdated prose. Two explicit exceptions retain the note body and remain deliverable to Claude Code and Antigravity (Codex hooks stay pointers-only): command notes without recorded claims yield `UncheckedHow`, and `script:` + `how` notes or `.md` notes with an intact `--section` whose file changed yield `FileChangedSince` with explicit warnings.
-- **No single-harness lock-in.** Hooks target Claude Code, Antigravity, and Codex CLI; stdio MCP and [integrations/skill/SKILL.md](../integrations/skill/SKILL.md) cover other MCP-capable agents without tying Passdown to one vendor.
+- **No single-harness lock-in.** Hooks target Claude Code, Antigravity, and Codex CLI; stdio MCP and [integrations/skill/SKILL.md](../integrations/skill/SKILL.md) cover other MCP-capable agents (with dedicated Grok Build and Amp verification tracked in `#80`) without tying Passdown to one vendor.
 - **No mandatory server, account, or model key.** Every core workflow works locally in an isolated network namespace. Optional LLM drafting runs strictly outside `src/` with caller-supplied credentials.
 - **Fail open on sessions, fail closed on safety.** Hook errors never stall an agent session; secret hits, symlink escapes, corrupt state, and broken, stale, expired, or wrong notes fail closed (while `UncheckedHow` and `FileChangedSince` remain explicitly warned rather than suppressed).
 - **Single-owner coexistence.** Passdown stores only verifiable, drift-detectable facts (`why`, `dont`, `how` commands, `map` notes, branch `handoff` notes). Static commands stay in `AGENTS.md` and personal style stays in native agent memory. See [COEXISTENCE.md](COEXISTENCE.md).
