@@ -135,22 +135,44 @@ pub fn redact_if_secret(field: &str, text: &str) -> String {
 }
 
 /// Return `true` if `raw` contains any secret, personal detail, or home-path
-/// marker (including after stripping leading `-`/`.` or splitting on `=`, `:`,
-/// `,`, `/`, `\`).
+/// marker (including after stripping leading/trailing `-`/`.` or splitting on
+/// whitespace, quotes, brackets, and path/assignment punctuation).
 #[must_use]
 pub fn is_sensitive_diagnostic(field: &str, raw: &str) -> bool {
     if raw.contains("/home/") || raw.contains("/Users/") {
         return true;
     }
-    let trimmed_raw = raw.trim_start_matches(['-', '.']);
+    let trimmed_raw = raw.trim_matches(['-', '.']);
     if !scan_text(field, raw).is_empty() || !scan_text(field, trimmed_raw).is_empty() {
         return true;
     }
-    raw.split(['=', ':', ',', '/', '\\']).any(|part| {
+    raw.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | ':'
+                    | ','
+                    | '/'
+                    | '\\'
+                    | '`'
+                    | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ';'
+            )
+    })
+    .any(|part| {
         if part.is_empty() {
             return false;
         }
-        let trimmed = part.trim_start_matches(['-', '.']);
+        let trimmed = part.trim_matches(['-', '.']);
         !scan_text(field, part).is_empty() || !scan_text(field, trimmed).is_empty()
     })
 }
@@ -3459,4 +3481,23 @@ fn is_valid_email_domain(domain: &str) -> bool {
         return false;
     };
     tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_sensitive_diagnostic, redact_if_sensitive};
+
+    #[test]
+    fn is_sensitive_diagnostic_catches_quoted_and_dotted_email() {
+        let msg =
+            "unknown variant `.synth@example.org`, expected `active`, `wrong`, or `withdrawn`";
+        assert!(is_sensitive_diagnostic("frontmatter", msg));
+        assert_eq!(redact_if_sensitive("frontmatter", msg, 240), "[redacted]");
+        assert!(is_sensitive_diagnostic("arg", "(.synth@example.org.)"));
+        assert!(is_sensitive_diagnostic(
+            "path",
+            "-./.synth@example.org/path"
+        ));
+        assert!(!is_sensitive_diagnostic("arg", "--status"));
+    }
 }

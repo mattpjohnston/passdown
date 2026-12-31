@@ -1014,10 +1014,52 @@ fn list_failed_command_is_stale_not_valid() -> Result<(), Box<dyn Error>> {
     assert_eq!(valid_json["counts"]["stale"], 1);
     assert_eq!(stale_json["counts"]["shown"], 1);
     assert_eq!(stale_json["notes"][0]["id"], "how-fail-cmd");
+    assert_eq!(stale_json["notes"][0]["verdict"], "command_failed");
+
+    let stale_plain = run_list(&repo, &data, &["--verdict", "stale"])?;
+    assert!(stale_plain.status.success());
+    let plain_text = String::from_utf8_lossy(&stale_plain.stdout);
+    assert!(
+        plain_text.contains("how-fail-cmd\thow\tactive\tcommand_failed\tprivate"),
+        "{plain_text}"
+    );
+    assert!(
+        !plain_text.contains("how-fail-cmd\thow\tactive\tvalid\t"),
+        "{plain_text}"
+    );
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn show_no_repo_redacts_dotted_email_in_toml_enum_error() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let note_path = tmp.path().join("bad-status.md");
+    let bad_note = sample_note("Body.", "self")?
+        .replace("status = \"active\"", "status = \".synth@example.org\"");
+    fs::write(&note_path, bad_note)?;
+    let out = run_cli(&["show", "--no-repo", path_str(&note_path)?])?;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("synth") && !stderr.contains("example.org"),
+        "leaked dotted email in TOML enum error: {stderr}"
+    );
+    Ok(())
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos"
+))]
 #[test]
 fn open_readonly_nofollow_nonblock_handles_fifo_and_rejects_symlink() -> Result<(), Box<dyn Error>>
 {

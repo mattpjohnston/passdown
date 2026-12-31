@@ -920,6 +920,14 @@ fn build_list_rows(
     rows
 }
 
+fn list_verdict_label(outcome: &CheckOutcome) -> &'static str {
+    if matches!(outcome.verdict, Verdict::Valid) && outcome.has_failed_command_claim() {
+        "command_failed"
+    } else {
+        outcome.verdict.as_str()
+    }
+}
+
 fn build_list_note_entry(row: &CheckedListRow) -> ListNoteEntry {
     let id = redact_if_sensitive("id", row.note.header.id.as_str(), 64);
     let (owner, sources, pins, pointers) = if row.has_secrets {
@@ -962,7 +970,7 @@ fn build_list_note_entry(row: &CheckedListRow) -> ListNoteEntry {
         id,
         label: row.note.header.label.as_str(),
         status: row.note.header.status.as_str(),
-        verdict: row.outcome.verdict.as_str(),
+        verdict: list_verdict_label(&row.outcome),
         sharing: row.note.header.sharing.as_str(),
         evidence: row.note.header.evidence.as_str(),
         owner,
@@ -1007,7 +1015,7 @@ fn render_list_plain(rows: &[&CheckedListRow], hidden_withdrawn: usize) -> Strin
                 "{id}\t{}\t{}\t{}\t{}\t{primary}",
                 row.note.header.label.as_str(),
                 row.note.header.status.as_str(),
-                row.outcome.verdict.as_str(),
+                list_verdict_label(&row.outcome),
                 row.note.header.sharing.as_str(),
             );
         }
