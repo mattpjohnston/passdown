@@ -151,11 +151,13 @@ fn verify_plain_and_hub_counts(tmp: &Path, repo: &Path, data: &Path) -> Result<(
     assert!(open_out.status.success());
     let html = fs::read_to_string(&hub_path)?;
     assert!(
-        html.contains("Tool classes: <code>file_read</code>=6"),
+        html.contains("Tool classes: <code>file_read</code>=<code>6</code>"),
         "{html}"
     );
     assert!(
-        html.contains("Match sources: <code>hold_once_map</code>=1, <code>tool_args</code>=2"),
+        html.contains(
+            "Match sources: <code>hold_once_map</code>=<code>1</code>, <code>tool_args</code>=<code>2</code>"
+        ),
         "{html}"
     );
     assert!(html.contains("Hold-once skips:"), "{html}");

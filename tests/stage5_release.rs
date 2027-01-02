@@ -295,10 +295,26 @@ fn assert_packaging_and_no_network_files(repo_root: &Path) -> Result<(), Box<dyn
 
     assert_pkgbuild_and_homebrew_checksums(repo_root)?;
 
+    let notices = fs::read_to_string(repo_root.join("THIRD-PARTY-NOTICES.txt"))?;
+    assert!(notices.contains("Copyright 2026 The Geist Project Authors"));
+    assert!(notices.contains("Copyright 2025 The Paper-Mono.Git Project Authors"));
+    assert!(notices.contains("SIL OPEN FONT LICENSE Version 1.1"));
+    for ofl_rel in [
+        "assets/fonts/geist/OFL.txt",
+        "assets/fonts/paper-mono/OFL.txt",
+    ] {
+        let ofl = fs::read_to_string(repo_root.join(ofl_rel))?;
+        assert!(
+            ofl.contains("SIL OPEN FONT LICENSE Version 1.1"),
+            "{ofl_rel}"
+        );
+    }
+
     let release_yml = fs::read_to_string(repo_root.join(".github/workflows/release.yml"))?;
     assert!(release_yml.contains("archive=\"passdown-v${VERSION}-${TARGET}.tar.gz\""));
     assert!(release_yml
-        .contains("tar -czf \"dist/${archive}\" -C \"$stage\" \"$BIN_NAME\" LICENSE README.md"));
+        .contains("tar -czf \"dist/${archive}\" -C \"$stage\" \"$BIN_NAME\" LICENSE README.md THIRD-PARTY-NOTICES.txt"));
+    assert!(release_yml.contains("Copy-Item -Path \"THIRD-PARTY-NOTICES.txt\""));
 
     let clippy_no_net =
         fs::read_to_string(repo_root.join("scripts/no-network-clippy/clippy.toml"))?;

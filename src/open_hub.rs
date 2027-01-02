@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -20,6 +21,82 @@ use crate::truth_check::{
 };
 
 const MAX_BODY_PREVIEW_CHARS: usize = 400;
+const GEIST_SANS_WOFF2: &[u8] = include_bytes!("../assets/fonts/geist/Geist[wght].woff2");
+const PAPER_MONO_WOFF2: &[u8] = include_bytes!("../assets/fonts/paper-mono/PaperMono[wght].woff2");
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encode arbitrary bytes using standard RFC 4648 base64 with `=` padding.
+///
+/// # Errors
+///
+/// Returns [`std::collections::TryReserveError`] if the encoded byte length
+/// exceeds `isize::MAX` or allocation fails.
+pub fn encode_base64(input: &[u8]) -> Result<String, std::collections::TryReserveError> {
+    let cap = input.len().div_ceil(3).saturating_mul(4);
+    let mut out = String::new();
+    out.try_reserve_exact(cap)?;
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        push_base64_sextet(&mut out, b0 >> 2);
+        push_base64_sextet(&mut out, ((b0 & 0x03) << 4) | (b1 >> 4));
+        push_base64_sextet(&mut out, ((b1 & 0x0f) << 2) | (b2 >> 6));
+        push_base64_sextet(&mut out, b2 & 0x3f);
+    }
+    match remainder {
+        [b0] => {
+            push_base64_sextet(&mut out, b0 >> 2);
+            push_base64_sextet(&mut out, (b0 & 0x03) << 4);
+            out.push_str("==");
+        }
+        [b0, b1] => {
+            push_base64_sextet(&mut out, b0 >> 2);
+            push_base64_sextet(&mut out, ((b0 & 0x03) << 4) | (b1 >> 4));
+            push_base64_sextet(&mut out, (b1 & 0x0f) << 2);
+            out.push('=');
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn push_base64_sextet(out: &mut String, sextet: u8) {
+    if let Some(&byte) = BASE64_ALPHABET.get(usize::from(sextet)) {
+        out.push(char::from(byte));
+    }
+}
+
+fn hub_font_faces_css() -> &'static str {
+    static FONT_CSS: OnceLock<String> = OnceLock::new();
+    FONT_CSS.get_or_init(|| {
+        let (Ok(geist_b64), Ok(paper_mono_b64)) = (
+            encode_base64(GEIST_SANS_WOFF2),
+            encode_base64(PAPER_MONO_WOFF2),
+        ) else {
+            return String::new();
+        };
+        format!(
+            "/* Bundled fonts (SIL Open Font License 1.1):\n   \
+               Geist (vercel/geist-font v1.10.0): Copyright 2026 The Geist Project Authors\n   \
+               Paper Mono (paper-design/paper-mono): Copyright 2025 The Paper-Mono.Git Project Authors\n   \
+               Full OFL 1.1 text is distributed in THIRD-PARTY-NOTICES.txt. */\n\
+             @font-face {{\n  \
+               font-family: \"Geist\";\n  \
+               src: url(\"data:font/woff2;base64,{geist_b64}\") format(\"woff2\");\n  \
+               font-weight: 100 900;\n  \
+               font-style: normal;\n  \
+               font-display: swap;\n\
+             }}\n\
+             @font-face {{\n  \
+               font-family: \"Paper Mono\";\n  \
+               src: url(\"data:font/woff2;base64,{paper_mono_b64}\") format(\"woff2\");\n  \
+               font-weight: 100 800;\n  \
+               font-style: normal;\n  \
+               font-display: swap;\n\
+             }}\n"
+        )
+    })
+}
 
 /// Inputs used to render the self-contained local HTML hub.
 #[derive(Debug, Clone)]
@@ -180,7 +257,8 @@ pub fn render_hub_html_with_guards(
         .collect();
     let guards_review = guard_stats.map(guards_needing_review).unwrap_or_default();
 
-    let mut out = String::with_capacity(8192);
+    let font_faces = hub_font_faces_css();
+    let mut out = String::with_capacity(8192 + font_faces.len());
     write_document_head(&mut out, opts);
     write_overview_section(&mut out, opts, &evaluated, guards_review.len());
     write_attention_section(&mut out, &evaluated, opts.corrupt, &guards_review);
@@ -215,7 +293,7 @@ fn write_document_head(out: &mut String, opts: &HubOptions<'_>) {
     out.push_str("<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     out.push_str(
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n",
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'\">\n",
     );
     if let Some(name) = &repo_name {
         let _ = writeln!(out, "<title>Passdown hub: {name} ({project_id})</title>");
@@ -223,6 +301,7 @@ fn write_document_head(out: &mut String, opts: &HubOptions<'_>) {
         let _ = writeln!(out, "<title>Passdown hub: {project_id}</title>");
     }
     out.push_str("<style>\n");
+    out.push_str(hub_font_faces_css());
     out.push_str(HUB_CSS);
     out.push_str("\n</style>\n</head>\n<body id=\"top\">\n");
     out.push_str("<a class=\"skip-link\" href=\"#main-content\">Skip to content</a>\n");
@@ -235,7 +314,7 @@ fn write_document_head(out: &mut String, opts: &HubOptions<'_>) {
             "<p class=\"meta\">Project <code>{project_id}</code> &middot; Branch <code>{branch}</code> &middot; <span class=\"nowrap\">Checked <code>{today}</code></span></p>"
         );
     } else {
-        let _ = writeln!(out, "<h1>Project {project_id}</h1>");
+        let _ = writeln!(out, "<h1>Project <code>{project_id}</code></h1>");
         let _ = writeln!(
             out,
             "<p class=\"meta\">Branch <code>{branch}</code> &middot; <span class=\"nowrap\">Checked <code>{today}</code></span></p>"
@@ -436,12 +515,12 @@ fn write_attention_section(
         if guards_review.is_empty() {
             let _ = writeln!(
                 out,
-                "<p class=\"queue-summary\">{active_attention} stale, changed, failed-command, or secret-blocked &middot; {wrong_count} wrong &middot; {corrupt_count} corrupt file(s).</p>"
+                "<p class=\"queue-summary\"><code>{active_attention}</code> stale, changed, failed-command, or secret-blocked &middot; <code>{wrong_count}</code> wrong &middot; <code>{corrupt_count}</code> corrupt file(s).</p>"
             );
         } else {
             let _ = writeln!(
                 out,
-                "<p class=\"queue-summary\">{active_attention} stale, changed, failed-command, or secret-blocked &middot; {wrong_count} wrong &middot; {corrupt_count} corrupt file(s) &middot; {} guard(s) needing review.</p>",
+                "<p class=\"queue-summary\"><code>{active_attention}</code> stale, changed, failed-command, or secret-blocked &middot; <code>{wrong_count}</code> wrong &middot; <code>{corrupt_count}</code> corrupt file(s) &middot; <code>{}</code> guard(s) needing review.</p>",
                 guards_review.len()
             );
         }
@@ -466,7 +545,7 @@ fn write_attention_section(
                 let id = escape_html_single_line(&guard.id);
                 let _ = writeln!(
                     out,
-                    "<li class=\"note-card tone-warn\"><div class=\"card-head\"><code>{id}</code><span class=\"badge badge-warn\">Overridden &gt; accepted</span></div><p class=\"reason\">Overridden {}, accepted {}, fired {}; review or tighten this guard.</p></li>",
+                    "<li class=\"note-card tone-warn\"><div class=\"card-head\"><code>{id}</code><span class=\"badge badge-warn\">Overridden &gt; accepted</span></div><p class=\"reason\">Overridden <code>{}</code>, accepted <code>{}</code>, fired <code>{}</code>; review or tighten this guard.</p></li>",
                     guard.overridden, guard.accepted, guard.fired
                 );
             }
@@ -549,7 +628,7 @@ fn write_private_review_section(out: &mut String, evaluated: &[EvaluatedNote<'_>
         };
         let _ = writeln!(
             out,
-            "<p class=\"queue-summary\">{ready_count} ready to review &middot; {attention_count} {need_verb} attention before sharing &middot; {blocked_count} blocked by secret check.</p>"
+            "<p class=\"queue-summary\"><code>{ready_count}</code> ready to review &middot; <code>{attention_count}</code> {need_verb} attention before sharing &middot; <code>{blocked_count}</code> blocked by secret check.</p>"
         );
         out.push_str(
             "<div class=\"table-wrap review-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Private review queue table\">\n<table class=\"review-table\">\n<caption class=\"table-caption\">Active private notes, verification state, secret scan result, and pin targets</caption>\n<thead><tr>",
@@ -707,7 +786,7 @@ fn write_target_group(
     let heading = escape_html_single_line(title);
     let _ = writeln!(
         out,
-        "<div class=\"target-group\">\n<h3>{heading} ({})</h3>",
+        "<div class=\"target-group\">\n<h3>{heading} (<code>{}</code>)</h3>",
         items.len()
     );
     if items.is_empty() {
@@ -934,7 +1013,7 @@ fn write_gaps_section(
     if summary.corrupt_lines > 0 {
         let _ = writeln!(
             out,
-            "<p class=\"meta\">Skipped {} corrupt event log line(s).</p>",
+            "<p class=\"meta\">Skipped <code>{}</code> corrupt event log line(s).</p>",
             summary.corrupt_lines
         );
     }
@@ -947,7 +1026,12 @@ fn write_count_summary_html(out: &mut String, label: &str, counts: &BTreeMap<Str
     }
     let items: Vec<String> = counts
         .iter()
-        .map(|(key, count)| format!("<code>{}</code>={count}", escape_html_single_line(key)))
+        .map(|(key, count)| {
+            format!(
+                "<code>{}</code>=<code>{count}</code>",
+                escape_html_single_line(key)
+            )
+        })
         .collect();
     let _ = writeln!(
         out,
@@ -1075,7 +1159,7 @@ fn preview_text(input: &str, max_chars: usize) -> String {
     }
 }
 
-const HUB_CSS: &str = r"
+const HUB_CSS: &str = r#"
 @layer reset, tokens, layout, components;
 
 @layer reset {
@@ -1102,8 +1186,8 @@ const HUB_CSS: &str = r"
     --warn-bg: light-dark(oklch(0.95 0.045 85), oklch(0.27 0.045 75));
     --danger: light-dark(oklch(0.44 0.16 25), oklch(0.76 0.14 25));
     --danger-bg: light-dark(oklch(0.945 0.04 25), oklch(0.27 0.05 25));
-    --font-sans: ui-sans-serif, system-ui, -apple-system, sans-serif;
-    --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    --font-mono: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --radius: 0.625rem;
   }
 }
@@ -1188,9 +1272,16 @@ const HUB_CSS: &str = r"
     color: var(--accent);
   }
   h1 { font-size: 1.65rem; font-weight: 650; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+  h1 code { font-size: 0.92em; font-weight: 600; }
   h2 { font-size: 1.2rem; font-weight: 620; margin-bottom: 0.35rem; }
   h3 { font-size: 1rem; font-weight: 600; margin: 1rem 0 0.5rem; }
-  code, pre { font-family: var(--font-mono); font-size: 0.87em; }
+  code, pre {
+    font-family: var(--font-mono);
+    font-size: 0.87em;
+    font-variant-numeric: tabular-nums;
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
+  }
   code, .reason, .meta, td { overflow-wrap: anywhere; }
   .hub-header .meta code:last-child { white-space: nowrap; }
   .nowrap { white-space: nowrap; }
@@ -1245,7 +1336,15 @@ const HUB_CSS: &str = r"
     background: var(--surface-subtle);
     min-width: 0;
   }
-  .stat-value { font-size: 1.6rem; font-weight: 650; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .stat-value {
+    font-family: var(--font-mono);
+    font-size: 1.6rem;
+    font-weight: 500;
+    line-height: 1.15;
+    font-variant-numeric: tabular-nums;
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
+  }
   .stat-label { font-size: 0.84rem; color: var(--muted); }
   .item-list, .attention-list { display: grid; gap: 0.75rem; }
   .note-card {
@@ -1352,6 +1451,12 @@ const HUB_CSS: &str = r"
   td.id-col code { white-space: normal; overflow-wrap: anywhere; }
   th.pins-col, td.pins-col { min-width: 14rem; overflow-wrap: anywhere; }
   th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.num {
+    font-family: var(--font-mono);
+    font-weight: 500;
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0;
+  }
   th { color: var(--muted); font-weight: 600; }
   .target-group { margin-top: 0.75rem; }
   .not-read-block {
@@ -1457,6 +1562,9 @@ const HUB_CSS: &str = r"
     .review-table td::before,
     .hook-table td::before {
       content: attr(data-label);
+      font-family: var(--font-sans);
+      font-variant-ligatures: normal;
+      font-feature-settings: normal;
       color: var(--muted);
       font-size: 0.78rem;
       font-weight: 600;
@@ -1482,4 +1590,34 @@ const HUB_CSS: &str = r"
     * { scroll-behavior: auto; transition: none; animation: none; }
   }
 }
-";
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_base64_matches_rfc_4648_vectors_and_binary_bytes() {
+        let cases: [(&[u8], &str); 8] = [
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0x00, 0xff, 0x80, 0x7f], "AP+Afw=="),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(encode_base64(raw).as_deref(), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn embedded_fonts_have_woff2_signatures() {
+        assert_eq!(GEIST_SANS_WOFF2.get(..4), Some(&b"wOF2"[..]));
+        assert_eq!(PAPER_MONO_WOFF2.get(..4), Some(&b"wOF2"[..]));
+        assert_eq!(GEIST_SANS_WOFF2.len(), 69_764);
+        assert_eq!(PAPER_MONO_WOFF2.len(), 56_860);
+    }
+}

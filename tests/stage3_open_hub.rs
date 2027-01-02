@@ -16,7 +16,9 @@ use passdown::note::{
     CalendarDate, Evidence, Label, Note, NoteHeader, NoteId, PinKind, PinTarget, Sharing, Source,
     SourceKind, Status,
 };
-use passdown::open_hub::{escape_html, render_hub_html, render_hub_html_with_guards, HubOptions};
+use passdown::open_hub::{
+    encode_base64, escape_html, render_hub_html, render_hub_html_with_guards, HubOptions,
+};
 use passdown::project::{discover_repo, load_project, RepoInfo};
 use passdown::store::{CorruptNote, EventEntry, EventKind, EventLog, EventSummary};
 use serde_json::{json, Value};
@@ -181,8 +183,22 @@ fn finalize_hub_fixtures(repo: &Path, data: &Path, r: &str, d: &str) -> Result<(
     Ok(())
 }
 
+fn assert_hub_style_and_csp_safe(html: &str) {
+    assert!(html.contains(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'\">"
+    ));
+    let style_start = html.find("<style>").unwrap_or(0);
+    let style_end = html.find("</style>").unwrap_or(html.len());
+    let style_block = &html[style_start..style_end];
+    assert!(!style_block.contains("http://"));
+    assert!(!style_block.contains("https://"));
+    assert!(style_block.contains("font-family: \"Geist\";"));
+    assert!(style_block.contains("font-family: \"Paper Mono\";"));
+    assert!(style_block.contains("data:font/woff2;base64,"));
+}
+
 fn assert_hub_html_safe_and_complete(html: &str) {
-    assert!(html.contains("default-src 'none'"));
+    assert_hub_style_and_csp_safe(html);
     assert!(html.contains("light-dark("));
     assert!(html.contains("@layer "));
     assert!(!html.contains("<script"));
@@ -230,7 +246,7 @@ fn assert_hub_html_safe_and_complete(html: &str) {
         "<div class=\"stat-card tone-neutral\"><dt class=\"stat-label\">Guards needing review</dt><dd class=\"stat-value\">0</dd></div>"
     ));
     assert!(html.contains(
-        "2 stale, changed, failed-command, or secret-blocked &middot; 1 wrong &middot; 1 corrupt file(s)."
+        "<code>2</code> stale, changed, failed-command, or secret-blocked &middot; <code>1</code> wrong &middot; <code>1</code> corrupt file(s)."
     ));
     // Title and header show repo basename alongside project ID.
     assert!(html.contains("<h1>repo</h1>"));
@@ -274,7 +290,7 @@ fn assert_hub_html_safe_and_complete(html: &str) {
     ));
     assert!(!html.contains("aria-label=\"Verified note text for cmd-note\""));
     assert!(!html.contains("aria-label=\"Verified note text for changed-note\""));
-    assert!(html.contains("2 need attention before sharing"));
+    assert!(html.contains("<code>2</code> need attention before sharing"));
 
     assert!(html.contains("id=\"needs-attention\""));
     assert!(html.contains("broken.md"));
@@ -415,7 +431,7 @@ fn open_hub_strips_control_chars_and_hides_secret_note_body() -> Result<(), Box<
         .contains("<td class=\"nowrap\" data-label=\"Verdict\"><span class=\"badge badge-neutral\">Redacted</span></td>"));
     assert!(rendered.contains("<td class=\"pins-col\" data-label=\"Pins\"><span class=\"cell-value\"><em>redacted</em></span></td>"));
     assert!(!rendered.contains("<span class=\"badge badge-ok\">Verified</span>"));
-    assert!(rendered.contains("1 blocked by secret check."));
+    assert!(rendered.contains("<code>1</code> blocked by secret check."));
     assert!(rendered.contains("Fields and body hidden because secret scanner flagged this note."));
     assert!(rendered.contains("&lt;img src=x&gt;"));
     assert_eq!(escape_html("<b>\x1b[31mhi</b>"), "&lt;b&gt;hi&lt;/b&gt;");
@@ -1582,7 +1598,7 @@ fn hub_empty_uses_neutral_tones_and_hides_secret_repo_name() -> Result<(), Box<d
         today: TODAY.parse::<CalendarDate>()?,
     });
     assert!(!html.contains(&secret));
-    assert!(html.contains("<h1>Project 0123456789abcdef</h1>"));
+    assert!(html.contains("<h1>Project <code>0123456789abcdef</code></h1>"));
     assert!(html.contains(
         "tone-neutral\"><dt class=\"stat-label\">Verified</dt><dd class=\"stat-value\">0</dd>"
     ));
@@ -1678,7 +1694,7 @@ fn open_hub_singular_attention_grammar_and_hook_table_cards() -> Result<(), Box<
         },
         today: checked_day,
     });
-    assert!(html.contains("0 ready to review &middot; 1 needs attention before sharing &middot; 0 blocked by secret check."));
+    assert!(html.contains("<code>0</code> ready to review &middot; <code>1</code> needs attention before sharing &middot; <code>0</code> blocked by secret check."));
     assert!(html.contains("class=\"table-wrap hook-wrap\""));
     assert!(html.contains("<table class=\"hook-table\">"));
     assert!(html.contains(
@@ -1781,7 +1797,7 @@ fn open_hub_failed_command_preview_label_and_external_combo_attention() -> Resul
     ));
     assert!(!cmd_html.contains("Verified note text"));
     assert!(cmd_html.contains(
-        "1 stale, changed, failed-command, or secret-blocked &middot; 0 wrong &middot; 0 corrupt file(s)."
+        "<code>1</code> stale, changed, failed-command, or secret-blocked &middot; <code>0</code> wrong &middot; <code>0</code> corrupt file(s)."
     ));
     assert!(cmd_html.contains("<span class=\"badge badge-warn\">Command failed</span>"));
 
@@ -1819,7 +1835,7 @@ fn open_hub_failed_command_preview_label_and_external_combo_attention() -> Resul
         "<span class=\"reason\">https://docs.example.test/runbook: outside source cannot be checked offline; command failed (exit_code=101) on current git tree: cargo test</span>"
     ));
     assert!(combo_html.contains(
-        "1 stale, changed, failed-command, or secret-blocked &middot; 0 wrong &middot; 0 corrupt file(s)."
+        "<code>1</code> stale, changed, failed-command, or secret-blocked &middot; <code>0</code> wrong &middot; <code>0</code> corrupt file(s)."
     ));
     Ok(())
 }
@@ -1957,5 +1973,66 @@ fn open_hub_attention_dedupes_caps_and_omits_passing_command_notice() -> Result<
         "len={} reason={long_reason}",
         long_reason.chars().count()
     );
+    Ok(())
+}
+
+#[test]
+fn open_hub_embeds_base64_geist_and_paper_mono_with_strict_csp_and_ofl_notice(
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(encode_base64(b"")?, "");
+    assert_eq!(encode_base64(b"f")?, "Zg==");
+    assert_eq!(encode_base64(b"fo")?, "Zm8=");
+    assert_eq!(encode_base64(b"foo")?, "Zm9v");
+    assert_eq!(encode_base64(b"foob")?, "Zm9vYg==");
+    assert_eq!(encode_base64(b"fooba")?, "Zm9vYmE=");
+    assert_eq!(encode_base64(b"foobar")?, "Zm9vYmFy");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let geist_b64 = encode_base64(&fs::read(
+        repo_root.join("assets/fonts/geist/Geist[wght].woff2"),
+    )?)?;
+    let paper_mono_b64 = encode_base64(&fs::read(
+        repo_root.join("assets/fonts/paper-mono/PaperMono[wght].woff2"),
+    )?)?;
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    let repo_info = RepoInfo {
+        worktree_root: repo.clone(),
+        git_dir: repo.join(".git"),
+        common_dir: repo.join(".git"),
+        branch: Some("main".to_owned()),
+        remote_url: None,
+        project_id: "0123456789abcdef".to_owned(),
+    };
+    let html = render_hub_html(&HubOptions {
+        repo: &repo_info,
+        notes: &[],
+        corrupt: &[],
+        events: &[],
+        event_summary: &EventSummary::default(),
+        today: TODAY.parse()?,
+    });
+
+    assert!(html.contains(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'\">"
+    ));
+    let style_start = html.find("<style>").ok_or("missing <style>")?;
+    let style_end = html.find("</style>").ok_or("missing </style>")?;
+    let style = &html[style_start..style_end];
+    assert!(style.contains("SIL Open Font License 1.1"));
+    assert!(style.contains("THIRD-PARTY-NOTICES.txt"));
+    assert!(style.contains(&format!(
+        "font-family: \"Geist\";\n  src: url(\"data:font/woff2;base64,{geist_b64}\") format(\"woff2\");\n  font-weight: 100 900;"
+    )));
+    assert!(style.contains(&format!(
+        "font-family: \"Paper Mono\";\n  src: url(\"data:font/woff2;base64,{paper_mono_b64}\") format(\"woff2\");\n  font-weight: 100 800;"
+    )));
+    assert!(style.contains("--font-sans: \"Geist\","));
+    assert!(style.contains("--font-mono: \"Paper Mono\","));
+    assert!(style.contains(".hook-table td::before {\n      content: attr(data-label);\n      font-family: var(--font-sans);"));
+    assert!(!style.contains("http://"));
+    assert!(!style.contains("https://"));
     Ok(())
 }

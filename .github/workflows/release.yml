@@ -211,8 +211,8 @@ jobs:
           mkdir -p -- "$stage" dist
           cp -- "target/${TARGET}/release/${BIN_NAME}" "${stage}/${BIN_NAME}"
           chmod 0755 "${stage}/${BIN_NAME}"
-          cp -- LICENSE README.md "${stage}/"
-          tar -czf "dist/${archive}" -C "$stage" "$BIN_NAME" LICENSE README.md
+          cp -- LICENSE README.md THIRD-PARTY-NOTICES.txt "${stage}/"
+          tar -czf "dist/${archive}" -C "$stage" "$BIN_NAME" LICENSE README.md THIRD-PARTY-NOTICES.txt
           if command -v sha256sum >/dev/null 2>&1; then
             digest="$(sha256sum "dist/${archive}" | awk '{ print tolower($1) }')"
           else
@@ -239,6 +239,7 @@ jobs:
           Copy-Item -Path (Join-Path "target\$($env:TARGET)\release" $env:BIN_NAME) -Destination (Join-Path $stage $env:BIN_NAME) -Force
           Copy-Item -Path "LICENSE" -Destination (Join-Path $stage "LICENSE") -Force
           Copy-Item -Path "README.md" -Destination (Join-Path $stage "README.md") -Force
+          Copy-Item -Path "THIRD-PARTY-NOTICES.txt" -Destination (Join-Path $stage "THIRD-PARTY-NOTICES.txt") -Force
           $archivePath = Join-Path "dist" $archive
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archivePath -Force
           $digest = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
