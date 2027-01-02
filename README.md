@@ -69,7 +69,7 @@ Local storage, secret scanning, search, offline Tier-2B blind-prompt recall, lex
 - `passdown hook <claude|agy|codex> <event>` handles hook payloads on stdin and always fails open on errors.
 - `passdown inspect-hook [--max-bytes <N>]` validates a raw hook JSON payload against size, UTF-8, and duplicate-key rules.
 - `passdown mcp [--repo <dir>] [--data-dir <dir>] [--today <YYYY-MM-DD>]` runs the stdio JSON-RPC 2.0 MCP server across layered stores. It exposes `passdown_show`, `passdown_search`, `passdown_status`, `passdown_keep`, `passdown_wrong`, and `passdown_withdraw` with a 1 MiB input limit and a 16 KiB tool reply cap.
-- `passdown open [--repo <dir>] [--data-dir <dir>] [--output <path>] [--today <YYYY-MM-DD>] [--no-open]` writes a self-contained static HTML hub (default `<state-dir>/hub.html`, mode `0600` on Unix) containing layered notes, secret-redacted metadata, and aggregate event counts. It never launches a browser or makes network requests; `--no-open` is accepted for compatibility.
+- `passdown open [--repo <dir>] [--data-dir <dir>] [--output <path>] [--today <YYYY-MM-DD>] [--no-open]` writes a self-contained static HTML hub (default `<state-dir>/hub.html`, mode `0600` on Unix) with inline base64-encoded Geist Sans and Paper Mono WOFF2 fonts (`font-src data:` under `default-src 'none'`), layered notes, secret-redacted metadata, and aggregate event counts. It never launches a browser or makes network requests; `--no-open` is accepted for compatibility.
 
 ## Agent skill and optional outer dreamer
 
@@ -130,4 +130,4 @@ See [docs/BENCHMARK_V2.md](docs/BENCHMARK_V2.md) for the 12-task, 4-arm, `n = 3`
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE). Bundled Geist Sans and Paper Mono fonts are licensed under SIL OFL 1.1; see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
